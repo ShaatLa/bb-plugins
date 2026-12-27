@@ -16,9 +16,8 @@ const role = z.object({
   tiers: z.array(z.string().regex(/^[a-z][a-z0-9-]{0,31}(?::[a-z0-9_-]{1,32})?$/, "Use <tier> or <tier>:<effort>")).max(64).optional(),
   aboveTiers: z.array(tierName).max(64).optional(),
   grants: z.string().max(2_000).optional(),
-  // Plugins that may start this role without a card (`roles.start.v1`), and the folder such a session works in.
+  // Plugins that may start this role without a card (`roles.start.v1`).
   cardlessPlugins: z.array(z.string().regex(/^[a-z0-9][a-z0-9_-]{0,99}$/)).min(1).max(16).optional(),
-  cardlessFolder: z.string().max(1_000).refine(isAbsolute, "Use an absolute path").optional(),
 }).strict();
 const frontMatter = z.object({
   version: z.literal(1),
@@ -52,12 +51,8 @@ export function parseTemplate(text: string, path: string) {
   try { json = JSON.parse(lines.slice(1, end).join("\n")); } catch (error) { throw invalid(`the front matter is not JSON (${(error as Error).message})`); }
   const parsed = frontMatter.safeParse(json);
   if (!parsed.success) throw invalid(parsed.error.issues.map(issue => `${issue.path.join(".") || "front matter"}: ${issue.message}`).join("; "));
-  for (const [role, { grants, cardlessPlugins, cardlessFolder }] of Object.entries(parsed.data.roles ?? {})) {
+  for (const [role, { grants, cardlessPlugins }] of Object.entries(parsed.data.roles ?? {})) {
     if (cardlessPlugins && role === "*") throw invalid("roles.*.cardlessPlugins: a start without a card requires an exact role");
-    if (cardlessFolder !== undefined) {
-      if (!cardlessPlugins) throw invalid(`roles.${role}.cardlessFolder: name cardlessPlugins too`);
-      if (mergedRole(parsed.data, role).worktree) throw invalid(`roles.${role}.cardlessFolder: a worktree role has no fixed folder`);
-    }
     if (grants === undefined) continue;
     if (role === "*") throw invalid('roles.*.grants: grants require an exact role');
     const unknown = [...grants.matchAll(token)].find(([, name]) => name && !grantPlaceholders.has(name));

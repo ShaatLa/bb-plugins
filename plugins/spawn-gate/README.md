@@ -296,14 +296,14 @@ Some work has no card yet, such as a session that answers questions from
 another tool. The template can permit a role for it:
 
 ```json
-"roles": {"responder": {"cardlessPlugins": ["example-plugin"], "cardlessFolder": "/srv/answers"}}
+"roles": {"responder": {"cardlessPlugins": ["example-plugin"]}}
 ```
 
 The listed plugins can then start that role with `roles.start.v1` (and find it
 with `roles.list.v1`), with no card and no parent. The project's model tiers,
-the role's template limits and its role file apply. `cardlessFolder` is
-optional; put a `.claude/settings.json` there to limit what the session may do.
-Add these keys only after installing this version. See
+the role's template limits and its role file apply. The session works in the
+project's checkout, or in its own worktree for a `worktree` role. Add this key
+only after installing this version. See
 [START-CONTRACT.md](START-CONTRACT.md#starts-without-a-card).
 
 ## Start command and RPC

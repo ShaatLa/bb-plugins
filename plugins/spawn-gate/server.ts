@@ -707,7 +707,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
     }
     metrics.record(ctx.project.id, "dispatch", hasMarker ? "invalid_admission" : "missing_admission", { parentThreadId: ctx.parentThreadId });
     bb.log.info(`Rejected start ${ctx.thread.id} in ${ctx.project.id} (${ctx.thread.providerId}, ${ctx.initiator})`);
-    const problem = !parent ? "Choose a parent thread in this project." : hasMarker
+    const problem = !parent && !roleStarting ? "Choose a parent thread in this project." : hasMarker
       ? "Admission is invalid for this start. Obtain a fresh admission for this project, parent and exact brief."
       : "This start needs a fresh admission.";
     return { action: "reject", message: `Spawn Gate: ${problem} ${launchInstructions(rules, ctx.project.id, parent)}` };

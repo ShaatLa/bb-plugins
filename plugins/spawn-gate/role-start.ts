@@ -11,14 +11,12 @@ import { launchTier, rootHost, tierCandidates, tierStartInput } from "./tier-sta
 import { tierName, type ModelTiers } from "./tiers";
 
 const { projectId, title, brief, reasoningLevel, permissionMode } = tierStartInput.shape;
-const place = { hostId: z.string().min(1), folder: z.string().nullable() };
 export const roleStartInput = z.object({
   projectId, role: roleName, tier: tierName, title, brief, reasoningLevel, permissionMode,
-  expected: z.object(place).strict().optional(),
 }).strict();
 export const roleListInput = z.object({ projectId }).strict();
 export const roleListOutput = z.discriminatedUnion("outcome", [
-  z.object({ outcome: z.literal("success"), roles: z.array(z.object({ role: z.string(), ...place }).strict()) }).strict(),
+  z.object({ outcome: z.literal("success"), roles: z.array(z.object({ role: z.string() }).strict()) }).strict(),
   z.object({ outcome: z.literal("refused"), reasonCode: z.string(), message: z.string(), retryable: z.boolean() }).strict(),
 ]);
 
@@ -60,16 +58,16 @@ export function createRoleStart(bb: BbPluginApi, deps: Deps) {
     return { pluginId: caller.pluginId, modelTiers: rules.modelTiers, template: parseTemplate(text, rules.templateFile).rules };
   };
 
-  /** Where a role's session runs; `folder` is null when it has no fixed folder. */
+  /** Where a role's session runs: its own worktree, else the project's checkout. */
   const placeOf = async (id: string, role: Role, signal: AbortSignal) => {
     const { project, hostId } = await rootHost(bb, id, signal);
     const unavailable = new StartRefusal("placement_unavailable", "Cannot determine the project's root execution host.", true);
     if (!hostId) throw unavailable;
-    if (role.worktree) return { hostId, folder: null, workspace: { type: "managed-worktree" as const, baseBranch: { kind: "default" as const } } };
-    if (!role.cardlessFolder && project.kind === "personal") return { hostId, folder: null, workspace: { type: "personal" as const } };
-    const path = role.cardlessFolder ?? project.sources.find(source => source.hostId === hostId)?.path;
+    if (role.worktree) return { hostId, workspace: { type: "managed-worktree" as const, baseBranch: { kind: "default" as const } } };
+    if (project.kind === "personal") return { hostId, workspace: { type: "personal" as const } };
+    const path = project.sources.find(source => source.hostId === hostId)?.path;
     if (!path) throw unavailable;
-    return { hostId, folder: path, workspace: { type: "unmanaged" as const, path } };
+    return { hostId, workspace: { type: "unmanaged" as const, path } };
   };
 
   const launch = async (input: z.infer<typeof roleStartInput>, caller: Caller, known: boolean, signal: AbortSignal, spawning: () => void) => {
@@ -80,14 +78,11 @@ export function createRoleStart(bb: BbPluginApi, deps: Deps) {
     if (!rules.cardlessPlugins.includes(pluginId)) throw new StartRefusal("caller_not_allowed", `The launch template does not permit plugin ${pluginId} to start a ${role}.`);
     const candidates = tierCandidates(modelTiers, tier);
     if (!candidates) throw new StartRefusal("unknown_tier", `Unknown tier ${tier}.`);
-    if (rules.tiers && !rules.tiers.includes(tier) && !rules.tiers.includes(`${tier}:${input.reasoningLevel}`)) {
+    if (rules.tiers && !rules.tiers.includes(tier) && !(input.reasoningLevel && rules.tiers.includes(`${tier}:${input.reasoningLevel}`))) {
       throw new StartRefusal("tier_not_allowed", `A ${role} may start only: ${rules.tiers.map(item => item.replace(":", " ")).join(", ")}.`);
     }
     if (rules.aboveTiers?.includes(tier)) throw new StartRefusal("reason_required", `${tier} is above the default tier for a ${role}, and this method takes no reason.`);
-    const { hostId, folder, workspace } = await placeOf(id, rules, signal);
-    if (input.expected && (input.expected.hostId !== hostId || input.expected.folder !== folder)) {
-      throw new StartRefusal("workspace_changed", "The session would start on another host or folder. Call roles.list.v1 again.", true);
-    }
+    const { hostId, workspace } = await placeOf(id, rules, signal);
     const rootProblem = deps.rootProblem(id);
     if (rootProblem !== null) throw new StartRefusal("project_rules_unavailable", `The session would not get the project rules: ${rootProblem}.`);
     const part = deps.rolePart(id, role);
@@ -133,13 +128,9 @@ export function createRoleStart(bb: BbPluginApi, deps: Deps) {
     async list({ projectId: id }: z.infer<typeof roleListInput>, caller: Caller, signal: AbortSignal) {
       try {
         const { pluginId, template } = await permit(id, caller, await knownProject(id, signal), signal);
-        const roles: { role: string; hostId: string; folder: string | null }[] = [];
-        for (const role of Object.keys(template.roles ?? {})) {
-          const rules = mergedRole(template, role);
-          if (role === "manager" || !rules.cardlessPlugins?.includes(pluginId)) continue;
-          const { hostId, folder } = await placeOf(id, rules, signal);
-          roles.push({ role, hostId, folder });
-        }
+        const roles = Object.keys(template.roles ?? {})
+          .filter(role => role !== "manager" && mergedRole(template, role).cardlessPlugins?.includes(pluginId))
+          .map(role => ({ role }));
         return { outcome: "success" as const, roles };
       } catch (error) {
         if (!(error instanceof StartRefusal)) throw error;

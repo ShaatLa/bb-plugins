@@ -12,14 +12,13 @@ vi.mock("./rules-core", async original => (await import("./test-source")).rulesC
 // Synthetic fixtures only. Every case goes through the registered RPC, hook and instruction provider.
 const PROJECT = "proj_sample";
 const CHECKOUT = "/example/checkout";
-const FOLDER = "/example/answers";
 const slack = { experimental_caller: { kind: "plugin", pluginId: "slack" } } as const;
 
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { vi.useRealTimers(); ownSource.answer = undefined; for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 const roles = {
-  responder: { cardlessPlugins: ["slack"], cardlessFolder: FOLDER, tiers: ["simple", "top"], aboveTiers: ["top"] },
+  responder: { cardlessPlugins: ["slack"], tiers: ["simple", "top"], aboveTiers: ["top"] },
   helper: { cardlessPlugins: ["slack", "digest"] },
   builder: { cardlessPlugins: ["slack"], worktree: true },
   other: { cardlessPlugins: ["digest"] },
@@ -86,17 +85,15 @@ it("starts a permitted role without a card or parent on the project's tier", asy
   expect(await h.start({ reasoningLevel: "high" })).toEqual({ outcome: "success", threadId: "thr_child", hostId: "host_a", providerId: "claude-code", model: "model-a" });
   const request = h.spawn.mock.calls[0]![0] as Record<string, any>;
   expect(request).toMatchObject({ projectId: PROJECT, title: "Example", providerId: "claude-code", model: "model-a", reasoningLevel: "high", permissionMode: "auto",
-    environment: { type: "host", hostId: "host_a", workspace: { type: "unmanaged", path: FOLDER } } });
+    environment: { type: "host", hostId: "host_a", workspace: { type: "unmanaged", path: CHECKOUT } } });
   expect(request).not.toHaveProperty("parentThreadId");
   expect(request.prompt.split("\n")).toEqual(["Answer the question.", expect.stringMatching(/^agent-admission v1 token=[a-f0-9]{64}$/), "Keep it short."]);
 });
 
-it("uses the checkout without a folder and a worktree for a worktree role", async () => {
+it("gives a worktree role its own managed worktree", async () => {
   const h = await setup();
-  await h.start({ role: "helper" });
-  expect(h.spawn.mock.calls[0]![0]).toMatchObject({ environment: { workspace: { type: "unmanaged", path: CHECKOUT } } });
   await h.start({ role: "builder" });
-  expect(h.spawn.mock.calls[1]![0]).toMatchObject({ environment: { workspace: { type: "managed-worktree", baseBranch: { kind: "default" } } } });
+  expect(h.spawn.mock.calls[0]![0]).toMatchObject({ environment: { workspace: { type: "managed-worktree", baseBranch: { kind: "default" } } } });
 });
 
 it.each([{}, windowLabel])("lets the prompt through once, however the host labels the spawn %j", async label => {
@@ -110,11 +107,12 @@ it.each([{}, windowLabel])("lets the prompt through once, however the host label
 it("refuses a changed brief and an expired admission, also under a window label", async () => {
   const h = await setup();
   await h.start();
-  expect(await h.dispatch(h.prompt() + " changed", windowLabel)).toMatchObject({ action: "reject" });
-  expect(await h.dispatch(h.prompt() + " changed")).toMatchObject({ action: "reject" });
+  const invalid = { action: "reject", message: expect.stringContaining("Admission is invalid for this start.") };
+  expect(await h.dispatch(h.prompt() + " changed", windowLabel)).toMatchObject(invalid);
+  expect(await h.dispatch(h.prompt() + " changed")).toMatchObject(invalid);
   vi.useFakeTimers(); vi.setSystemTime(Date.now() + 600_001);
-  expect(await h.dispatch(h.prompt(), windowLabel)).toMatchObject({ action: "reject" });
-  expect(await h.dispatch(h.prompt())).toMatchObject({ action: "reject" });
+  expect(await h.dispatch(h.prompt(), windowLabel)).toMatchObject(invalid);
+  expect(await h.dispatch(h.prompt())).toMatchObject(invalid);
 });
 
 it("gives the session the project rules and its role file from the first turn and again later", async () => {
@@ -175,22 +173,11 @@ it("passes over providers the template limits", async () => {
     skipped: [{ providerId: "claude-code", reason: "permission mode not allowed" }] });
 });
 
-it("lists only the calling plugin's roles with the host and folder of each", async () => {
+it("lists only the calling plugin's roles", async () => {
   const h = await setup();
-  expect(await h.list()).toEqual({ outcome: "success", roles: [
-    { role: "responder", hostId: "host_a", folder: FOLDER },
-    { role: "helper", hostId: "host_a", folder: CHECKOUT },
-    { role: "builder", hostId: "host_a", folder: null },
-  ] });
+  expect(await h.list()).toEqual({ outcome: "success", roles: [{ role: "responder" }, { role: "helper" }, { role: "builder" }] });
   expect(await h.list({ experimental_caller: { kind: "plugin", pluginId: "unlisted" } })).toEqual({ outcome: "success", roles: [] });
   expect(await h.list({ experimental_caller: { kind: "client" } })).toMatchObject(refused("plugin_caller_required"));
-});
-
-it("refuses a start whose folder changed since the list", async () => {
-  const h = await setup();
-  expect(await h.start({ expected: { hostId: "host_a", folder: CHECKOUT } })).toMatchObject({ ...refused("workspace_changed"), retryable: true });
-  expect(await h.start({ expected: { hostId: "host_b", folder: FOLDER } })).toMatchObject(refused("workspace_changed"));
-  expect(await h.start({ expected: { hostId: "host_a", folder: FOLDER } })).toMatchObject({ outcome: "success" });
 });
 
 it("revokes the admission when the spawn throws", async () => {
