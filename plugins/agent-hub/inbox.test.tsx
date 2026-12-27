@@ -9,7 +9,8 @@ const cards = vi.hoisted(() => ({ renders: 0, byThread: {} as Record<string, num
 const sidebarOverride = vi.hoisted(() => ({ threads: undefined as any[] | undefined, listeners: new Set<() => void>() }));
 vi.mock('@get-bb/plugin-sdk/app', async importOriginal => { const actual = await importOriginal<typeof import('@get-bb/plugin-sdk/app')>(); const { useEffect, useReducer } = await import('react'); return { ...actual, ThreadChat: ({threadId}: any) => <div data-thread-chat={threadId}>Raw thread transcript</div>, experimental_PermissionModePicker: ({ value, onChange }: any) => <button data-permission-picker onClick={() => onChange('full')}>{value}</button>, experimental_ProviderModelPicker: ({ value, onChange, allowProviderChange, routing }: any) => <button data-model-picker data-routing={JSON.stringify(routing)} data-provider-change={String(allowProviderChange)} onClick={() => onChange({ providerId: allowProviderChange && value.model === 'handoff-current' ? 'provider_other' : value.providerId, model: 'model-chosen', reasoningLevel: 'high', serviceTier: 'priority' })}>{value.model}</button>, experimental_useSidebarThreads: () => { const sidebar = actual.experimental_useSidebarThreads(); const [, bump] = useReducer((n: number) => n + 1, 0); useEffect(() => { sidebarOverride.listeners.add(bump); return () => { sidebarOverride.listeners.delete(bump); }; }, []); const rows = sidebarOverride.threads; return rows ? { ...sidebar, threads: rows } : sidebar; } }; });
 vi.mock('./app', async importOriginal => { const app = await importOriginal<typeof import('./app')>(); return { ...app, ItemCard: (props: Parameters<typeof app.ItemCard>[0]) => { cards.renders++; cards.byThread[props.item.threadId]=(cards.byThread[props.item.threadId] ?? 0)+1; return app.ItemCard(props); } }; });
-import { receivePage, History, Inbox, groupItems, conversation, followTo, atEnd } from './inbox';
+import { receivePage, History, Inbox, groupItems, conversation } from './inbox';
+import { atEnd } from './reading-place';
 import { VOICE_BUSY } from './composer';
 import { selectContact } from './open-chat';
 import { itemSchema, type Item } from './contract';
@@ -169,7 +170,7 @@ it('keeps the card a scrolled-up reader is on in place when something above it c
     vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(2000),
     vi.spyOn(HTMLElement.prototype, 'scrollTop', 'get').mockImplementation(function (this: HTMLElement) { return tops.get(this) ?? 0; }),
     vi.spyOn(HTMLElement.prototype, 'scrollTop', 'set').mockImplementation(function (this: HTMLElement, value: number) { tops.set(this, value); }),
-    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) { const top = this.dataset.historyIds === 'ans_two' ? cardTop : 0; return { top, bottom: this.dataset.historyIds === 'ans_two' ? top + 50 : 0, left:0, right:0, width:0, height:0 } as DOMRect; }),
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) { const top = this.dataset.historyIds === 'ans_two' ? cardTop - (tops.get(this.closest('.overflow-auto')!) ?? 0) : 0; return { top, bottom: this.dataset.historyIds === 'ans_two' ? top + 50 : 0, left:0, right:0, width:0, height:0 } as DOMRect; }),
   ];
   try {
     const items = [{ ...base, id:'ans_two', question:'Second', readAt:1, createdAt:2, answeredAt:2 }, { ...base, readAt:1 }];
@@ -197,13 +198,15 @@ it.each([
     vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(400),
     vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockImplementation(() => 2000 + grown),
     vi.spyOn(HTMLElement.prototype, 'scrollTop', 'get').mockImplementation(function (this: HTMLElement) { return tops.get(this) ?? 0; }),
-    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'set').mockImplementation(function (this: HTMLElement, value: number) { tops.set(this, value); }),
+    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'set').mockImplementation(function (this: HTMLElement, value: number) { tops.set(this, Math.min(value, 2000 + grown - 500)); }), // a browser clamps
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
-      const rect = (top: number, height: number) => ({ top, bottom: top + height, left:0, right:0, width:0, height }) as DOMRect;
+      // rowTop: where the row is at the offset the test starts from; it moves with the scroll.
+      const scrolled = (tops.get(this.closest('.overflow-auto')!) ?? 0) - start;
+      const rect = (top: number, height: number) => ({ top: top - scrolled, bottom: top - scrolled + height, left:0, right:0, width:0, height }) as DOMRect;
       if (this.dataset.historyIds === 'ans_two') return rect(rowTop, heights.reduce((sum, height) => sum + height, 0));
       const row = this.parentElement?.parentElement, index = Array.from(this.parentElement?.children ?? []).indexOf(this);
       if (row?.dataset.historyIds === 'ans_two') return rect(rowTop + heights.slice(0, index).reduce((sum, height) => sum + height, 0), heights[index] ?? 0);
-      return rect(0, 0);
+      return { top:0, bottom:0, left:0, right:0, width:0, height:0 } as DOMRect;
     }),
   ];
   try {
@@ -266,7 +269,7 @@ it.each([['in the same drag', 0], ['after the resize settles', 1100]])('goes bac
 it.each([
   ['restores it at the old width', 'width', 1150],
   ['completes it as the chat grows below in two steps', 'growth', 900],
-  ['drops it once the reader scrolls', 'scroll', 650],
+  ['drops it once the reader scrolls', 'scroll', 900],
 ])('keeps the noted card through a clamped resize that settles and %s', async (_name, then, expected) => {
   try {
     const { page, scroll, resize } = await scrolledUp(undefined, true);
@@ -320,6 +323,35 @@ it('holds the card a jump landed on while content loads above it, until the read
     page.cardY += 160; resize(); expect(page.top).toBe(1260);
     await scroll(1260);
     fireEvent.wheel(view); await scroll(1000); resize(); expect(page.top).toBe(1000);
+  } finally { restorePage(); }
+});
+it('takes a jump to an update inside a collapsed Background group to that update, not to the group', async () => {
+  const observers: (() => void)[] = [];
+  let top = 0;
+  vi.stubGlobal('ResizeObserver', class { constructor(private callback: () => void) { observers.push(() => this.callback()); } observe() {} disconnect() {} });
+  spies.push(
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(500),
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(400),
+    vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(3000),
+    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'get').mockImplementation(() => top),
+    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'set').mockImplementation((value: number) => { top = Math.max(0, Math.min(value, 2500)); }),
+    // The group starts 300 into the chat; its first update sits 800 below the group's header, out of the view.
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      const box = (y: number, height: number) => ({ top: y, bottom: y + height, height, width: 400, left: 0, right: 400 }) as DOMRect;
+      if (this.classList.contains('overflow-auto')) return box(0, 500);
+      if (this.closest('[data-item-id="ans_u1"]')) return box(1100 - top, 100);
+      return this.closest('[data-update-group]') || this.querySelector('[data-update-group]') ? box(300 - top, 1500) : box(1800 - top, 100);
+    }),
+  );
+  try {
+    const { slot, recipients } = setup({ list: () => ({ items:[quiet(3, 'Third report'), quiet(2, 'Second report'), quiet(1, 'First report')], nextCursor:null }) });
+    fireEvent.click(await recipients.findByRole('option'));
+    const toggle = await slot.findByRole('button', { name:/2 background updates/ });
+    fireEvent.click(slot.getByRole('button', { name:'Search conversation' })); change(slot.getByRole('textbox', { name:'Search conversation' }), { target:{ value:'First' } });
+    fireEvent.click(await slot.findByRole('option', { name:/First report/ }));
+    await waitFor(() => expect(toggle.getAttribute('aria-expanded')).toBe('true'));
+    act(() => observers.forEach(run => run()));
+    expect(top).toBe(1100);
   } finally { restorePage(); }
 });
 it('groups consecutive questions with a shared answer', async () => {
@@ -681,6 +713,11 @@ it('reads each history row box at most once in a scroll frame and keeps the plac
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
   let reads = 0, scrolled = 1400;
   for (const [name, value] of [['clientHeight', 500], ['clientWidth', 400], ['scrollHeight', 2000]] as const) vi.spyOn(HTMLElement.prototype, name, 'get').mockReturnValue(value);
+  // The rows move with the scroll offset, clamped to the content as in a browser.
+  const offsets = [
+    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'get').mockImplementation(() => scrolled),
+    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'set').mockImplementation((value: number) => { scrolled = Math.min(value, 1500); }),
+  ];
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
     const row = this.closest<HTMLElement>('[data-history-ids]'); if (row === this) reads++;
     const top = row ? Number(row.dataset.historyIds!.split('_')[1]) * 100 - scrolled : 0;
@@ -693,13 +730,13 @@ it('reads each history row box at most once in a scroll frame and keeps the plac
     const frame = () => act(async () => { await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))); });
     await frame(); fireEvent.wheel(view); await frame();
     scrolled = 1410; view.scrollTop = 1410; reads = 0; fireEvent.scroll(view); await frame();
-    expect(reads).toBeLessThanOrEqual(22);
+    expect(reads).toBeLessThanOrEqual(21); // as 0.32.1: each row once, and the last one for Scroll to latest
     const saved = () => JSON.parse(localStorage.getItem('bb-plugin-answers:page:scroll')!).thr_one;
     await waitFor(() => expect(saved()).toMatchObject({ anchor:'ans_14', offset:-10 }));
     // A reflow before the place is saved brings another row to the top, with no scroll frame to note it.
     fireEvent.scroll(view); await frame(); scrolled = 1630;
     await waitFor(() => expect(saved()).toMatchObject({ anchor:'ans_16', offset:-30 }));
-  } finally { vi.unstubAllGlobals(); }
+  } finally { offsets.forEach(spy => spy.mockRestore()); vi.unstubAllGlobals(); }
 });
 it('keeps an immediately answered question paired', async () => {
   const quick = { ...late, interim:null, answeredAt:asked + minute };
@@ -1898,12 +1935,6 @@ it('pauses queue and context polling while hidden and refetches when visible', a
   } finally { vi.useRealTimers(); slot.unmount(); }
 });
 
-it('follows new content at the bottom to its end, a long reply too', () => {
-  // View 600 tall; the content was 2000 tall with the reader at the bottom.
-  expect(followTo(1400, 2100, 600)).toBe(1500); // a short arrival: back to the bottom
-  expect(followTo(1400, 4000, 600)).toBe(3400); // a long reply: to its end
-  expect(followTo(1400, 2000, 500)).toBe(1500); // the view shrank (keyboard): the bottom edge is kept
-});
 it('offers Stop only while the chat’s own turn runs, not for its background work', async () => {
   const idle = { id:'thr_one', projectId:'pr_one', parentThreadId:null, parentNotifications:'all', archivedAt:null, pinnedAt:null, sectionId:null, isUnread:false, status:'idle', runtimeStatus:'idle', queuedWork:'none', hasPendingInteraction:false, indicator:'background-command', activity:{ workflows:0, backgroundAgents:0, backgroundCommands:1, planMode:0 } };
   const first = setup({ sidebarThreads:{ threads:[idle], projects:[] } });
@@ -2787,7 +2818,7 @@ it('still opens the history window at the target when loading the rows after it 
   expect(await slot.findByText('Question 0')).toBeTruthy();
   expect(slot.getByRole('button', { name:'Load newer' })).toBeTruthy();
 });
-it('keeps its place at the end of a history window that stops short of the newest while Load newer appends below', async () => {
+it('takes a jump to the message once Load newer gives it room, in a history window that stops short of the newest', async () => {
   const layout = stackLayout(), item = (n: number) => chatItem(n, n === 2 ? null : 1), desc = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => item(to - i));
   let afters = 0; // the first newer page adds no rows: the jump clamps at the window's end, as a few short messages would
   try {
@@ -2800,7 +2831,24 @@ it('keeps its place at the end of a history window that stops short of the newes
     fireEvent.click(await slot.findByRole('button', { name:'Load newer' }));
     expect(await slot.findByText('Question 6')).toBeTruthy();
     await new Promise(r => setTimeout(r, 50));
-    expect(layout.top()).toBe(400);
+    expect(layout.top()).toBe(600); // the unread message is at the top, where the jump asked for it
+  } finally { layout.restore(); }
+});
+
+it('carries Scroll to latest on from an older history window to the current end', async () => {
+  const layout = stackLayout(), item = (n: number) => chatItem(n, n === 2 ? null : 1), desc = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => item(to - i));
+  try {
+    const { slot, recipients } = setup({ recipients:[{ ...one, unread:1 }], list: input => input.view === 'unread' ? { items:[item(2)], nextCursor:null } : input.anchor ? { items:desc(0, 2), nextCursor:null, newerCursor:'2|ans_2' } : input.after ? { items:desc(3, 4), nextCursor:null, newerCursor:'4|ans_4' } : input.cursor ? { items:[], nextCursor:null } : { items:desc(5, 9), nextCursor:'5|ans_5' } });
+    fireEvent.click(await recipients.findByRole('option')); await slot.findByRole('list', { name:'History' });
+    await waitFor(() => expect(jumpButton().className).not.toContain('invisible'));
+    fireEvent.click(jumpButton());
+    await waitFor(() => expect(layout.top()).toBe(600));
+    const view = layout.scroller(), smooth = vi.fn(); view.scrollTo = smooth as any;
+    fireEvent.click(document.querySelector('[aria-label="Scroll to latest"]')!);
+    // The newest page replaces the window: the scroll is aimed at its end, not at the window's.
+    await waitFor(() => expect(slot.getByText('Question 9')).toBeTruthy());
+    await waitFor(() => expect(smooth).toHaveBeenLastCalledWith({ top: view.scrollHeight, behavior:'smooth' }));
+    expect(view.querySelector('[data-history-ids="ans_0"]')).toBeNull();
   } finally { layout.restore(); }
 });
 
@@ -3693,10 +3741,11 @@ it('keeps the top offset of a message in view unchanged when new content arrives
     vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(400),
     vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockImplementation(() => totalHeight),
     vi.spyOn(HTMLElement.prototype, 'scrollTop', 'get').mockImplementation(function (this: HTMLElement) { return tops.get(this) ?? 0; }),
-    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'set').mockImplementation(function (this: HTMLElement, value: number) { tops.set(this, value); }),
+    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'set').mockImplementation(function (this: HTMLElement, value: number) { tops.set(this, Math.min(value, totalHeight - 500)); }), // a browser clamps
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
-      const top = this.dataset.historyIds === 'ans_two' ? 120 : 0;
-      return { top, bottom: this.dataset.historyIds === 'ans_two' ? top + 100 : 500, left: 0, right: 400, width: 400, height: 100 } as DOMRect;
+      const row = this.dataset.historyIds, scrolled = row ? (tops.get(this.closest('.overflow-auto')!) ?? 0) - 1500 : 0; // rows move with the scroll
+      const top = (row === 'ans_two' ? 120 : 0) - scrolled;
+      return { top, bottom: row === 'ans_two' ? top + 100 : 500 - scrolled, left: 0, right: 400, width: 400, height: 100 } as DOMRect;
     }),
   ];
   try {
@@ -3856,6 +3905,11 @@ it('cancels deferred restore.current when the reader scrolls during initial mult
     vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockImplementation(() => totalHeight),
     vi.spyOn(HTMLElement.prototype, 'scrollTop', 'get').mockImplementation(function (this: HTMLElement) { return tops.get(this) ?? 0; }),
     vi.spyOn(HTMLElement.prototype, 'scrollTop', 'set').mockImplementation(function (this: HTMLElement, value: number) { tops.set(this, value); }),
+    // The first page's row, 500px lower in the content once the older page is above it.
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      const id = this.dataset.historyIds, top = id ? (id === 'ans_p1' ? totalHeight - 1000 : 0) - (tops.get(this.closest('.overflow-auto')!) ?? 0) + 500 : 0;
+      return { top, bottom: id ? top + 100 : 0, left:0, right:0, width:0, height:0 } as DOMRect;
+    }),
   ];
   try {
     const { slot } = setup({

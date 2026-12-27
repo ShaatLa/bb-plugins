@@ -38,6 +38,7 @@ import { deliveryError } from './delivery';
 import { buildReplyMessage, extractLeadingQuote, quoteMatchesAsk } from './reply-message';
 import { uploadAttachment, Composer, localInput, SendButton, VOICE_BUSY } from './composer';
 import { keepKeyboard } from './keep-keyboard';
+import { AT_BOTTOM, atEnd, createReadingPlace, HISTORY_ROWS, rowOf, rowsInView } from './reading-place';
 import { EmptyState, useTransientText, type IconName } from './empty';
 import { clipSelection, selectionMarkdown, selectionPosition } from './selection';
 import { ComposerThread } from './rich-editor';
@@ -178,36 +179,6 @@ function ThreadDirectory({ thread, projectName }: { thread: Child; projectName?:
 // Slides its content out from under the composer (or back under it) while the height follows, so the chat above moves
 // smoothly instead of jumping. The content stays mounted while it slides away. The column is capped (minmax(0,1fr)) so a
 // long unwrapped line cannot widen the card past the composer.
-// Within this many pixels of the end the chat counts as scrolled to the bottom (sub-pixel rounding only): there it follows
-// new messages; scrolled up even a little, nothing moves.
-const AT_BOTTOM = 2;
-// Left at the end, for reopening: only when the reader is at the exact bottom (within AT_BOTTOM) does the chat reopen at the newest.
-// The row a pin or an anchor means: the element itself while it is in the page, else the one now carrying the same id (a rebuilt row's old node has no box).
-const live = (node: HTMLElement, el: HTMLElement | null, selector: string) => el?.isConnected ? el : node.querySelector<HTMLElement>(selector);
-const rowOf = (id: string) => `[aria-label=History] [data-history-ids~="${CSS.escape(id)}"]`;
-const HISTORY_ROWS = '[aria-label=History] [data-history-ids]';
-// The history rows on screen, reading each row's box once. A row sliding in can sit below the view ahead of one still in
-// it, so every row is looked at. first: the row the reader's place is kept by (the first ending below the view's top).
-function rowsInView(node: HTMLElement) {
-  const box = node.getBoundingClientRect(), shown: HTMLElement[] = [];
-  let first: { row: HTMLElement; top: number } | undefined;
-  for (const row of Array.from(node.querySelectorAll<HTMLElement>(HISTORY_ROWS))) {
-    const rect = row.getBoundingClientRect();
-    if (rect.bottom <= box.top + 1) continue;
-    first ??= { row, top: rect.top };
-    if (rect.top < box.bottom - 1) shown.push(row);
-  }
-  return { view: box.top, first, shown };
-}
-// The first child reaching below the line, looking through a wrapper with no box of its own (display: contents).
-function reaching(element: Element | null | undefined, line: number): HTMLElement | undefined {
-  for (const child of Array.from(element?.children ?? []) as HTMLElement[]) {
-    const rect = child.getBoundingClientRect();
-    if (rect.bottom > line) return child;
-    const inner = !rect.width && !rect.height ? reaching(child, line) : undefined;
-    if (inner) return inner;
-  }
-}
 // The row to save the reader's place by: the last frame's while it still crosses the view's top, else looked for again (a
 // resize or reflow can bring another row there before the next frame).
 function placeRow(node: HTMLElement, held: HTMLElement | null) {
@@ -216,9 +187,6 @@ function placeRow(node: HTMLElement, held: HTMLElement | null) {
   if (!box || box.top > view + 1 || box.bottom <= view + 1) row = Array.from(node.querySelectorAll<HTMLElement>(HISTORY_ROWS)).find(el => (box = el.getBoundingClientRect()).bottom > view + 1);
   return row && { row, offset: box!.top - view };
 }
-export const atEnd = (node: HTMLElement) => node.scrollHeight - node.scrollTop - node.clientHeight <= AT_BOTTOM;
-// A reader at the bottom follows new content to its end, a long reply too (its start scrolls away above, as the owner chose).
-export const followTo = (top: number, height: number, client: number) => Math.max(top, height - client);
 // Cards already shown, by id: coming back to a chat whose card did not change draws it in place instead of replaying the slide.
 // An id is forgotten once its card has slid away (or was hidden when it left), so a card that comes back later slides in again.
 const revealed = new Set<string>();
@@ -741,7 +709,7 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   const jumpTo = useCallback((token: string, offset?: number) => {
     if (!selected) return;
     const request = ++windowRequest.current; jumpOffset.current = offset ?? null;
-    release(); position.current.bottom = false; position.current.fresh = false; setOlder(false);
+    release(); fresh.current = false; setOlder(false);
     if (scroll.current?.querySelector(`[data-history-ids~="${CSS.escape(token)}"]`)) { setJump(token); return; }
     const seq = token.startsWith('seq:') ? Number(token.slice(4)) : undefined;
     const existing = pages.flatMap(p => p.items).find(item => item.id === token || (seq !== undefined && [item.questionSeq,item.answerSeq,item.interimSeq,item.candidateSeq].includes(seq)));
@@ -766,7 +734,7 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
     try {
       const page = await rpc.call('list', {view:'all',threadId:selected,order:'activity',limit:50,...(newer ? {after:cursor} : {cursor})});
       if (windowRequest.current !== request) return;
-      position.current.prepend = !newer;
+      if (!newer) olderArriving.current();
       setHistoryWindow({threadId:selected,page:{items:newer ? [...page.items,...activeWindow.page.items] : [...activeWindow.page.items,...page.items],nextCursor:newer ? activeWindow.page.nextCursor : page.nextCursor,newerCursor:newer ? page.newerCursor : activeWindow.page.newerCursor}});
     } catch(e) { setSearchError(errorText(e)); } finally { if (windowRequest.current === request) setWindowLoading(false); }
   };
@@ -783,37 +751,32 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
     const jump = () => { const seq = selected && pages.length && initialJump.current === selected ? takeJump(selected) : null; if (seq !== null) jumpTo(`seq:${seq}`); };
     window.addEventListener(JUMP_EVENT, jump); return () => window.removeEventListener(JUMP_EVENT, jump);
   }, [selected,pages,jumpTo]);
-  const receive = useRef((threadId: string, index: number, data: ListResult) => setLoaded(old => receivePage(old, threadId, index, data))).current;
-  // fresh: just opened, start at the top; prepend: Load earlier grew the top, keep the reader's place.
-  const position = useRef({ height: 0, top: 0, bottom: false, fresh: true, prepend: false, shown: 0 });
-  // Set by the resize effect below: the chat's width as it last saw it, and putting the reader's card back (false: no card).
-  const chatWidth = useRef<number | null>(null), keepPlace = useRef<() => boolean>(() => false);
+  // An older page is measured against before it shows (reading-place.ts).
+  const loadedNow = useRef(loaded), olderArriving = useRef(() => {}); loadedNow.current = loaded;
+  const receive = useRef((threadId: string, index: number, data: ListResult) => { if (index > 0 && loadedNow.current.pages[index] !== data) olderArriving.current(); setLoaded(old => receivePage(old, threadId, index, data)); }).current;
+  // Just opened: the chat goes where it was left, or to the newest.
+  const fresh = useRef(true);
+  // Where the reader is (reading-place.ts); kept while bb hides the chat, and put back when it is shown again.
+  const place = useMemo(createReadingPlace, [selected]);
+  olderArriving.current = () => { if (scroll.current && !fresh.current) place.expectOlder(scroll.current, stay.current); };
+  // Set by the resize effect below: the chat's width as it last saw it.
+  const chatWidth = useRef<number | null>(null);
   // First unread message when the conversation opened; it keeps its divider after the thread is marked read.
   const mark = useRef<string | null>(null);
-  // Hold the restored place on open or the selected message when it expands.
-  const pin = useRef<{ target: HTMLElement | null; selector?: string; until: number; offset?: number; expansion?: true } | null>(null);
   // Reads count only once the open position settled: while messages above grow, the list briefly jumps past unread ones.
-  const [settled, setSettled] = useState(false), settle = useRef<ReturnType<typeof setTimeout>>(undefined), shownRef = useRef(0);
-  shownRef.current = Math.min(pages.length, depth);
+  // It has settled at the reader's first input, or 3 s after the chat opened.
+  const [settled, setSettled] = useState(false), settle = useRef<ReturnType<typeof setTimeout>>(undefined);
   const release = () => {
     clearTimeout(settle.current);
-    pin.current = null;
     restore.current = null;
-    if (position.current.fresh && scroll.current) {
-      const node = scroll.current;
-      position.current = { height: node.scrollHeight, top: node.scrollTop, bottom: node.scrollHeight - node.scrollTop - node.clientHeight < AT_BOTTOM, fresh: false, prepend: false, shown: shownRef.current };
-    }
+    if (fresh.current && scroll.current) { fresh.current = false; place.note(scroll.current); }
     setSettled(true);
   };
   function preserveMessageTop(event: React.MouseEvent<HTMLDivElement>) {
-    const node = event.currentTarget;
     const control = (event.target as Element).closest?.('[data-preserve-message-top]');
     const row = control?.closest<HTMLElement>('[data-history-ids]');
     const id = row?.dataset.historyIds?.split(' ')[0];
-    if (!row || !id) return;
-    pin.current = { target: row, selector: rowOf(id), offset: row.getBoundingClientRect().top - node.getBoundingClientRect().top, until: Date.now() + 400, expansion: true };
-    clearTimeout(settle.current);
-    settle.current = setTimeout(release, 400);
+    if (row && id) place.expand(event.currentTarget, row, id);
   }
   const sameContent = (a: ComposeDraft, b: ComposeDraft) => a.text === b.text && JSON.stringify(a.files) === JSON.stringify(b.files) && JSON.stringify(a.replyTarget) === JSON.stringify(b.replyTarget);
   function patchCompose(threadId: string, update: (draft: ComposeDraft) => ComposeDraft) { return writeDraft(threadId, update); }
@@ -1258,26 +1221,22 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
       setQueueNotice('Already sent — your edit was not applied.');
     } finally { await releaseEditHold(); } });
   }
-  // Short of the end the card is held where the jump put it, while rows slide in and pictures load above it.
-  useEffect(() => { if (!jump || !pages.length) return; const node = scroll.current, card = node?.querySelector<HTMLElement>(`[data-history-ids~="${jump}"]`); if (card && node) { release(); const header = node.querySelector<HTMLElement>('[data-conversation-header]')?.offsetHeight ?? 0; node.scrollTop += card.getBoundingClientRect().top - node.getBoundingClientRect().top - (jumpOffset.current ?? header); jumpOffset.current = null; if (!atEnd(node)) { pin.current = { target: card, selector: rowOf(jump), offset: card.getBoundingClientRect().top - node.getBoundingClientRect().top, until: Date.now() + 3000 }; settle.current = setTimeout(release, 3000); } setFlash(jump); setTimeout(() => setFlash(current => current === jump ? null : current), 1500); setJump(null); setOlder(false); } else { setOlder(true); setJump(null); } }, [jump, pages]);
+  // The card is held where the jump put it, while rows slide in and pictures load above it.
+  useEffect(() => { if (!jump || !pages.length) return; const node = scroll.current, card = node?.querySelector<HTMLElement>(`[data-history-ids~="${jump}"]`); if (card && node) { release(); const header = node.querySelector<HTMLElement>('[data-conversation-header]')?.offsetHeight ?? 0; place.hold(node, card, jump, jumpOffset.current ?? header, card.dataset.historyIds!.includes(' ') ? jump.replace(/:answer$/, '') : undefined); jumpOffset.current = null; setFlash(jump); setTimeout(() => setFlash(current => current === jump ? null : current), 1500); setJump(null); setOlder(false); } else { setOlder(true); setJump(null); } }, [jump, pages]);
   useLayoutEffect(() => {
     const node = scroll.current; if (!node || !pages.length) return;
-    const old = position.current, shownPages = Math.min(pages.length, depth);
-    if (old.fresh) {
-      const saved = restore.current?.threadId === selected ? restore.current : null, keep = saved?.bottom ? null : saved;
-      if (keep && pages.length < depth && pages.at(-1)?.nextCursor) return; // wait for the remembered pages
-      // Open where the reader left off when they left scrolled up (the New divider still marks what came since, and Scroll to
-      // latest is offered); otherwise at the newest message, with Jump to unread offered for the rows above it.
-      const anchor = keep?.anchor ? node.querySelector<HTMLElement>(`[data-history-ids~="${CSS.escape(keep.anchor)}"]`) : null;
-      node.scrollTop = anchor ? node.scrollTop + anchor.getBoundingClientRect().top - node.getBoundingClientRect().top - (keep!.offset ?? 0) : keep ? keep.top : node.scrollHeight; restore.current = null;
-      // Hold the place while the conversation finishes rendering: the remembered message, or the newest.
-      pin.current = !keep ? { target: null, until: Date.now() + 3000 } : anchor ? { target: anchor, selector: rowOf(keep!.anchor!), offset: keep!.offset ?? 0, until: Date.now() + 3000 } : null;
-      clearTimeout(settle.current); settle.current = setTimeout(release, pin.current ? 3000 : 0);
-    // Older pages render above, so one more shown page (Load earlier, or the reach back over quiet updates) grew the top: keep the place.
-    // The reader's card says how much grew; the total height, kept from the last scroll, would also count growth below it.
-    } else if (old.prepend || shownPages > old.shown) { if (!keepPlace.current()) node.scrollTop = old.top + node.scrollHeight - old.height; }
-    else if (old.bottom && !stay.current && !pin.current?.target) node.scrollTop = followTo(node.scrollTop, node.scrollHeight, node.clientHeight);
-    position.current = { height: node.scrollHeight, top: node.scrollTop, bottom: node.scrollHeight - node.scrollTop - node.clientHeight < AT_BOTTOM, fresh: false, prepend: false, shown: shownPages };
+    // Older or newer pages, and anything else in them, are a layout change like any other.
+    if (!fresh.current) { place.restore(node, stay.current, undefined, true); return; }
+    const saved = restore.current?.threadId === selected ? restore.current : null, keep = saved?.bottom ? null : saved;
+    if (keep && pages.length < depth && pages.at(-1)?.nextCursor) return; // wait for the remembered pages
+    // Open where the reader left off when they left scrolled up (the New divider still marks what came since, and Scroll to
+    // latest is offered); otherwise at the newest message, with Jump to unread offered for the rows above it.
+    const anchor = keep?.anchor ? node.querySelector<HTMLElement>(rowOf(keep.anchor)) : null;
+    fresh.current = false; restore.current = null;
+    if (anchor) place.hold(node, anchor, keep!.anchor!, keep!.offset ?? 0);
+    else if (keep) { node.scrollTop = keep.top; place.note(node); }
+    else place.openEnd(node);
+    clearTimeout(settle.current); settle.current = setTimeout(release, keep && !anchor ? 0 : 3000);
   }, [pages, depth]);
   const visibleOpenIds = useRef(new Set<string>());
   // The top row of the last scroll frame, so saving the place does not walk the history again.
@@ -1291,27 +1250,15 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
     visibleOpenIds.current = next;
   };
   useEffect(() => {
-    const node = scroll.current, list = node?.querySelector('[aria-label=History]');
-    if (!node || !list) return;
-    const hold = () => {
-      const held = pin.current; if (!held || Date.now() > held.until) { if (held) release(); return; }
-      const header = node.querySelector<HTMLElement>('.sticky')?.offsetHeight ?? 0;
-      const target = held.selector ? live(node, held.target, held.selector) : null;
-      if (held.selector && !target) return;
-      node.scrollTop = target ? node.scrollTop + target.getBoundingClientRect().top - node.getBoundingClientRect().top - (held.offset ?? header) : node.scrollHeight;
-      if (held.expansion) {
-        const { scrollHeight, scrollTop, clientHeight } = node;
-        Object.assign(position.current, { height: scrollHeight, top: scrollTop, bottom: scrollHeight - scrollTop - clientHeight < AT_BOTTOM });
-      }
-    };
+    const node = scroll.current; if (!node) return;
+    const input = () => { release(); place.interrupt(node); };
     const events = ['wheel', 'touchstart', 'pointerdown', 'keydown'] as const;
-    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(hold); observer?.observe(list);
-    for (const name of events) node.addEventListener(name, release, { passive: true });
-    return () => { observer?.disconnect(); for (const name of events) node.removeEventListener(name, release); };
+    for (const name of events) node.addEventListener(name, input, { passive: true });
+    return () => { for (const name of events) node.removeEventListener(name, input); };
   }, [selected]);
   // Temporary diagnostic, see jump-log.ts.
   const jumpState = useRef<Record<string, unknown>>({}); jumpState.current = { pages: pages.length, depth, window: !!activeWindow, transcript };
-  useEffect(() => { const node = scroll.current; if (!node || !selected) return; return watchJumps(node, selected, () => ({ ...jumpState.current, ...position.current, pin: !!pin.current, hidden: !node.offsetParent })); }, [selected]);
+  useEffect(() => { const node = scroll.current; if (!node || !selected) return; return watchJumps(node, selected, () => ({ ...jumpState.current, ...place.state(), fresh: fresh.current, hidden: !node.offsetParent })); }, [selected]);
   // As in bb's chat the conversation scrolls under the composer to the bottom of the window: the composer stack floats over
   // its end, and the column's bottom padding follows the stack's height, so a growing stack still pushes the chat up. The stack stops short of the scrollbar.
   const stack = useRef<HTMLDivElement>(null), [scrollbar, setScrollbar] = useState(0);
@@ -1340,9 +1287,9 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
       if (column) {
         // Shrinking the padding by more than the reader is scrolled up would make the browser clamp the scroll and move the
         // chat, so above the bottom it shrinks only that far; the rest goes once the reader reaches the bottom.
-        const gap = node.scrollHeight - node.scrollTop - node.clientHeight, bottom = gap <= AT_BOTTOM;
-        const padding = `${bottom ? box.offsetHeight : Math.max(box.offsetHeight, (parseFloat(column.style.paddingBottom) || 0) - gap)}px`;
-        if (column.style.paddingBottom !== padding) { column.style.paddingBottom = padding; if (bottom && !pin.current && !stay.current) node.scrollTop = node.scrollHeight - node.clientHeight - gap; }
+        const gap = node.scrollHeight - node.scrollTop - node.clientHeight;
+        const padding = `${gap <= AT_BOTTOM ? box.offsetHeight : Math.max(box.offsetHeight, (parseFloat(column.style.paddingBottom) || 0) - gap)}px`;
+        if (column.style.paddingBottom !== padding) { column.style.paddingBottom = padding; place.restore(node, stay.current); }
       }
       setScrollbar(node.offsetWidth - node.clientWidth);
     };
@@ -1351,84 +1298,39 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   }, [selected]);
   // The conversation moves by itself only for a reader at the very bottom: it follows new messages there, and keeps the
   // bottom edge when the visible area shrinks or grows (the phone keyboard, the window resized). A reader scrolled up even a
-  // little keeps their place: messages grow below and nothing above moves.
+  // little keeps their place: messages grow below and nothing above moves (reading-place.ts).
   useEffect(() => {
-    const node = scroll.current; if (!node || typeof ResizeObserver === 'undefined') return;
-    // The distance from the bottom is kept from the last scroll; by the time the observer runs the browser may already
-    // have clamped scrollTop, so it cannot be derived then.
-    let height = node.clientHeight, width = node.clientWidth, gap = node.scrollHeight - node.scrollTop - height, content = node.scrollHeight;
+    const node = scroll.current; if (!node) return;
+    let width = node.clientWidth;
     chatWidth.current = width;
-    // A narrower or wider chat rewraps every card; the card at the top of the view (and its offset), noted on each scroll,
-    // is put back where it was so the reader keeps their place (the browser's own scroll anchoring is off here).
-    // Kept by its first id too: a card re-rendered under the same id (an answer split from its question) is found again.
-    // el is the first visible block of that card (its row when it has none), or in a block with a picture or embed what is at the
-    // view's top: one above it growing moves what is under it, not the block's or card's top. rowOffset serves the row found again by id.
-    // top: the scroll offset the card was noted at. owed: what a correction could not scroll because the chat was too short.
-    let anchor: { el: HTMLElement; id: string; itemId?: string; offset: number; rowOffset: number; top: number; owed: number } | null = null;
-    // Content that changed height since the last note is put right first, or the new note would adopt the shifted card.
-    const remember = () => { if (gap > AT_BOTTOM && !pin.current) keep(); const { view, first: top, shown } = rowsInView(node), row = top?.row; topRow.current = row ?? null; recordVisible(node, shown); if (owing()) return; const items = Array.from(row?.querySelectorAll<HTMLElement>('[data-item-id]') ?? []), itemEl = items.find(item => item.getBoundingClientRect().bottom > view + 1) ?? items[0], grouped = !!row?.querySelector('[data-update-group]'); let el = row && (reaching(grouped ? itemEl : row.firstElementChild, view + 1) || (grouped ? itemEl : row) || row);
-      // A picture or embed above the reading line inside the block loads and moves what is under it: note what is at the line.
-      while (el && el !== row && el.getBoundingClientRect().top < view && el.querySelector('img,iframe')) { const inner = reaching(el, view + 1); if (!inner) break; el = inner; }
-      const topOf = (element: HTMLElement) => (element === row ? top!.top : element.getBoundingClientRect().top) - view; anchor = row && el ? { el, id: row.dataset.historyIds!.split(' ')[0]!, itemId: itemEl?.dataset.itemId, offset: topOf(el), rowOffset: topOf(itemEl ?? row), top: node.scrollTop, owed: 0 } : null; };
-    const anchored = () => { if (!anchor) return null; if (anchor.itemId) { const byItem = node.querySelector<HTMLElement>(`[aria-label=History] [data-item-id="${CSS.escape(anchor.itemId)}"]`); if (byItem?.closest('[data-update-group]')) { if (!anchor.el.isConnected || !byItem.contains(anchor.el)) anchor = { ...anchor, el: byItem, offset: anchor.rowOffset }; return anchor.el.isConnected ? anchor.el : byItem; } } const el = live(node, anchor.el, rowOf(anchor.id)); if (el && el !== anchor.el) anchor = { ...anchor, el, offset: anchor.rowOffset }; return el; };
-    // The browser moved the offset since the note only because the chat got too short for it: not the reader's scroll.
-    const clamped = () => anchor!.top > node.scrollHeight - node.clientHeight && node.scrollTop >= node.scrollHeight - node.clientHeight - 1;
-    // While a correction is owed and nobody has scrolled or taken over the place, the note stands and the chat's end, where
-    // the reader is only for want of room, is not followed.
-    const owing = () => !pin.current && !!anchored() && Math.abs(anchor!.owed) > 1 && (node.scrollTop === anchor!.top || clamped());
-    // Adds what changed above the noted card to the scroll offset, so a scroll since the note stays. An offset the browser
-    // clamped to a now shorter chat is not a scroll: the card goes back to where it was. What the chat is too short to
-    // scroll now is owed to a later layout, until the reader scrolls.
-    const keep = () => {
-      const el = anchored(); if (!el) return false;
-      const now = node.scrollTop, cut = clamped();
-      if (!cut && now !== anchor!.top) anchor!.owed = 0;
-      const drift = el.getBoundingClientRect().top - node.getBoundingClientRect().top - anchor!.offset;
-      const delta = (cut ? drift : drift + now - anchor!.top) + anchor!.owed, write = Math.abs(delta) > 1; // a write ends a smooth scroll, so not for rounding
-      if (write) node.scrollTop = now + delta;
-      if (write || anchor!.owed) { const scrolled = node.scrollTop - now; anchor!.owed = delta - scrolled; anchor!.offset += drift - scrolled; anchor!.rowOffset += drift - scrolled; anchor!.top = node.scrollTop; }
-      return true;
-    };
-    keepPlace.current = () => !!node.clientHeight && !pin.current && keep();
-    let anchorFrame = 0;
+    let scrollFrame = 0;
+    const seen = (rows: ReturnType<typeof rowsInView>) => { topRow.current = rows.first?.row ?? null; recordVisible(node, rows.shown); };
     // A width change the observer has not seen yet: the browser may have clamped the offset, which says nothing about the reader.
-    const track = () => { if (!node.clientHeight || node.clientWidth !== width || Date.now() - resizedAt.current < 500) return; if (node.clientHeight === height) { if (!owing()) gap = node.scrollHeight - node.scrollTop - node.clientHeight; position.current = { ...position.current, height: node.scrollHeight, top: node.scrollTop, bottom: gap < AT_BOTTOM }; } content = node.scrollHeight; if (!anchorFrame) anchorFrame = requestAnimationFrame(() => { anchorFrame = 0; remember(); }); };
-    // The conversation also grows at its end after a send (the bubble, the robot, the actions render a moment later):
-    // a reader who was at the bottom stays there.
+    const track = () => { if (!node.clientHeight || node.clientWidth !== width || Date.now() - resizedAt.current < 500) return; if (!scrollFrame) scrollFrame = requestAnimationFrame(() => { scrollFrame = 0; seen(place.frame(node, stay.current)); }); };
     // Every frame of a resize (a sidebar opening, the window dragged) rewraps the whole conversation, which made the UI lag.
     // While it lasts, cards out of view skip layout at the height they had (content-visibility); when it settles they are
-    // laid out once at the new width and the reader's card is put back in place.
+    // laid out once at the new width and the reader's place is restored.
     let settle: ReturnType<typeof setTimeout> | undefined;
     const cards = () => Array.from(node.querySelectorAll<HTMLElement>('[aria-label=History] > *'));
     const settled = () => {
-      settle = undefined; remember(); for (const card of cards()) card.style.contentVisibility = card.style.containIntrinsicSize = '';
-      resizedAt.current = Date.now(); // cards laid out again settle a moment later (embeds report their height); keep the anchor that long
-      if (pin.current) return;
-      if (gap > AT_BOTTOM) keep();
-      else if (!stay.current) node.scrollTop = node.scrollHeight - node.clientHeight;
+      settle = undefined; for (const card of cards()) card.style.contentVisibility = card.style.containIntrinsicSize = '';
+      resizedAt.current = Date.now(); // cards laid out again settle a moment later (embeds report their height)
+      place.settle(node, stay.current);
     };
-    // Hidden (display: none while bb shows another page) every size reads 0 and the browser may drop the scroll offset, so
-    // nothing is noted then; on return the reader's card, or the bottom, is put back.
-    let hidden = false;
-    const observer = new ResizeObserver(() => {
-      const next = node.clientHeight;
-      if (!next && !node.clientWidth) { hidden = true; return; }
-      if (hidden) { hidden = false; if (!pin.current && node.clientWidth === width) { const el = gap > AT_BOTTOM ? anchored() : null; if (el) { node.scrollTop += el.getBoundingClientRect().top - node.getBoundingClientRect().top - anchor!.offset; anchor!.top = node.scrollTop; } else if (gap <= AT_BOTTOM && !stay.current) node.scrollTop = node.scrollHeight - next; height = next; content = node.scrollHeight; return; } }
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => {
+      // Hidden (display: none while bb shows another page) every size reads 0 and the browser may drop the scroll offset.
+      if (!node.clientHeight && !node.clientWidth) { place.hide(node); return; }
       if (node.clientWidth !== width) {
         width = chatWidth.current = node.clientWidth; resizedAt.current = Date.now();
         if (!settle) { const measured = cards().map(card => { const style = getComputedStyle(card); return { card, height: card.offsetHeight - parseFloat(style.borderTopWidth) - parseFloat(style.borderBottomWidth) - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom) }; }); for (const { card, height } of measured) { card.style.containIntrinsicSize = `auto ${height}px`; card.style.contentVisibility = 'auto'; } }
         clearTimeout(settle); settle = setTimeout(settled, 500);
       }
-      // A reader scrolled up keeps the card at the top of the view where it was, whatever changed height above it (a robot
-      // gone, a work log folded, an update joining its group, a rewrap); growth below it moves nothing.
-      if (!pin.current) {
-        if (gap > AT_BOTTOM) keep();
-        else if (!stay.current) node.scrollTop = followTo(node.scrollTop, node.scrollHeight, next);
-      }
-      height = next; content = node.scrollHeight; if (Date.now() - resizedAt.current >= 500 && !owing()) gap = node.scrollHeight - node.scrollTop - next;
+      place.restore(node, stay.current);
     });
-    observer.observe(node); if (node.firstElementChild) observer.observe(node.firstElementChild); node.addEventListener('scroll', track, { passive: true }); remember();
-    return () => { chatWidth.current = null; keepPlace.current = () => false; cancelAnimationFrame(anchorFrame); observer.disconnect(); node.removeEventListener('scroll', track); if (settle) { clearTimeout(settle); for (const card of cards()) card.style.contentVisibility = card.style.containIntrinsicSize = ''; } };
+    observer?.observe(node); if (node.firstElementChild) observer?.observe(node.firstElementChild); node.addEventListener('scroll', track, { passive: true });
+    if (!fresh.current && !place.placed) place.note(node); else place.restore(node, stay.current);
+    seen(rowsInView(node));
+    return () => { chatWidth.current = null; cancelAnimationFrame(scrollFrame); observer?.disconnect(); node.removeEventListener('scroll', track); if (settle) { clearTimeout(settle); for (const card of cards()) card.style.contentVisibility = card.style.containIntrinsicSize = ''; } };
   }, [selected]);
   // Flip the popup above the selection when it would be clipped by the bottom of the scroll area.
   useLayoutEffect(() => {
@@ -1588,7 +1490,7 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   // Folding a long last update back when a turn starts (a queued message sent) would cut the chat's end under a reader
   // near it and drop them to the bottom, so the one shown in full stays so until a newer message takes its place.
   const fullTail = useRef<string | null>(null);
-  if (position.current.fresh && pages.length) mark.current = items.find(isUnread)?.id ?? null;
+  if (fresh.current && pages.length) mark.current = items.find(isUnread)?.id ?? null;
   const unreadCount = items.filter(isUnread).length;
   // The contact's badge also counts unread messages older than the loaded pages; without this the button would never lead to them.
   const unreadOlder = shown.at(-1)?.nextCursor ? Math.max(0, current.unread - ('questions' in current ? current.questions ?? 0 : 0) - items.filter(item => isUnread(item) && item.kind !== 'for_me').length) : 0;
@@ -1631,12 +1533,11 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   // The poll tick still refreshes scheduled labels even when the queue snapshot is identical.
   const scheduledLabelTick = scheduledQueue ? queueVersion : 0;
   const queueCard = useMemo(() => (<QueueCard reorderEpoch={reorderEpoch} scheduleEpoch={scheduleEpoch} briefRowId={briefRowId} rows={shownQueue.filter(row => row.threadId === selected)} mergeable={rowLinks && !rowLinks.replying ? new Set([...mergeableQueueRows(queue.filter(row => row.threadId === selected))].filter(id => !rowLinks.linked.includes(id))) : NO_ROWS} onMerge={(earlier, later) => void mergeQueueRows(earlier, later)} merging={merging} pending={[...pendingQueue.filter(row => row.threadId === selected && !landedPending.has(row.id)).map(row => row.text), ...waitingHandoffs.map(rowText)]} waitReason={queueWait} sourceBrand={row => !row.senderThreadId && row.originPluginId && !['agent-hub', 'answers'].includes(row.originPluginId) ? pluginBrands.find(brand => brand.id === row.originPluginId) ?? null : null} sourceName={row => row.senderThreadId ? sidebarThreads.find(thread => thread.id === row.senderThreadId)?.title ?? null : landsInChat(row) && row.originPluginId ? null : (row.originPluginId ? pluginBrands.find(brand => brand.id === row.originPluginId)?.name ?? row.originPluginId : null) ?? (row.origin === 'cli' ? 'CLI' : null)} projectId={current?.projectId} edit={queueEdit} onEdit={(row, update) => update ? setQueueEdit(current => current?.id === row.id ? { ...current, ...update } : current) : void startQueueEdit(row)} onFinish={(row, save) => void finishQueueEdit(row, save)} onSend={row => void sendQueued(row)} onDelete={row => void deleteQueueRow(row)} onSchedule={(row, sendAt) => void queueAction(() => sdk.threads.queuedMessages.update({ threadId: row.threadId, queuedMessageId: row.id, expectedUpdatedAt: row.updatedAt, sendAt }).catch(e => { setScheduleEpoch(n => n + 1); if (alreadyBeingSent(e)) setQueueNotice('Already sent — send time did not change.'); else throw e; }))} onReorder={(row, previousQueuedMessageId, nextQueuedMessageId) => void queueAction(() => sdk.threads.queuedMessages.reorder({ threadId: row.threadId, queuedMessageId: row.id, previousQueuedMessageId, nextQueuedMessageId }).catch(e => { setReorderEpoch(n => n + 1); if (alreadyBeingSent(e)) setQueueNotice('Already sent — order did not change.'); else throw e; }))} />), [reorderEpoch, scheduleEpoch, briefRowId, scheduledLabelTick, rowLinks, queue, pendingQueue, landedPending, sentNow, liveRows, waitingHandoffs, selected, queueEdit, merging, openThread?.providerId, openThread?.environment?.id, openThread?.host?.id, sidebarThreads, pluginBrands, current?.projectId, sdk, rpc]);
-  // Activity uses display:none, so restore the offset before the first visible paint.
-  const keptTop = useRef<number | null>(null);
+  // Activity uses display:none, so restore the place before the first visible paint.
   useLayoutEffect(() => {
-    const node = scroll.current;
-    if (node && keptTop.current !== null) node.scrollTop = keptTop.current;
-    return () => { if (node) keptTop.current = node.scrollTop; };
+    const node = scroll.current; if (!node) return;
+    place.restore(node, stay.current);
+    return () => place.hide(node);
   }, []);
   // The editor sits in the edited bubble; the bottom composer keeps its own draft meanwhile.
   const sentEditor = editing ? <><Composer key={`edit:${editing.seq}`} editMode autoFocus label="Edit message" sendLabel="Save" placeholder="Edit message" header={<div data-sent-message-edit-cap className="flex min-h-7 items-center gap-1.5 px-3 pt-1.5 text-xs text-subtle-foreground"><Icon name="Edit" aria-hidden className="size-3.5 shrink-0" /><span>Editing message</span><Button type="button" size="sm" variant="ghost" className="ml-auto h-6 px-2 text-xs" onClick={() => setSentEdit(null)}>Cancel</Button></div>} value={editing.text} onChange={text => setSentEdit(current => current && { ...current, text })} attachments={editing.files} onAttachments={update => setSentEdit(current => current && { ...current, files: update(current.files) })} projectId={current?.projectId} pending={editPending} onSend={() => void submitSentEdit()} onCancel={() => setSentEdit(null)} />{editError && <p role="alert" className="px-1 pt-1 text-xs text-destructive">{editError}</p>}</> : null;
@@ -1644,10 +1545,10 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   const replyWholeMessage = useCallback((target: ReplyTarget) => { if (target.threadId !== selected) return; recall.current = null; patchCompose(target.threadId, draft => ({ ...draft, replyTarget: target, historyInput: undefined })); requestAnimationFrame(() => document.querySelector<HTMLElement>('[role="textbox"][aria-label="Send message"]')?.focus()); }, [selected]);
   return <ReplyMessageContext.Provider value={replyWholeMessage}><FullTranscriptContext.Provider value={openTranscript}><EditSentContext.Provider value={editSentValue}><SentEditorContext.Provider value={sentEditor}><RefreshContext.Provider value={sharedRefresh}><AnsweringContext.Provider value={answering}><WorkBoardContext.Provider value={workBoard ?? null}><ComposerThread.Provider value={selected ?? null}><div ref={grid} className="relative grid h-full grid-cols-[minmax(0,1fr)]">
     {bbChat && selected ? <div className="flex min-h-0 min-w-0 flex-col">{mobileHeader}<ThreadChat key={selected} threadId={selected} variant="full" className="min-h-0 flex-1" /></div> :
-    <div className={`relative flex min-h-0 min-w-0 flex-col ${!selected ? 'max-[639px]:hidden' : ''}`}><div ref={scroll} onClickCapture={preserveMessageTop} inert={transcript || undefined} aria-hidden={transcript || undefined} style={transcript ? {visibility:'hidden'} : undefined} className="relative min-h-0 flex-1 overflow-auto [overflow-anchor:none]" onMouseUp={capture} onKeyUp={event => { if (event.key !== 'Escape' && event.key !== 'Tab') capture(event); }} onKeyDown={event => { if (event.key === 'Tab' && selectionBar && !event.shiftKey) { event.preventDefault(); popup.current?.querySelector<HTMLElement>('button')?.focus(); } }} onScroll={event => { const node = event.currentTarget; if (!node.clientHeight || latestFrame.current || Date.now() - resizedAt.current < 500 || (chatWidth.current !== null && node.clientWidth !== chatWidth.current)) return; latestFrame.current = requestAnimationFrame(() => { latestFrame.current = 0; checkLatest(); position.current = { ...position.current, height: node.scrollHeight, top: node.scrollTop, bottom: node.scrollHeight - node.scrollTop - node.clientHeight < AT_BOTTOM }; if (selected && !position.current.fresh) { scrollPending.current = { threadId: selected, top: node.scrollTop, depth, ...(atEnd(node) ? { bottom: true as const } : {}) }; if (!scrollTimer.current) scrollTimer.current = setTimeout(() => { const pending = scrollPending.current; if (pending && pending.threadId === selected) { const place = placeRow(node, topRow.current); if (place) Object.assign(pending, { anchor: place.row.dataset.historyIds!.split(' ')[0], offset: place.offset }); } saveScroll(); }, 200); } }); }}>
+    <div className={`relative flex min-h-0 min-w-0 flex-col ${!selected ? 'max-[639px]:hidden' : ''}`}><div ref={scroll} onClickCapture={preserveMessageTop} inert={transcript || undefined} aria-hidden={transcript || undefined} style={transcript ? {visibility:'hidden'} : undefined} className="relative min-h-0 flex-1 overflow-auto [overflow-anchor:none]" onMouseUp={capture} onKeyUp={event => { if (event.key !== 'Escape' && event.key !== 'Tab') capture(event); }} onKeyDown={event => { if (event.key === 'Tab' && selectionBar && !event.shiftKey) { event.preventDefault(); popup.current?.querySelector<HTMLElement>('button')?.focus(); } }} onScroll={event => { const node = event.currentTarget; if (!node.clientHeight || latestFrame.current || Date.now() - resizedAt.current < 500 || (chatWidth.current !== null && node.clientWidth !== chatWidth.current)) return; latestFrame.current = requestAnimationFrame(() => { latestFrame.current = 0; checkLatest(); if (selected && !fresh.current) { scrollPending.current = { threadId: selected, top: node.scrollTop, depth, ...(atEnd(node) ? { bottom: true as const } : {}) }; if (!scrollTimer.current) scrollTimer.current = setTimeout(() => { const pending = scrollPending.current; if (pending && pending.threadId === selected) { const place = placeRow(node, topRow.current); if (place) Object.assign(pending, { anchor: place.row.dataset.historyIds!.split(' ')[0], offset: place.offset }); } saveScroll(); }, 200); } }); }}>
       {!selected && <EmptyState icon="MessageQuestion" title="Pick a conversation">Answers are grouped by thread. Open one to read it from the start and reply with quotes.</EmptyState>}
       {/* A column at least as tall as the view, so a short chat still keeps the composer at the bottom, as bb's chat does; clip (not hidden, which would break sticky) cuts bb's hidden voice textarea that hangs 7px below the composer and made short chats scroll. */}
-      {selected && <div data-chat-column className="flex min-h-full flex-col overflow-clip" style={{ '--scrollbar': `${scrollbar}px`, '--answers-header-height': `${headerHeight}px` } as CSSProperties}>{mobileHeader}{older && <p role="status" className="px-4 text-xs">Message is outside stored Agent Hub history — <button type="button" className="underline" onClick={openTranscript}>Full transcript</button></p>}<HistoryPage key={selected} threadId={selected} index={0} unread={current?.unread} {...{ depth, receive }} />{pages.at(-1)?.nextCursor && <EarlierLoader loading={windowLoading || pages.length < depth} enabled={settled} onLoad={() => { if (activeWindow) { void loadWindow(false); return; } position.current.prepend = true; setDepth(d => Math.max(d, pages.length + 1)); }} />}<ActivityContext.Provider value={activity}><WaitContext.Provider value={wait}><ActivityLabelContext.Provider value={activityLabel}><History launchBrief={launchBrief} key={selected} threadId={selected} groups={historyGroups} autoOpenKeys={autoOpenKeys} flash={flash} markId={mark.current} settled={settled && !transcript} onJump={jumpTo} /></ActivityLabelContext.Provider></WaitContext.Provider></ActivityContext.Provider>{activeWindow?.page.newerCursor && <EarlierLoader loading={windowLoading} label="Load newer" enabled={settled} onLoad={() => void loadWindow(true)} />}{optimistic.some(b => b.threadId === selected && !joined.includes(b)) && <ul inert aria-label="Sending" className="pl-4 pr-[max(0px,calc(1rem-var(--scrollbar,0px)))] [&>li]:border-t [&>li]:border-border-seam">{optimistic.filter(b => b.threadId === selected && !joined.includes(b)).map(b => <ItemCard key={b.id} item={sendingItem(b, recipients?.recipients.find(r => r.threadId === b.threadId))} chat markable={false} replyToOwn={false} />)}</ul>}
+      {selected && <div data-chat-column className="flex min-h-full flex-col overflow-clip" style={{ '--scrollbar': `${scrollbar}px`, '--answers-header-height': `${headerHeight}px` } as CSSProperties}>{mobileHeader}{older && <p role="status" className="px-4 text-xs">Message is outside stored Agent Hub history — <button type="button" className="underline" onClick={openTranscript}>Full transcript</button></p>}<HistoryPage key={selected} threadId={selected} index={0} unread={current?.unread} {...{ depth, receive }} />{pages.at(-1)?.nextCursor && <EarlierLoader loading={windowLoading || pages.length < depth} enabled={settled} onLoad={() => { if (activeWindow) { void loadWindow(false); return; } setDepth(d => Math.max(d, pages.length + 1)); }} />}<ActivityContext.Provider value={activity}><WaitContext.Provider value={wait}><ActivityLabelContext.Provider value={activityLabel}><History launchBrief={launchBrief} key={selected} threadId={selected} groups={historyGroups} autoOpenKeys={autoOpenKeys} flash={flash} markId={mark.current} settled={settled && !transcript} onJump={jumpTo} /></ActivityLabelContext.Provider></WaitContext.Provider></ActivityContext.Provider>{activeWindow?.page.newerCursor && <EarlierLoader loading={windowLoading} label="Load newer" enabled={settled} onLoad={() => void loadWindow(true)} />}{optimistic.some(b => b.threadId === selected && !joined.includes(b)) && <ul inert aria-label="Sending" className="pl-4 pr-[max(0px,calc(1rem-var(--scrollbar,0px)))] [&>li]:border-t [&>li]:border-border-seam">{optimistic.filter(b => b.threadId === selected && !joined.includes(b)).map(b => <ItemCard key={b.id} item={sendingItem(b, recipients?.recipients.find(r => r.threadId === b.threadId))} chat markable={false} replyToOwn={false} />)}</ul>}
         {/* The agent works on its own (woken by a child, a plugin, a script): the robot walks at the end of the chat, unless
             a pending owner message already shows it. */}
         {selected && <ThreadPlan key={`plan:${selected}`} threadId={selected} />}
@@ -1663,7 +1564,7 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
         {error && <p role="alert" className="mt-1 rounded-md bg-background px-2 text-xs text-destructive">{error}</p>}
       </div>}
       {!draft && error && <p role="alert">{error}</p>}
-    </div>{/* The reader opened at the newest: the unread rows above stay unread until seen, and this jumps to the first of them (set at once, so no row in between is passed over and counted as read). */}{selected && !transcript && !activeWindow && <div data-keeps-keyboard className="pointer-events-none absolute inset-x-0 z-20 flex justify-center" style={{ top: headerHeight + 8, right: scrollbar }}><button type="button" aria-label="Jump to unread" aria-hidden={!(unreadAbove && unreadCount > 0 || unreadOlder > 0)} tabIndex={unreadAbove && unreadCount > 0 || unreadOlder > 0 ? 0 : -1} className={`answers-hit pointer-events-auto flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-border bg-background px-3 text-xs font-medium transition-all duration-200 hover:bg-accent ${unreadAbove && unreadCount > 0 || unreadOlder > 0 ? 'translate-y-0 opacity-100' : 'pointer-events-none invisible -translate-y-2 opacity-0'}`} onClick={() => { if (unreadOlder) { void rpc.call('list', { view: 'unread', threadId: selected, order: 'activity', limit: 50 }).then(page => { const oldest = page.items.filter(item => item.kind !== 'for_me').at(-1); if (oldest) jumpTo(oldest.id); }).catch(e => setSearchError(errorText(e))); return; } const node = scroll.current, divider = node?.querySelector<HTMLElement>('[aria-label=History] [data-new]'); if (!node || !divider) return; release(); node.scrollTop = divider.offsetTop - (node.querySelector<HTMLElement>('.sticky')?.offsetHeight ?? 0); }}><Icon name="ArrowUp" aria-hidden className="size-4" />{unreadCount + unreadOlder} unread</button></div>}{selected && <div ref={stack} inert={transcript || undefined} aria-hidden={transcript || undefined} data-composer-stack className="absolute bottom-0 left-0 z-[1] bg-background pb-2 pl-4" style={{ visibility: transcript ? 'hidden' : undefined, right: scrollbar, paddingRight: Math.max(0, 16 - scrollbar) }}>{/* bb's own "Scroll to latest" button, over the composer, once the last message is out of sight below; centred on the whole column, scroll bar included. The stack itself keeps the history's 1rem on both sides. */}<div className="pointer-events-none absolute left-0 -top-11 flex justify-center" style={{ right: -scrollbar }}><button type="button" aria-label="Scroll to latest" aria-hidden={!farFromEnd} tabIndex={farFromEnd ? 0 : -1} className={`answers-hit pointer-events-auto z-20 flex size-8 cursor-pointer items-center justify-center rounded-full border border-border bg-background transition-all duration-200 hover:bg-accent ${farFromEnd ? 'translate-y-0 opacity-100' : 'pointer-events-none invisible translate-y-2 opacity-0'}`} onClick={() => { release(); if (activeWindow) { setHistoryWindow(null); position.current.bottom = true; } scroll.current?.scrollTo({ top: scroll.current.scrollHeight, behavior: 'smooth' }); }}><Icon name="ArrowDown" aria-hidden className={`size-4 ${working && farFromEnd ? 'animate-shine-icon' : ''}`} /></button></div><QuestionStack key={selected} threadId={selected}><Reveal key={`pending:${selected}`} id={`pending:${selected}`} show={!!openThread?.hasPendingInteraction}><div data-promptbox-shell className={stackShell}><PendingInteractions key={selected} threadId={selected} projectId={openThread?.projectId} pending={!!openThread?.hasPendingInteraction} status={openThread?.status} stacked /></div></Reveal><ThreadQuestions key={selected} threadId={selected} shell={stackShell} /></QuestionStack><OwedCard key={`owed:${selected}`} threadId={selected} newest={historyGroups.at(-1)} working={working} onJump={jumpTo} /><Reveal key={`queue:${selected}`}  id={`queue:${selected}`} retainOnHide={false} show={waitingHandoffs.length > 0 || pendingQueue.some(row => row.threadId === selected) || (queueOf === selected ? shownQueue.some(row => row.threadId === selected) : null)}>{queueCard}</Reveal>{(queueError || queueReadError) && <p role="alert" className="text-xs text-destructive">{queueError || queueReadError}</p>}{queueNotice && <p role="status" className="text-xs text-muted-foreground">{queueNotice}</p>}<div className="relative z-20"><DraftComposer subscribe={subscribeDraft} read={readCompose}>{compose => {
+    </div>{/* The reader opened at the newest: the unread rows above stay unread until seen, and this jumps to the first of them (set at once, so no row in between is passed over and counted as read). */}{selected && !transcript && !activeWindow && <div data-keeps-keyboard className="pointer-events-none absolute inset-x-0 z-20 flex justify-center" style={{ top: headerHeight + 8, right: scrollbar }}><button type="button" aria-label="Jump to unread" aria-hidden={!(unreadAbove && unreadCount > 0 || unreadOlder > 0)} tabIndex={unreadAbove && unreadCount > 0 || unreadOlder > 0 ? 0 : -1} className={`answers-hit pointer-events-auto flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-border bg-background px-3 text-xs font-medium transition-all duration-200 hover:bg-accent ${unreadAbove && unreadCount > 0 || unreadOlder > 0 ? 'translate-y-0 opacity-100' : 'pointer-events-none invisible -translate-y-2 opacity-0'}`} onClick={() => { if (unreadOlder) { void rpc.call('list', { view: 'unread', threadId: selected, order: 'activity', limit: 50 }).then(page => { const oldest = page.items.filter(item => item.kind !== 'for_me').at(-1); if (oldest) jumpTo(oldest.id); }).catch(e => setSearchError(errorText(e))); return; } const node = scroll.current, divider = node?.querySelector<HTMLElement>('[aria-label=History] [data-new]'); if (!node || !divider) return; release(); place.interrupt(node); node.scrollTop = divider.offsetTop - (node.querySelector<HTMLElement>('.sticky')?.offsetHeight ?? 0); place.note(node); }}><Icon name="ArrowUp" aria-hidden className="size-4" />{unreadCount + unreadOlder} unread</button></div>}{selected && <div ref={stack} inert={transcript || undefined} aria-hidden={transcript || undefined} data-composer-stack className="absolute bottom-0 left-0 z-[1] bg-background pb-2 pl-4" style={{ visibility: transcript ? 'hidden' : undefined, right: scrollbar, paddingRight: Math.max(0, 16 - scrollbar) }}>{/* bb's own "Scroll to latest" button, over the composer, once the last message is out of sight below; centred on the whole column, scroll bar included. The stack itself keeps the history's 1rem on both sides. */}<div className="pointer-events-none absolute left-0 -top-11 flex justify-center" style={{ right: -scrollbar }}><button type="button" aria-label="Scroll to latest" aria-hidden={!farFromEnd} tabIndex={farFromEnd ? 0 : -1} className={`answers-hit pointer-events-auto z-20 flex size-8 cursor-pointer items-center justify-center rounded-full border border-border bg-background transition-all duration-200 hover:bg-accent ${farFromEnd ? 'translate-y-0 opacity-100' : 'pointer-events-none invisible translate-y-2 opacity-0'}`} onClick={() => { release(); if (activeWindow) setHistoryWindow(null); if (scroll.current) place.fly(scroll.current); }}><Icon name="ArrowDown" aria-hidden className={`size-4 ${working && farFromEnd ? 'animate-shine-icon' : ''}`} /></button></div><QuestionStack key={selected} threadId={selected}><Reveal key={`pending:${selected}`} id={`pending:${selected}`} show={!!openThread?.hasPendingInteraction}><div data-promptbox-shell className={stackShell}><PendingInteractions key={selected} threadId={selected} projectId={openThread?.projectId} pending={!!openThread?.hasPendingInteraction} status={openThread?.status} stacked /></div></Reveal><ThreadQuestions key={selected} threadId={selected} shell={stackShell} /></QuestionStack><OwedCard key={`owed:${selected}`} threadId={selected} newest={historyGroups.at(-1)} working={working} onJump={jumpTo} /><Reveal key={`queue:${selected}`}  id={`queue:${selected}`} retainOnHide={false} show={waitingHandoffs.length > 0 || pendingQueue.some(row => row.threadId === selected) || (queueOf === selected ? shownQueue.some(row => row.threadId === selected) : null)}>{queueCard}</Reveal>{(queueError || queueReadError) && <p role="alert" className="text-xs text-destructive">{queueError || queueReadError}</p>}{queueNotice && <p role="status" className="text-xs text-muted-foreground">{queueNotice}</p>}<div className="relative z-20"><DraftComposer subscribe={subscribeDraft} read={readCompose}>{compose => {
         const { composeExecution, composePermission, handoff } = resolveComposeOptions(compose);
         return <Composer key={selected} header={<>{handoff ? <div className="flex min-h-7 items-center gap-1.5 px-3 pt-1.5 text-xs text-subtle-foreground"><Icon name="MessageSquarePlus" aria-hidden className="size-3.5 shrink-0" /><span>Handoff to new thread</span><Button type="button" size="sm" variant="ghost" className="ml-auto size-6 shrink-0" aria-label="Exit handoff" onClick={() => patchCompose(selected, current => ({ ...current, execution: execution?.threadId === selected ? execution.value : undefined, permissionMode: undefined }))}><Icon name="X" aria-hidden className="size-3" /></Button></div> : null}{compose.replyTarget && <div className="flex gap-2 px-4 pt-3"><div className="max-h-32 overflow-auto border-l-2 border-border-seam pl-2 text-sm text-muted-foreground"><Markdown content={compose.replyTarget.quote} /></div><Button type="button" size="sm" variant="ghost" aria-label="Remove quote" onClick={() => patchCompose(selected, current => ({ ...current, replyTarget: undefined }))}><Icon name="X" aria-hidden /></Button></div>}</>} sendDisabled={!(compose.text.trim() || compose.files.length || compose.replyTarget)} onHistory={recallPrompt} permissionPicker={composePermission && openThread?.providerId ? { providerId: composeExecution?.providerId ?? openThread.providerId, value: composePermission, onChange: permissionMode => patchCompose(selected, current => ({ ...current, permissionMode })), routing, className: 'h-8 text-xs' } : undefined} modelPicker={composeExecution ? { value: composeExecution, onChange: execution => patchCompose(selected, current => ({ ...current, execution })), allowProviderChange: true, routing: openThread?.environment?.id ? { kind: 'environment', environmentId: openThread.environment.id } : openThread?.host?.id ? { kind: 'host', hostId: openThread.host!.id } : undefined, className: 'min-w-0 max-w-48 h-8 text-xs' } : undefined} editableWhilePending label="Send message" sendLabel="Send message" placeholder={!handoff && openThread?.status === 'error' ? 'Send a follow-up…' : 'Message…'} value={compose.text} onChange={text => { recall.current=null; patchCompose(selected, current => ({ ...current, historyInput:undefined, text })); }} attachments={compose.files} onAttachments={update => { recall.current=null; patchCompose(selected, current => ({ ...current, historyInput:undefined, files: update(current.files) })); }} projectId={current?.projectId} pending={composePending} onPool={!composePending && (compose.text.trim() || compose.files.length || compose.replyTarget) ? () => void poolCompose() : undefined} onSend={options => void sendCompose(options)} onStop={turnRunning ? () => { setComposeError(''); void sdk.threads.stop({ threadId: selected }).catch(e => setComposeError(errorText(e))); } : undefined} />;
       }}</DraftComposer></div>{composeError && <p role="alert" className="px-1 pt-1 text-xs text-destructive">{composeError}</p>}<div className="mt-1 flex min-h-6 max-h-6 items-center justify-between gap-2 overflow-hidden pl-[15px]"><div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">{openThread && <ThreadDirectory thread={openThread} projectName={projects.find(p => p.id === openThread.projectId)?.name} />}</div><div className="flex shrink-0 items-center gap-1">{/* The chat's cost (opens Tokenomos), Idle Compact's Compact, then the context ring. */}<ThreadCostLabel cost={cost} />{openThread && <CompactButton threadId={openThread.id} status={openThread.status} onError={setQueueError} />}{context?.threadId === selected && <ContextRing usage={context.usage} />}</div></div></div>}{transcript && selected && <FullTranscript threadId={selected} onBack={closeTranscript} />}</div>}

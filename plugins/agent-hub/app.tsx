@@ -93,9 +93,10 @@ function ItemAttachments({ attachments, projectId }: { attachments: ItemAttachme
   const images = attachments.map((attachment, index) => attachment.type === 'localImage' ? index : -1).filter(index => index >= 0);
   const selected = open === null ? null : attachments[open];
   return <>
+    {/* A picture has its box before it loads, so loading one moves nothing in the chat. */}
     <div ref={container} className="mt-2 flex flex-wrap gap-2">{attachments.map((attachment, index) => {
       const name = attachment.name ?? attachment.path.split('/').at(-1) ?? 'Attachment', url = urls[index];
-      return attachment.type === 'localImage' ? <button key={index} data-answers-image={index} type="button" aria-label={name} className="max-w-full overflow-hidden rounded-lg border border-border-seam" onClick={() => setOpen(index)} disabled={!url}>{url ? <img src={url} alt={name} className="max-h-48 max-w-64 object-contain" /> : <span title={name} className="block truncate px-3 py-2 text-xs">{name}</span>}</button>
+      return attachment.type === 'localImage' ? <button key={index} data-answers-image={index} type="button" aria-label={name} className="flex h-48 w-64 max-w-full items-center justify-center overflow-hidden rounded-lg border border-border-seam" onClick={() => setOpen(index)} disabled={!url}>{url ? <img src={url} alt={name} className="max-h-full max-w-full object-contain" /> : <span title={name} className="truncate px-3 py-2 text-xs">{name}</span>}</button>
         : <a key={index} href="#" download={name} onClick={event => { event.preventDefault(); void download(attachment); }} className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-lg border border-border-seam px-2.5 py-1.5 text-xs hover:bg-state-hover"><Icon name="File" aria-hidden className="size-4 shrink-0" /><span title={name} className="truncate">{name}</span></a>;
     })}</div>
     {saveError && <p role="alert" className="text-sm text-destructive">{saveError}</p>}

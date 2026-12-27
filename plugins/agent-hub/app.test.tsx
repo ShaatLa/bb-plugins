@@ -790,6 +790,24 @@ it('renders each member’s image and file attachments in its own bubble', async
   expect(slot.getAllByRole('img',{name:'photo.png'})).toHaveLength(2);
   expect(read).toHaveBeenCalledTimes(1);
 });
+it('keeps one box for an attached picture while it loads, once loaded and when it cannot be read', async () => {
+  const { ItemCard } = await import('./app');
+  vi.stubGlobal('URL', {createObjectURL:vi.fn(()=>'blob:attachment'),revokeObjectURL:vi.fn()});
+  const file = {bytes:new Uint8Array([1]),mimeType:'image/png',sizeBytes:1};
+  let load = () => {};
+  const read = vi.fn(({path}:{path:string}) => path === 'gone.png' ? Promise.reject(new Error('missing')) : new Promise<typeof file>(done => { load = () => done(file); }));
+  const attachments = ['photo.png','gone.png'].map(path => ({type:'localImage' as const,path,name:path}));
+  const slot = renderSlot({component:()=> <ul><ItemCard item={{...item,attachments}} /></ul>},{},{rpc:{workBoardProjects:()=>({available:false,projects:[]})},sdk:{projects:{attachments:{read}}}});
+  const photo = slot.getByRole('button',{name:'photo.png'}), gone = slot.getByRole('button',{name:'gone.png'}), box = photo.className;
+  expect(box).toContain('h-48 w-64 max-w-full');
+  expect(photo.textContent).toBe('photo.png');
+  await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+  load();
+  expect(await slot.findByRole('img',{name:'photo.png'})).toBeTruthy();
+  expect(photo.className).toBe(box);
+  expect(gone.className).toBe(box);
+  expect(gone.textContent).toBe('gone.png');
+});
 it('opens My questions with a saved notice and detects a dedupe hit', async () => {
   const { experimental_makePanelController } = await import('@get-bb/plugin-sdk/testing');
   const { app, slot } = await setup();
