@@ -4,31 +4,53 @@ import { Board } from "./board";
 import { capture, costs } from "./costs";
 import { Intake } from "./intake";
 import { registerManager } from "./manager";
+import { settingValues, type Setting } from "./session";
 import { channelId } from "./routing";
 import { connect, type Session } from "./socket";
 import { Store } from "./store";
 
-const target = z.object({ projectId: z.string().min(1), key: channelId });
-const field = target.extend({ value: z.boolean() }).strict();
+const setting = z.enum(["answerer", "sessionRole", "sessionTier"]);
+const target = z.object({ projectId: z.string().min(1), key: z.union([setting, channelId]) });
+const field = target.extend({ value: z.union([z.boolean(), z.string()]) }).strict();
 const page = z.object({
   connected: z.boolean(),
   workspace: z.string(),
   team: z.string(),
   problem: z.string(),
   channels: z.array(z.object({ id: channelId, name: z.string(), is_private: z.boolean() })),
-  projects: z.array(z.object({ id: z.string(), prefix: z.string(), name: z.string(), result: z.boolean() })),
+  projects: z.array(
+    z.object({
+      id: z.string(),
+      prefix: z.string(),
+      name: z.string(),
+      result: z.boolean(),
+      answerer: z.enum(["manager", "session"]),
+      sessionRole: z.string(),
+      sessionTier: z.string(),
+      session: z.string(),
+      problem: z.string(),
+      roles: z.array(z.string()),
+      tiers: z.array(z.string()),
+      rolesProblem: z.string(),
+    }),
+  ),
   links: z.array(z.object({ channel: z.string(), project: z.string() })),
 });
 export type Page = z.infer<typeof page>;
 export const rpcContract = defineRpcContract({
   status: { input: z.null(), output: page },
   "config.get": { input: target.strict(), output: field },
-  "config.set": { input: field.extend({ team: z.string().min(1) }), output: field },
+  "config.set": { input: field.extend({ team: z.string().min(1).optional() }), output: field },
 });
 
 export default function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
-    appToken: { type: "string", secret: true, label: "App-level token", description: "Opens the Socket Mode connection." },
+    appToken: {
+      type: "string",
+      secret: true,
+      label: "App-level token",
+      description: "Opens the Socket Mode connection.",
+    },
     botToken: {
       type: "string",
       secret: true,
@@ -75,7 +97,7 @@ export default function plugin(bb: BbPluginApi) {
       }
     })();
   }
-  const dispatch = registerManager(bb, store, board, wake);
+  const { dispatch, sessions } = registerManager(bb, store, board, wake);
   let revision = 0,
     restart: AbortController | undefined;
   settings.onChange(() => {
@@ -115,6 +137,7 @@ export default function plugin(bb: BbPluginApi) {
     },
   });
   bb.background.schedule("reconcile", "* * * * *", async () => {
+    await sessions.reconcile();
     if (!current) return;
     wake();
     const intake = new Intake(store, board, current.api, current.identity);
@@ -135,13 +158,25 @@ export default function plugin(bb: BbPluginApi) {
     if (!current || current.api.signal.aborted) throw new Error("Slack is not connected.");
     return current;
   };
-  async function config(input: z.infer<typeof target>, change?: { team: string; value: boolean }) {
+  async function config(input: z.infer<typeof target>, change?: { team?: string; value: boolean | string }) {
+    const isSetting = setting.safeParse(input.key).success;
+    if (isSetting) {
+      const key = input.key as Setting,
+        projectId = await resolve(input.projectId);
+      if (change) {
+        sessions.set(projectId, key, settingValues[key].parse(change.value));
+        changed();
+      }
+      const row = sessions.get(projectId);
+      return { projectId, key, value: { answerer: row.mode, sessionRole: row.role, sessionTier: row.tier }[key] };
+    }
     const s = session(),
       team = s.identity.team;
     const old = store.find(team, input.key);
     const projectId =
       change?.value === false && old?.project === input.projectId ? old.project : await resolve(input.projectId);
     if (change) {
+      if (typeof change.value !== "boolean") throw new Error("A channel link is on or off.");
       if (change.team !== team || (change.value && !(await s.api.channels()).some((c) => c.id === input.key))) {
         throw new Error("Workspace or channel changed. Refresh Slack settings.");
       }
@@ -161,16 +196,31 @@ export default function plugin(bb: BbPluginApi) {
       if (!s) return { connected: false, workspace: "", team: "", problem, channels: [], projects: [], links: [] };
       try {
         const channels = await s.api.channels();
+        const { team, workspace } = s.identity;
+        const links = store.links(team);
         const projects = await Promise.all(
-          (await board.projects()).map(async (p) => ({
-            id: p.id,
-            name: p.name,
-            prefix: p.prefix,
-            result: await board.requiresResult(p.id),
-          })),
+          (await board.projects()).map(async (p) => {
+            const row = sessions.get(p.id);
+            // Only a linked project that uses a session needs Spawn Gate's lists.
+            const options =
+              row.mode === "session" && links.some((l) => l.project === p.id)
+                ? await sessions.options(p.linkedBbProjectId)
+                : { roles: [], tiers: [], rolesProblem: "" };
+            return {
+              id: p.id,
+              name: p.name,
+              prefix: p.prefix,
+              result: await board.requiresResult(p.id),
+              answerer: row.mode,
+              sessionRole: row.role,
+              sessionTier: row.tier,
+              session: row.thread ?? "",
+              problem: row.problem,
+              ...options,
+            };
+          }),
         );
         if (current !== s) throw new Error();
-        const { team, workspace } = s.identity;
         return {
           connected: true,
           workspace,
@@ -178,7 +228,7 @@ export default function plugin(bb: BbPluginApi) {
           channels,
           projects,
           problem,
-          links: store.links(team).map(({ channel, project }) => ({ channel, project })),
+          links: links.map(({ channel, project }) => ({ channel, project })),
         };
       } catch {
         throw new Error("Cannot load channel links. Check Slack permissions and Work Board.");
@@ -189,29 +239,29 @@ export default function plugin(bb: BbPluginApi) {
   bb.cli.register(
     defineCli({
       name: "slack",
-      summary: "Link Slack channels and measure manager replies",
+      summary: "Link Slack channels, choose who answers and measure replies",
       commands: {
         config: cliCommand({
-          summary: "Read or change one channel link",
+          summary: "Read or change a channel link or who answers",
           options: { project: { ...project, required: true } },
           positionals: [
             { name: "action", description: "get or set", required: true },
-            { name: "key", description: "Channel ID", required: true },
-            { name: "value", description: "on or off" },
+            { name: "key", description: "Channel ID, answerer, sessionRole or sessionTier", required: true },
+            { name: "value", description: "on or off; manager or session; a role or tier name, or empty" },
           ],
           async run({ options, positionals: { action, key, value } }) {
             const input = target.parse({ projectId: options.project, key });
-            if (action === "get" && value === undefined) return { exitCode: 0, stdout: JSON.stringify(await config(input)) };
-            if (action !== "set" || (value !== "on" && value !== "off"))
-              throw new Error("Use config get CHANNEL or config set CHANNEL on|off");
-            return {
-              exitCode: 0,
-              stdout: JSON.stringify(await config(input, { team: session().identity.team, value: value === "on" })),
-            };
+            if (action === "get" && value === undefined)
+              return { exitCode: 0, stdout: JSON.stringify(await config(input)) };
+            const channel = !setting.safeParse(input.key).success;
+            if (action !== "set" || value === undefined || (channel && value !== "on" && value !== "off"))
+              throw new Error("Use config get KEY, config set CHANNEL on|off or config set SETTING VALUE");
+            const change = channel ? { team: session().identity.team, value: value === "on" } : { value };
+            return { exitCode: 0, stdout: JSON.stringify(await config(input, change)) };
           },
         }),
         costs: cliCommand({
-          summary: "Manager question coverage and API-equivalent spend",
+          summary: "Question coverage, waiting times and API-equivalent spend",
           options: { project, json: { type: "boolean", description: "Machine-readable report" } },
           async run({ options }) {
             const projectId = options.project ? await resolve(options.project) : undefined;
@@ -220,6 +270,11 @@ export default function plugin(bb: BbPluginApi) {
             );
             for (const { manager } of rows) await capture(bb, store, manager).catch(() => {});
             const r = await costs(bb, store, projectId);
+            const seconds = (ms: number | null) => (ms === null ? "–" : (ms / 1000).toFixed(1) + " s");
+            const group = (label: string, g: typeof r.manager) =>
+              `${label}: answered ${g.answered} · offered ${g.offered} · skipped ${g.skipped} · failed ${g.failed} · ` +
+              `pending ${g.pending} · ${g.usd === null ? "no attributable usage" : `$${g.usd.toFixed(4)} · ${g.tokens} tokens`} · ` +
+              `median wait ${seconds(g.queueWaitMs)}, processing ${seconds(g.processingMs)}, total ${seconds(g.totalMs)}`;
             return {
               exitCode: 0,
               stdout: options.json
@@ -227,10 +282,12 @@ export default function plugin(bb: BbPluginApi) {
                 : [
                     `Messages ${r.messages} · answered ${r.answered} · offered ${r.offered} · skipped ${r.skipped} · pending ${r.pending}`,
                     `Failed ${r.failed} (including ${r.cancelled} cancelled)`,
-                    `Manager turns measured ${r.measured}/${r.turns} · mixed ${r.mixed} · unknown ${r.unknown}`,
+                    `Turns measured ${r.measured}/${r.turns} · mixed ${r.mixed} · unknown ${r.unknown}`,
                     r.usd === null
                       ? "No attributable usage"
                       : `Measured windows: $${r.usd.toFixed(4)} API equivalent · ${r.tokens} tokens`,
+                    group("Manager", r.manager),
+                    group("Session", r.session),
                     ...(r.tokenomosUnavailable ? ["Tokenomos unavailable."] : []),
                   ].join("\n"),
             };

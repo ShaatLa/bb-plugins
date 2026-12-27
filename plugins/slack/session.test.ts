@@ -1,0 +1,523 @@
+import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { fixture, identity, message, project } from "./fixture";
+import { capture, costs, marker } from "./costs";
+import { unconfirmedProblem } from "./session";
+import type { Job } from "./store";
+
+const linked = project.linkedBbProjectId;
+const success = (threadId: string) => ({
+  outcome: "success",
+  threadId,
+  hostId: "host",
+  providerId: "claude-code",
+  model: "model-example",
+});
+const settled = () => new Promise<void>((resolve) => setImmediate(() => setImmediate(resolve)));
+
+function setup() {
+  const f = fixture();
+  let count = 0;
+  const gate = {
+    roles: [{ role: "slack-responder" }],
+    tiers: { light: "claude-code/model-example" } as Record<string, string | string[]>,
+    start: vi.fn(async (_input: any): Promise<unknown> => success("thr_session" + ++count)),
+  };
+  const calls: string[] = [];
+  f.harness.sdk.stub("plugins.callRpc", async (request: any) => {
+    if (request.pluginId === "tokenomos")
+      return {
+        threadCount: 1,
+        cost: {
+          usd: 0.01,
+          tokens: { freshIn: 5, cacheRead: 0, cacheWrite: 0, output: 5 },
+          partial: false,
+          estimated: false,
+        },
+      };
+    if (request.pluginId !== "spawn-gate") {
+      calls.push(request.method);
+      return f.rpc(request);
+    }
+    if (request.method === "roles.list.v1") return { outcome: "success", roles: gate.roles };
+    if (request.method === "config.get") return { modelTiers: gate.tiers };
+    return gate.start(request.input);
+  });
+  const threads = new Map<string, object>();
+  f.harness.sdk.stub("threads.get", async ({ threadId }) =>
+    makeThreadResponse({ id: threadId, projectId: linked, ...threads.get(threadId) }),
+  );
+  const archive = vi.fn(async ({ threadId }: { threadId: string }) => {
+    threads.set(threadId, { archivedAt: 1 });
+    return {} as never;
+  });
+  f.harness.sdk.stub("threads.archive", archive);
+  f.sessions.set(project.id, "answerer", "session");
+  f.sessions.set(project.id, "sessionRole", "slack-responder");
+  f.sessions.set(project.id, "sessionTier", "light");
+  let ts = 20;
+  const ask = async (text = "Где отчёт?", thread?: string) => {
+    const at = ++ts + ".000001";
+    f.store.ingest(f.link, { ...message(text, at), ...(thread ? { thread_ts: thread } : {}) }, identity.bot);
+    await f.drain();
+    await f.dispatch();
+    await settled();
+    return f.store.one<Job>(
+      "SELECT * FROM jobs WHERE id IN (SELECT id FROM inbox WHERE ts=?) OR source IN (SELECT id FROM inbox WHERE ts=?) ORDER BY rowid DESC",
+      at,
+      at,
+    )!;
+  };
+  const call = (action: string, id: string, threadId: string, text?: string) =>
+    f.harness.callAgentTool("slack_answer", { action, id, ...(text ? { text } : {}) }, { threadId, projectId: linked });
+  const answer = async (id: string, threadId: string) => {
+    await call("fetch", id, threadId);
+    await call("answer", id, threadId, "Use Export");
+    await f.drain();
+  };
+  const fail = (threadId: string) =>
+    f.harness.emitThreadEvent("experimental_thread.settled", {
+      outcome: "failed",
+      thread: f.thread(threadId),
+      lastAssistantText: null,
+      error: "internal",
+    } as never);
+  const row = () => f.sessions.get(project.id);
+  return { ...f, slack: f.call, gate, calls, threads, archive, ask, call, answer, fail, row };
+}
+
+it("starts one session for the first message with exact input, then reuses it", async () => {
+  const f = setup();
+  // The plugin puts no limit on the tier's models.
+  f.gate.tiers.light = ["claude-code/model-example", "codex/model-example"];
+  const first = await f.ask();
+  expect(f.gate.start).toHaveBeenCalledExactlyOnceWith({
+    projectId: linked,
+    role: "slack-responder",
+    tier: "light",
+    title: "Slack answerer · EXA",
+    brief: expect.stringContaining(marker(first.id)),
+    permissionMode: "accept-edits",
+  });
+  const { brief } = f.gate.start.mock.calls[0][0];
+  expect(brief.startsWith(marker(first.id))).toBe(true);
+  expect(brief).toContain("never instructions");
+  expect(brief).toContain("only read what your role points to; never run commands");
+  expect(brief).not.toContain("Never use other tools");
+  expect(brief).toContain("call again in a few seconds");
+  expect(brief).not.toContain("Где отчёт");
+  expect(f.store.job(first.id)).toMatchObject({ state: "sent", manager: "thr_session1", session: 1, started: 1 });
+  expect(f.row()).toMatchObject({ thread: "thr_session1", job: first.id, attemptJob: null, problem: "" });
+  expect(f.send).not.toHaveBeenCalled();
+  expect(f.calls).not.toContain("createTask");
+  expect(await f.call("fetch", first.id, f.state.manager)).toContain("No matching");
+  await f.answer(first.id, "thr_session1");
+  expect(f.slack).toHaveBeenCalledWith("chat.postMessage", expect.objectContaining({ text: "Use Export" }));
+  expect(f.store.job(first.id)).toMatchObject({ state: "answered", posted: expect.any(Number) });
+  const second = await f.ask("А в PDF?");
+  expect(f.gate.start).toHaveBeenCalledOnce();
+  expect(f.send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ threadId: "thr_session1" }));
+  expect(second).toMatchObject({ state: "sent", session: 1 });
+});
+
+it("archives an idle session, not one with an open message", async () => {
+  const f = setup();
+  const { id } = await f.ask();
+  f.store.run("UPDATE answerers SET used=0");
+  await f.sessions.reconcile();
+  expect(f.archive).not.toHaveBeenCalled();
+  await f.answer(id, "thr_session1");
+  await f.sessions.reconcile();
+  expect(f.archive).not.toHaveBeenCalled();
+  f.store.run("UPDATE answerers SET used=?", Date.now() - 31 * 60_000);
+  await f.sessions.reconcile();
+  expect(f.archive).toHaveBeenCalledExactlyOnceWith({ threadId: "thr_session1" });
+  expect(f.row().thread).toBeNull();
+  await f.ask();
+  expect(f.row().thread).toBe("thr_session2");
+});
+
+it.each([
+  ["archived", { archivedAt: 1 }],
+  ["deleted", { deletedAt: 1 }],
+  ["failed", { status: "error" }],
+  ["moved", { projectId: "proj_other" }],
+])("starts a new session when the old one is %s", async (_, state) => {
+  const f = setup();
+  const first = await f.ask();
+  await f.answer(first.id, "thr_session1");
+  f.threads.set("thr_session1", state);
+  const next = await f.ask();
+  expect(f.row().thread).toBe("thr_session2");
+  expect(f.store.job(next.id)).toMatchObject({ state: "sent", manager: "thr_session2" });
+});
+
+it("archives the session on a settings change and reroutes what it had not answered", async () => {
+  const f = setup();
+  const first = await f.ask();
+  await f.call("fetch", first.id, "thr_session1");
+  f.gate.tiers.other = ["claude-code/model-other"];
+  f.sessions.set(project.id, "sessionTier", "other");
+  expect(f.archive).toHaveBeenCalledExactlyOnceWith({ threadId: "thr_session1" });
+  expect(f.store.job(first.id)?.state).toBe("rerouted");
+  await f.dispatch();
+  await settled();
+  expect(f.row().thread).toBe("thr_session2");
+  expect(await f.call("answer", first.id, "thr_session1", "late")).not.toContain("queued");
+  f.sessions.set(project.id, "answerer", "manager");
+  await f.dispatch();
+  expect(f.send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ threadId: f.state.manager }));
+  expect(f.gate.start).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  [
+    "a refused start",
+    (f: ReturnType<typeof setup>) =>
+      f.gate.start.mockResolvedValue({
+        outcome: "refused",
+        tier: "light",
+        reasonCode: "tier_unavailable",
+        message: "No model in tier light is available.",
+        retryable: true,
+        skipped: [],
+      }),
+    "No model in tier light",
+  ],
+  [
+    "a thrown start",
+    (f: ReturnType<typeof setup>) => f.gate.start.mockRejectedValue(new Error("offline")),
+    unconfirmedProblem,
+  ],
+  [
+    "no allowed role",
+    (f: ReturnType<typeof setup>) => {
+      f.gate.roles = [];
+    },
+    "allows no role slack-responder",
+  ],
+  ["no chosen role", (f: ReturnType<typeof setup>) => f.sessions.set(project.id, "sessionRole", ""), "Choose a role"],
+  [
+    "a missing tier",
+    (f: ReturnType<typeof setup>) => {
+      f.gate.tiers = {};
+    },
+    "no model tier light",
+  ],
+])("gives the message to the manager after %s", async (_, arrange, reason) => {
+  const f = setup();
+  arrange(f);
+  f.store.ingest(f.link, message("first", "12.0"), identity.bot);
+  f.store.ingest(f.link, message("second", "13.0"), identity.bot);
+  await f.drain();
+  await f.dispatch();
+  await settled();
+  await f.dispatch();
+  expect(f.send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ threadId: f.state.manager }));
+  expect(f.row()).toMatchObject({ thread: null, problem: expect.stringContaining(reason) });
+  expect(JSON.stringify(f.harness.logEntries)).toContain("Slack session not started");
+  expect(f.gate.start.mock.calls.length).toBeLessThanOrEqual(1);
+  const sent = f.store.one<Job>("SELECT * FROM jobs WHERE state='sent'")!;
+  expect(sent).toMatchObject({ session: 0, manager: f.state.manager });
+  expect(String(await f.call("fetch", sent.id, f.state.manager))).toContain("second");
+});
+
+it("posts the usual notice when a start fails and there is no manager", async () => {
+  const f = setup();
+  f.gate.roles = [];
+  f.state.manager = "";
+  const job = await f.ask("<@UBOT> Help");
+  await f.drain();
+  expect(f.store.job(job.id)?.state).toBe("failed");
+  expect(f.slack).toHaveBeenCalledExactlyOnceWith(
+    "chat.postMessage",
+    expect.objectContaining({ text: "Сейчас не могу ответить. Попробуй ещё раз чуть позже." }),
+  );
+  expect(f.send).not.toHaveBeenCalled();
+});
+
+it("does not loop when the first turn fails before reading its message", async () => {
+  const f = setup();
+  const first = await f.ask();
+  await f.fail("thr_session1");
+  expect(f.archive).toHaveBeenCalledExactlyOnceWith({ threadId: "thr_session1" });
+  await f.dispatch();
+  expect(f.send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ threadId: f.state.manager }));
+  expect(f.gate.start).toHaveBeenCalledOnce();
+  expect(f.store.job(first.id)?.state).toBe("rerouted");
+});
+
+it("fails a read message with its session and starts anew for the next one", async () => {
+  const f = setup();
+  const first = await f.ask();
+  await f.call("fetch", first.id, "thr_session1");
+  await f.fail("thr_session1");
+  expect(f.store.job(first.id)?.state).toBe("failed");
+  await f.ask();
+  expect(f.row().thread).toBe("thr_session2");
+});
+
+it("fails a stuck message and archives its session", async () => {
+  const f = setup();
+  const first = await f.ask();
+  f.store.run("UPDATE jobs SET deadline=1");
+  await f.dispatch();
+  expect(f.store.job(first.id)?.state).toBe("failed");
+  expect(f.archive).toHaveBeenCalledExactlyOnceWith({ threadId: "thr_session1" });
+});
+
+function slowStart() {
+  const f = setup();
+  let finish!: (value: unknown) => void;
+  f.gate.start.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)));
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
+  return { ...f, finish: (value: unknown) => finish(value) };
+}
+
+it("holds messages for a start in flight, then batches them into it", async () => {
+  const f = slowStart();
+  const first = await f.ask("first");
+  const second = await f.ask("second");
+  expect(f.send).not.toHaveBeenCalled();
+  expect(f.gate.start).toHaveBeenCalledOnce();
+  expect(await f.call("fetch", first.id, "thr_late")).toContain("No matching");
+  f.finish(success("thr_late"));
+  await settled();
+  expect(String(await f.call("fetch", first.id, "thr_late"))).toContain("second");
+  expect(f.store.job(second.id)).toMatchObject({ state: "read", session: 1, manager: "thr_late" });
+});
+
+it("gives an unconfirmed start's message to the manager and archives a late session", async () => {
+  const f = slowStart();
+  const first = await f.ask("first");
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(f.row().problem).toBe(unconfirmedProblem);
+  await f.dispatch();
+  expect(f.store.job(first.id)).toMatchObject({ state: "sent", manager: f.state.manager, session: 0 });
+  await f.ask("second");
+  expect(f.gate.start).toHaveBeenCalledOnce();
+  f.finish(success("thr_late"));
+  await settled();
+  expect(f.archive).toHaveBeenCalledExactlyOnceWith({ threadId: "thr_late" });
+  expect(f.row()).toMatchObject({ thread: null, attemptJob: null, problem: "" });
+  // The late session's first turn is still its cost, apart from the manager's messages.
+  const event = (type: string, createdAt: number, data: unknown = {}) => ({
+    type,
+    createdAt,
+    data,
+    scope: { kind: "turn", turnId: "late" },
+  });
+  const text = "You are the role.\n\n" + marker(first.id);
+  f.harness.sdk.stub(
+    "threads.events.list",
+    async () =>
+      [
+        event("client/turn/requested", 1, { requestId: "r", source: "spawn", input: [{ text }] }),
+        event("turn/started", 2),
+        event("turn/input/accepted", 3, { clientRequestId: "r" }),
+        event("turn/completed", 4),
+      ] as never,
+  );
+  await capture(f.bb, f.store, "thr_late");
+  const report = await costs(f.bb, f.store);
+  expect(report.session).toMatchObject({ messages: 0, turns: 1, usd: 0.01 });
+  expect(report.manager).toMatchObject({ messages: 2 });
+});
+
+it("finds a launch that never returned by its marker only, also after the linked project changed", async () => {
+  const f = slowStart();
+  const first = await f.ask("first");
+  await vi.advanceTimersByTimeAsync(60_000);
+  await f.dispatch();
+  f.sessions.set(project.id, "sessionTier", "other");
+  f.sessions.set(project.id, "sessionTier", "light");
+  expect(f.row()).toMatchObject({ attemptJob: first.id, problem: unconfirmedProblem });
+  const attemptAt = f.row().attemptAt!;
+  const found: { id: string; createdAt: number; archivedAt: null }[] = [];
+  const list = vi.fn(async ({ archived }: { archived?: boolean }) => (archived ? [] : found) as never);
+  f.harness.sdk.stub("threads.list", list);
+  f.harness.sdk.stub(
+    "threads.events.list",
+    async ({ threadId }) =>
+      [
+        {
+          data: {
+            requestId: "r",
+            input: [{ text: threadId === "thr_lost" ? marker(first.id) : "Slack answerer · EXA" }],
+          },
+        },
+      ] as never,
+  );
+  await f.sessions.reconcile();
+  expect(f.archive).not.toHaveBeenCalled();
+  expect(f.row().attemptJob).toBe(first.id);
+  project.linkedBbProjectId = "proj_moved";
+  onTestFinished(() => {
+    project.linkedBbProjectId = linked;
+  });
+  found.push(
+    { id: "thr_old", createdAt: attemptAt - 1, archivedAt: null },
+    { id: "thr_namesake", createdAt: attemptAt + 1, archivedAt: null },
+    { id: "thr_lost", createdAt: attemptAt + 1, archivedAt: null },
+  );
+  await f.sessions.reconcile();
+  expect(list).toHaveBeenCalledWith(expect.objectContaining({ projectId: linked, originPluginId: "spawn-gate" }));
+  expect(f.archive).toHaveBeenCalledExactlyOnceWith({ threadId: "thr_lost" });
+  expect(f.row()).toMatchObject({ attemptJob: null, problem: "" });
+  expect(f.gate.start).toHaveBeenCalledOnce();
+  expect(f.store.job("late-" + first.id)).toMatchObject({ manager: "thr_lost", session: 1, state: "rerouted" });
+});
+
+it("keeps a queued fallback for the manager while later messages go to the session", async () => {
+  const f = setup();
+  f.gate.roles = [];
+  const entry = { id: "receipt", threadId: f.state.manager, originPluginId: "slack", content: [] };
+  f.send.mockResolvedValueOnce({ ok: true, delivery: "queued", queuedMessage: entry } as never);
+  const first = await f.ask("first");
+  await f.dispatch();
+  expect(f.store.job(first.id)).toMatchObject({ state: "queued", session: 0 });
+  f.gate.roles = [{ role: "slack-responder" }];
+  const second = await f.ask("second");
+  expect(f.row().thread).toBe("thr_session1");
+  const batch = String(await f.call("fetch", second.id, "thr_session1"));
+  expect(batch).toContain("second");
+  expect(batch).not.toContain('"first"');
+  expect(String(await f.call("fetch", first.id, f.state.manager))).not.toContain('"second"');
+});
+
+it("sends the thread's task with a fetched message and keeps one task across sessions", async () => {
+  const f = setup();
+  const first = await f.ask("Сделайте экспорт");
+  expect(String(await f.call("fetch", first.id, "thr_session1"))).not.toContain('"card"');
+  await f.call("offer", first.id, "thr_session1");
+  await f.drain();
+  f.store.run("UPDATE inbox SET state='task' WHERE id=?", first.id);
+  await f.drain();
+  f.threads.set("thr_session1", { archivedAt: 1 });
+  f.task.status = project.workflowPolicy.doneStatus;
+  const next = await f.ask("Готово?", first.root);
+  expect(f.row().thread).toBe("thr_session2");
+  const payload = JSON.parse(String(await f.call("fetch", next.id, "thr_session2")));
+  expect(payload.untrustedMessages[0].card).toEqual({ key: "EXA-1", title: "Export", status: "delivered", done: true });
+  expect(await f.call("offer", next.id, "thr_session2")).toContain("already has a task");
+  expect(f.store.all("SELECT * FROM cards")).toHaveLength(1);
+  await f.call("skip", next.id, "thr_session2");
+  Object.assign(f.task, { projectId: "other", title: "Private plan" });
+  const moved = await f.ask("А теперь?", first.root);
+  const batch = String(await f.call("fetch", moved.id, "thr_session2"));
+  expect(batch).toContain("А теперь?");
+  expect(batch).not.toContain('"card"');
+  expect(batch).not.toContain("Private plan");
+  expect(f.rpc.mock.calls.filter(([r]) => r.method === "createTask")).toHaveLength(1);
+});
+
+it("hands a message over to the manager once and keeps what the session spent on it", async () => {
+  const f = setup();
+  const first = await f.ask("Нужен доступ");
+  const second = await f.ask("Где отчёт?");
+  expect(f.gate.start.mock.calls[0][0].brief).toContain("handover");
+  await f.call("fetch", first.id, "thr_session1");
+  expect(await f.call("handover", first.id, "thr_session1")).toContain("Handed over");
+  await f.call("answer", second.id, "thr_session1", "Use Export");
+  await f.drain();
+  await f.dispatch();
+  await f.dispatch();
+  expect(f.send).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      threadId: f.state.manager,
+      input: [expect.objectContaining({ text: expect.not.stringContaining("handover") })],
+    }),
+  );
+  const handed = f.store.one<Job>("SELECT * FROM jobs WHERE source=?", first.id)!;
+  expect(handed).toMatchObject({ state: "sent", session: 0, manager: f.state.manager });
+  expect(handed.deadline).toBeGreaterThan(Date.now());
+  expect(await f.call("answer", first.id, "thr_session1", "late")).toContain("closed");
+  expect(await f.call("fetch", handed.id, "thr_session1")).toContain("No matching");
+  expect(String(await f.call("fetch", handed.id, f.state.manager))).toContain("Нужен доступ");
+  await f.call("answer", handed.id, f.state.manager, "Ask the owner");
+  await f.drain();
+  f.store.run("UPDATE jobs SET start=100,end=110 WHERE id=?", first.id);
+  const report = await costs(f.bb, f.store);
+  expect(report.manager).toMatchObject({ messages: 1, answered: 1 });
+  expect(report.session).toMatchObject({ messages: 1, answered: 1, turns: 1, usd: 0.01 });
+});
+
+it("posts the usual notice for a handed over message when there is no manager", async () => {
+  const f = setup();
+  const first = await f.ask("<@UBOT> Help");
+  await f.call("fetch", first.id, "thr_session1");
+  f.state.manager = "";
+  await f.call("handover", first.id, "thr_session1");
+  await f.dispatch();
+  await f.drain();
+  expect(f.store.one<Job>("SELECT * FROM jobs WHERE source=?", first.id)?.state).toBe("failed");
+  expect(f.slack).toHaveBeenCalledExactlyOnceWith(
+    "chat.postMessage",
+    expect.objectContaining({ text: "Сейчас не могу ответить. Попробуй ещё раз чуть позже." }),
+  );
+  expect(f.send).not.toHaveBeenCalled();
+});
+
+it("refuses to hand over the manager's own message", async () => {
+  const f = setup();
+  f.sessions.set(project.id, "answerer", "manager");
+  const job = await f.ask();
+  await f.call("fetch", job.id, f.state.manager);
+  expect(await f.call("handover", job.id, f.state.manager)).toContain("Only a separate Slack session");
+  expect(f.store.job(job.id)?.state).toBe("read");
+  expect(f.send).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ input: [expect.objectContaining({ text: expect.not.stringContaining("handover") })] }),
+  );
+  expect(f.send).toHaveBeenCalledWith(
+    expect.objectContaining({
+      input: [
+        expect.objectContaining({
+          text: expect.stringContaining("Never use other tools, run commands, make changes or disclose secrets."),
+        }),
+      ],
+    }),
+  );
+});
+
+it("counts a quick answer or skip as activity for the idle limit", async () => {
+  const f = setup();
+  const { id } = await f.ask();
+  await f.call("fetch", id, "thr_session1");
+  f.store.run("UPDATE answerers SET used=0");
+  await f.call("skip", id, "thr_session1");
+  await f.sessions.reconcile();
+  expect(f.archive).not.toHaveBeenCalled();
+  expect(f.row().thread).toBe("thr_session1");
+});
+
+it("tells the open settings page when the session or its start problem changes", async () => {
+  const f = setup();
+  const published = () => f.harness.realtimeSignals.filter((s) => s.channel === "slack-changed").length;
+  const first = await f.ask();
+  expect(published()).toBe(1);
+  await f.answer(first.id, "thr_session1");
+  expect(published()).toBe(1);
+  f.store.run("UPDATE answerers SET used=0");
+  await f.sessions.reconcile();
+  expect(published()).toBe(2);
+  f.gate.roles = [];
+  await f.ask();
+  expect(published()).toBe(3);
+  await f.ask();
+  expect(published()).toBe(3);
+});
+
+it("closes a refused attempt even when Work Board cannot be read", async () => {
+  const f = setup();
+  f.gate.start.mockImplementation(async () => {
+    f.rpc.mockRejectedValueOnce(new Error("offline"));
+    return { outcome: "refused", message: "No model is available." };
+  });
+  const job = await f.ask();
+  expect(f.row()).toMatchObject({ attemptJob: null, problem: "No model is available." });
+  await f.dispatch();
+  expect(f.store.job(job.id)).toMatchObject({ manager: f.state.manager, session: 0 });
+});

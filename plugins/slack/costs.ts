@@ -3,9 +3,25 @@ import { z } from "zod";
 import type { Job, Store } from "./store";
 
 export const marker = (id: string) => "[slack-question " + id + "]";
+// Id prefix of a row that only costs a late session. Its thread carries the message's own marker.
+export const late = "late-";
 type Event = { type: string; createdAt: number; data: unknown; scope: { kind: string; turnId?: string } };
 const parts = z.array(z.object({ text: z.string().optional() }));
-const requested = z.object({ requestId: z.string(), input: parts.optional(), inputGroups: z.array(parts).optional() });
+const requested = z.object({
+  requestId: z.string(),
+  source: z.string().optional(),
+  input: parts.optional(),
+  inputGroups: z.array(parts).optional(),
+});
+export const requestText = (data: unknown) => {
+  const result = requested.safeParse(data);
+  if (!result.success) return "";
+  const groups = result.data.inputGroups?.length ? result.data.inputGroups : [result.data.input ?? []];
+  return groups
+    .flat()
+    .map((i) => i.text ?? "")
+    .join("\n");
+};
 const accepted = z.object({ clientRequestId: z.string() });
 
 // A thread may have unrelated work before, after or alongside the question.
@@ -14,11 +30,11 @@ export function windowFor(events: Event[], id: string) {
     if (e.type !== "client/turn/requested") return [];
     const result = requested.safeParse(e.data);
     if (!result.success) return [];
-    const { requestId, input, inputGroups } = result.data;
+    const { requestId, source, input, inputGroups } = result.data;
     const groups = inputGroups?.length ? inputGroups : [input ?? []];
     const messages = groups.flat();
     return messages.some((i) => i.text?.includes(marker(id)))
-      ? [{ requestId, input: messages, grouped: groups.length > 1 }]
+      ? [{ requestId, source, input: messages, grouped: groups.length > 1 }]
       : [];
   });
   const req = request[0];
@@ -31,12 +47,11 @@ export function windowFor(events: Event[], id: string) {
   const start = turn.find((e) => e.type === "turn/started")?.createdAt;
   const end = turn.find((e) => e.type === "turn/completed")?.createdAt;
   if (!start || !end || end <= start) return;
+  // A spawn request carries the brief with the role text added, so its shape says nothing.
+  const own =
+    req.source === "spawn" || (!!req.input[0]?.text?.startsWith(marker(id)) && !req.input[0].text.includes("\n"));
   const mixed =
-    req.grouped ||
-    req.input.length !== 1 ||
-    !req.input[0].text?.startsWith(marker(id)) ||
-    req.input[0].text.includes("\n") ||
-    turn.filter((e) => e.type === "turn/input/accepted").length !== 1;
+    req.grouped || req.input.length !== 1 || !own || turn.filter((e) => e.type === "turn/input/accepted").length !== 1;
   return { start, end, mixed };
 }
 
@@ -53,7 +68,7 @@ export async function capture(bb: BbPluginApi, store: Store, threadId: string) {
     types: ["client/turn/requested", "turn/input/accepted", "turn/started", "turn/completed"],
   });
   for (const job of pending) {
-    const w = windowFor(events, job.id);
+    const w = windowFor(events, job.id.replace(late, ""));
     if (w) store.run("UPDATE jobs SET start=?,end=?,mixed=? WHERE id=?", w.start, w.end, +w.mixed, job.id);
   }
 }
@@ -67,6 +82,14 @@ const resultSchema = z.object({
     tokens: z.object({ freshIn: z.number(), cacheRead: z.number(), cacheWrite: z.number(), output: z.number() }),
   }),
 });
+
+type Timing = { session: number | null; posted: number; start: number; ts: string };
+const median = (values: number[]) => {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b),
+    middle = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+};
 
 export async function costs(bb: BbPluginApi, store: Store, project?: string) {
   const jobs = store.all<Job>("SELECT * FROM jobs WHERE leader IS NULL AND started=1 ORDER BY manager,start");
@@ -86,23 +109,10 @@ export async function costs(bb: BbPluginApi, store: Store, project?: string) {
   const items = store
     .all<Job>("SELECT * FROM jobs WHERE state!='rerouted'")
     .filter((j) => !project || j.project === project);
-  const count = (state: Job["state"]) => items.filter((item) => item.state === state).length;
-  const answered = count("answered"),
-    skipped = count("skipped"),
-    offered = count("offered"),
-    cancelled = count("cancelled");
-  const failed = count("failed") + cancelled;
-  let measured = 0,
-    usd = 0,
-    tokens = 0,
-    combined = 0;
+  const spend = new Map<string, { usd: number; tokens: number }>();
   let available = true;
   for (const job of rows) {
-    if (mixed.has(job.id)) {
-      combined++;
-      continue;
-    }
-    if (!available || !job.start || !job.end || !job.manager) continue;
+    if (mixed.has(job.id) || !available || !job.start || !job.end || !job.manager) continue;
     const input = { spans: [{ threadId: job.manager, from: job.start, to: job.end }], includeDescendants: false };
     try {
       const { cost, threadCount } = resultSchema.parse(
@@ -116,29 +126,62 @@ export async function costs(bb: BbPluginApi, store: Store, project?: string) {
       );
       const usage = Object.values(cost.tokens).reduce((sum, n) => sum + n, 0);
       if (threadCount !== 1 || cost.estimated || cost.partial || cost.usd === null || usage <= 0) continue;
-      measured++;
-      usd += cost.usd;
-      tokens += usage;
+      spend.set(job.id, { usd: cost.usd, tokens: usage });
     } catch {
       available = false;
     }
   }
+  const summary = (own: (job: { session: number | null }) => boolean) => {
+    const list = items.filter(own),
+      turns = rows.filter(own);
+    const count = (state: Job["state"]) => list.filter((item) => item.state === state).length;
+    const answered = count("answered"),
+      skipped = count("skipped"),
+      offered = count("offered"),
+      cancelled = count("cancelled");
+    const failed = count("failed") + cancelled;
+    const measured = turns.filter((j) => spend.has(j.id));
+    const combined = turns.filter((j) => mixed.has(j.id)).length;
+    const total = (key: "usd" | "tokens") => measured.reduce((sum, j) => sum + spend.get(j.id)![key], 0);
+    return {
+      messages: list.length,
+      turns: turns.length,
+      answered,
+      offered,
+      skipped,
+      cancelled,
+      failed,
+      pending: list.length - answered - offered - skipped - failed,
+      measured: measured.length,
+      mixed: combined,
+      unknown: turns.length - measured.length - combined,
+      coverage: turns.length ? measured.length / turns.length : null,
+      usd: measured.length ? total("usd") : null,
+      tokens: measured.length ? total("tokens") : null,
+    };
+  };
+  // Followers of a batch share their leader's turn. A message claimed after that turn began did not wait.
+  const timings = store.all<Timing & { project: string }>(
+    `SELECT j.session,j.project,j.posted,coalesce(l.start,j.start) AS start,i.ts FROM jobs j
+     LEFT JOIN jobs l ON l.id=j.leader JOIN inbox i ON i.id=coalesce(j.source,j.id)
+     WHERE j.posted IS NOT NULL AND coalesce(l.start,j.start) IS NOT NULL`,
+  );
+  const group = (own: (job: { session: number | null }) => boolean) => {
+    const times = timings
+      .filter((t) => own(t) && (!project || t.project === project))
+      .map((t) => ({ sent: Number(t.ts) * 1000, start: t.start, posted: t.posted }));
+    return {
+      ...summary(own),
+      queueWaitMs: median(times.map((t) => Math.max(0, t.start - t.sent))),
+      processingMs: median(times.map((t) => t.posted - Math.max(t.start, t.sent))),
+      totalMs: median(times.map((t) => t.posted - t.sent)),
+    };
+  };
   return {
+    ...summary(() => true),
     questions: items.length,
-    messages: items.length,
-    turns: rows.length,
-    answered,
-    offered,
-    skipped,
-    cancelled,
-    failed,
-    pending: items.length - answered - offered - skipped - failed,
-    measured,
-    mixed: combined,
-    unknown: rows.length - measured - combined,
-    coverage: rows.length ? measured / rows.length : null,
-    usd: measured ? usd : null,
-    tokens: measured ? tokens : null,
     tokenomosUnavailable: !available,
+    manager: group((j) => j.session !== 1),
+    session: group((j) => j.session === 1),
   };
 }

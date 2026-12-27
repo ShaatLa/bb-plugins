@@ -148,3 +148,63 @@ it("keeps a leader visible for capture behind more than 50 unmarked followers", 
   await capture(f.bb, f.store, job.manager!);
   expect(f.store.job(job.id)).toMatchObject({ start: 2, end: 4 });
 });
+
+it("reports the manager and the session apart, with median wait, processing and total", async () => {
+  const f = setup();
+  const message = (id: string, ts: string) =>
+    f.store.run("INSERT INTO inbox(id,link,root,ts) VALUES(?,?,?,?)", id, f.link.id, ts, ts);
+  message("a", "0.040");
+  message("b", "0.100");
+  f.store.run("UPDATE jobs SET posted=112 WHERE id='a'");
+  f.store.run("UPDATE jobs SET posted=150 WHERE id='b'");
+  // The session's first turn comes from a spawn request: the role text around the brief does not mix it.
+  f.store.run(
+    "INSERT INTO jobs(id,project,manager,state,session,started) VALUES('s',?,'thr_s','answered',1,1)",
+    project.id,
+  );
+  message("s", "0.150");
+  const event = (type: string, createdAt: number, data: unknown = {}) => ({
+    type,
+    createdAt,
+    data,
+    scope: { kind: "turn", turnId: "start" },
+  });
+  const text = "You are the role.\n\n" + marker("s") + " Use slack_answer.";
+  f.harness.sdk.stub(
+    "threads.events.list",
+    async () =>
+      [
+        event("client/turn/requested", 160, { requestId: "req", source: "spawn", input: [{ text }] }),
+        event("turn/started", 200),
+        event("turn/input/accepted", 201, { clientRequestId: "req" }),
+        event("turn/completed", 260),
+      ] as never,
+  );
+  await capture(f.bb, f.store, "thr_s");
+  expect(f.store.job("s")).toMatchObject({ start: 200, end: 260, mixed: 0 });
+  f.store.run("UPDATE jobs SET posted=250 WHERE id='s'");
+  // A follower claimed after its batch's turn began waited nothing.
+  f.store.run(
+    "INSERT INTO jobs(id,project,manager,state,session,leader,posted) VALUES('late',?,'thr_s','answered',1,'s',290)",
+    project.id,
+  );
+  message("late", "0.230");
+  const report = await costs(f.bb, f.store);
+  expect(report).toMatchObject({ messages: 4, answered: 4, measured: 3, usd: 0.03 });
+  expect(report.manager).toMatchObject({
+    messages: 2,
+    turns: 2,
+    usd: 0.02,
+    queueWaitMs: 40,
+    processingMs: 21,
+    totalMs: 61,
+  });
+  expect(report.session).toMatchObject({
+    messages: 2,
+    turns: 1,
+    usd: 0.01,
+    queueWaitMs: 25,
+    processingMs: 55,
+    totalMs: 80,
+  });
+});

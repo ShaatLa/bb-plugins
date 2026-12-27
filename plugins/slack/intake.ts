@@ -1,5 +1,5 @@
 import { askResult } from "./actions";
-import type { Board } from "./board";
+import { doneStatus, type Board } from "./board";
 import { SlackError, type Slack, type Identity } from "./slack";
 import type { Card, Delivery, Link, Row, Store } from "./store";
 
@@ -57,9 +57,12 @@ export class Intake {
     if (d.job) {
       const job = s.job(d.job);
       if (job?.state !== "posting") return;
-      const manager = await this.board.manager(link.project);
-      if (!this.valid(link) || s.job(d.job)?.state !== "posting") return;
-      if (!manager || manager.id !== job.manager) return s.fail(d.job);
+      // A session's accepted answer goes out whenever the link stands, so nothing stays in posting.
+      if (job.session !== 1) {
+        const manager = await this.board.manager(link.project);
+        if (!this.valid(link) || s.job(d.job)?.state !== "posting") return;
+        if (!manager || manager.id !== job.manager) return s.fail(d.job);
+      }
     }
     if (!this.valid(link)) return;
     try {
@@ -81,7 +84,12 @@ export class Intake {
             "UPDATE inbox SET state='offer' WHERE id=(SELECT coalesce(source,id) FROM jobs WHERE id=?) AND state='done'",
             d.job,
           );
-        s.run("UPDATE jobs SET state=? WHERE id=? AND state='posting'", offer ? "offered" : "answered", d.job);
+        s.run(
+          "UPDATE jobs SET state=?,posted=? WHERE id=? AND state='posting'",
+          offer ? "offered" : "answered",
+          Date.now(),
+          d.job,
+        );
       }
     })();
   }
@@ -93,8 +101,7 @@ export class Intake {
     for (const link of links) {
       const project = projects.find((p) => p.id === link.project);
       if (!project) continue;
-      // Work Board omits the default role, while explicit null disables it.
-      const { doneStatus: done = "done" } = project.workflowPolicy ?? {};
+      const done = doneStatus(project);
       if (!done || (project.statuses?.length && !project.statuses.some((s) => s.id === done))) continue;
       for (const card of s.all<Card>("SELECT * FROM cards WHERE link=? AND done=0", link.id)) {
         const task = await this.board.get(card.id);

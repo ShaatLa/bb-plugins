@@ -41,6 +41,8 @@ export type Job = {
   start: number | null;
   end: number | null;
   mixed: number;
+  session: number | null;
+  posted: number | null;
 };
 export type Card = { id: string; key: string; root: string; link: string; done: number };
 export type Delivery = { id: string; link: string; root: string; kind: string; body: string; job: string | null };
@@ -73,6 +75,13 @@ export class Store {
       CREATE INDEX pending ON jobs(state,link);
     `,
       "ALTER TABLE jobs ADD COLUMN missingSince INTEGER",
+      `
+      ALTER TABLE jobs ADD COLUMN session INTEGER;
+      ALTER TABLE jobs ADD COLUMN posted INTEGER;
+      CREATE TABLE answerers(project TEXT PRIMARY KEY,mode TEXT NOT NULL DEFAULT 'manager',role TEXT NOT NULL DEFAULT '',
+        tier TEXT NOT NULL DEFAULT '',thread TEXT,job TEXT,used INTEGER NOT NULL DEFAULT 0,
+        problem TEXT NOT NULL DEFAULT '',attemptProject TEXT,attemptJob TEXT,attemptAt INTEGER);
+    `,
     ]);
   }
   run(sql: string, ...args: unknown[]) {
@@ -166,18 +175,20 @@ export class Store {
     );
   }
   // Keep the old id for cost attribution. A stale tool call cannot claim the new attempt.
-  reroute(job: Job) {
+  // 'session' 0 keeps a job with the manager; null lets the project's current answerer take it.
+  reroute(job: Job, session: number | null = job.session === 0 ? 0 : null) {
     this.db.transaction(() => {
       if (!this.run("UPDATE jobs SET state='rerouted' WHERE id=? AND state IN ('queued','sent','read')", job.id))
         return;
       this.run(
-        "INSERT INTO jobs(id,source,link,root,project,notify,state,deadline) VALUES(?,?,?,?,?,?,'waiting',0)",
+        "INSERT INTO jobs(id,source,link,root,project,notify,state,deadline,session) VALUES(?,?,?,?,?,?,'waiting',0,?)",
         randomUUID(),
         job.source ?? job.id,
         job.link,
         job.root,
         job.project,
         job.notify,
+        session,
       );
     })();
   }

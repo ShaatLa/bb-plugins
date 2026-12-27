@@ -12,6 +12,12 @@ const projectSchema = z.object({
 });
 export type Project = z.infer<typeof projectSchema>;
 const card = z.object({ id: z.string(), key: z.string(), projectId: z.string(), status: z.string() });
+const detail = card.extend({ title: z.string() });
+export const doneStatus = (project: Project) => {
+  // Work Board omits the default role, while explicit null disables it.
+  const { doneStatus: done = "done" } = project.workflowPolicy ?? {};
+  return done;
+};
 
 export class Board {
   constructor(readonly bb: BbPluginApi) {}
@@ -59,7 +65,7 @@ export class Board {
     return thread;
   }
   async get(taskId: string) {
-    return (await this.rpc("getTask", { taskId }, z.object({ task: card.nullable() }))).task;
+    return (await this.rpc("getTask", { taskId }, z.object({ task: detail.nullable() }))).task;
   }
   async create(link: Link, row: Row, context: string, permalink: string) {
     const result = await this.rpc(

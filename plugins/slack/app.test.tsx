@@ -7,6 +7,16 @@ import { rpcContract, type Page } from "./server";
 
 Element.prototype.scrollIntoView ??= () => {};
 const app = await loadPluginApp(() => import("./app"));
+const manager = {
+  answerer: "manager" as const,
+  sessionRole: "",
+  sessionTier: "",
+  session: "",
+  problem: "",
+  roles: [],
+  tiers: [],
+  rolesProblem: "",
+};
 afterEach(cleanup);
 
 it("masks only saved Slack password placeholders and removes the rule on unload", async () => {
@@ -45,7 +55,7 @@ it("uses the workspace mark, channel icons and the host trash icon for unlinking
     workspace: "Example",
     team: "TEXAMPLE",
     problem: "",
-    projects: [{ id: "tracker", prefix: "EXA", name: "Example", result: false }],
+    projects: [{ id: "tracker", prefix: "EXA", name: "Example", result: false, ...manager }],
     channels: [
       { id: "CONE", name: "requests", is_private: true },
       { id: "CTWO", name: "feedback", is_private: false },
@@ -79,7 +89,7 @@ it("uses the two-field dialog and host-owned credentials", async () => {
     workspace: "Example",
     team: "TEXAMPLE",
     problem: "",
-    projects: [{ id: "tracker", prefix: "EXA", name: "Example", result: true }],
+    projects: [{ id: "tracker", prefix: "EXA", name: "Example", result: true, ...manager }],
     channels: [{ id: "CONE", name: "requests", is_private: true }],
     links: [],
   };
@@ -106,4 +116,35 @@ it("uses the two-field dialog and host-owned credentials", async () => {
       expect.objectContaining({ projectId: "tracker", key: "CONE", team: "TEXAMPLE", value: true }),
     ),
   );
+});
+
+it.each([
+  ["manager", {}, []],
+  ["session", { answerer: "session" as const, roles: ["slack-responder"], session: "thr_session" }, ["Open chat"]],
+  ["no session", { answerer: "session" as const, roles: ["slack-responder"] }, ["The next message starts one."]],
+  [
+    "error",
+    { answerer: "session" as const, roles: ["slack-responder"], problem: "no model is available." },
+    ["Could not start: no model is available."],
+  ],
+  ["no role", { answerer: "session" as const }, ["Example allows no role for Slack yet."]],
+])("shows who answers: %s", async (_, state, texts) => {
+  const data: Page = {
+    connected: true,
+    workspace: "Example",
+    team: "TEXAMPLE",
+    problem: "",
+    projects: [{ id: "tracker", prefix: "EXA", name: "Example", result: false, ...manager, ...state }],
+    channels: [{ id: "CONE", name: "requests", is_private: false }],
+    links: [{ channel: "CONE", project: "tracker" }],
+  };
+  const screen = renderSlot(
+    app.settingsSections[0],
+    {},
+    { experimental_rpcContract: rpcContract, rpc: { status: () => data, "config.set": vi.fn() } },
+  );
+  await screen.findByText("Who answers");
+  const session = data.projects[0].answerer === "session";
+  expect(screen.queryAllByRole("combobox", { name: /^(Role|Model) for Example$/ })).toHaveLength(session ? 2 : 0);
+  for (const text of texts) expect(document.body.textContent).toContain(text);
 });

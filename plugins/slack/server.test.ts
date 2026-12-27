@@ -56,7 +56,9 @@ it("binds only member channels in the authenticated workspace and disposes the s
     if (m === "auth.test") return { team_id: "TEXAMPLE", team: "Example", user_id: "UBOT", bot_id: "BAPP" };
     if (m === "apps.connections.open") return { url: "wss://example.com" };
     if (m === "users.conversations")
-      return { channels: args?.types === "private_channel" ? [{ id: "CONE", name: "requests", is_private: true }] : [] };
+      return {
+        channels: args?.types === "private_channel" ? [{ id: "CONE", name: "requests", is_private: true }] : [],
+      };
     throw new Error(m);
   });
   const h = setup();
@@ -72,6 +74,44 @@ it("binds only member channels in the authenticated workspace and disposes the s
   await expect(h.callRpc("config.set", { ...entry, key: "CUNKNOWN" })).rejects.toThrow();
   await h.callRpc("config.set", entry);
   expect(await h.callRpc("config.get", { projectId: project.id, key: "CONE" })).toMatchObject({ value: true });
+  const answerer = { projectId: project.id, key: "answerer" };
+  expect(await h.callRpc("config.get", answerer)).toMatchObject({ value: "manager" });
+  expect(await h.callRpc("status", null)).toMatchObject({
+    projects: [{ answerer: "manager", roles: [], session: "" }],
+  });
+  await h.callRpc("config.set", { ...answerer, value: "session" });
+  await expect(h.callRpc("config.set", { ...answerer, value: "other" })).rejects.toThrow();
+  await expect(h.callRpc("config.set", { ...entry, value: "on" })).rejects.toThrow();
+  for (const [key, value] of [
+    ["sessionRole", "slack-responder"],
+    ["sessionTier", "light"],
+  ]) {
+    const set = await h.runCli(["config", "set", key, value, "--project", "EXA"]);
+    expect(JSON.parse(set.stdout!)).toMatchObject({ key, value });
+    const get = await h.runCli(["config", "get", key, "--project", "EXA"]);
+    expect(JSON.parse(get.stdout!)).toMatchObject({ key, value });
+  }
+  expect((await h.runCli(["config", "set", "sessionRole", "Not a role", "--project", "EXA"])).exitCode).not.toBe(0);
+  h.sdk.stub("plugins.callRpc", async ({ pluginId, method }) => {
+    if (method === "listProjects") return { projects: [project] };
+    if (pluginId !== "spawn-gate") return { projectId: project.id, values: { dodEnabled: "on" } };
+    return method === "roles.list.v1"
+      ? { outcome: "refused", reasonCode: "no_roles", message: "Spawn Gate is off.", retryable: false }
+      : { modelTiers: { light: "claude-code/model-example" } };
+  });
+  expect(await h.callRpc("status", null)).toMatchObject({
+    projects: [
+      {
+        answerer: "session",
+        sessionRole: "slack-responder",
+        sessionTier: "light",
+        tiers: ["light"],
+        rolesProblem: "Spawn Gate is off.",
+      },
+    ],
+  });
+  const report = await h.runCli(["costs"]);
+  expect(report.stdout).toContain("Session: answered 0");
   await h.callRpc("config.set", { ...entry, value: false });
   expect(await h.callRpc("status", null)).toMatchObject({ links: [] });
   await h.setSettings({ botToken: null });

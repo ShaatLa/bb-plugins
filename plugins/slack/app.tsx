@@ -1,8 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { definePluginApp, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import type { Page, rpcContract } from "./server";
 
@@ -50,15 +57,125 @@ function Picker({
 const hint = "text-xs leading-relaxed text-muted-foreground";
 const box = "rounded-lg border border-border bg-background px-4";
 type Edit = { add: boolean; channel: string; project: string };
-export function SlackSettings({
-  page,
-  refresh,
-  save,
+type Save = (input: { key: string; projectId: string; value: boolean | string; team?: string }) => Promise<unknown>;
+type Project = Page["projects"][number];
+const row =
+  "grid grid-cols-1 items-center gap-x-4 gap-y-1.5 border-t border-border py-3 @xl:grid-cols-[minmax(0,1fr)_240px]";
+const nested = "border-l-2 border-border pl-3";
+const answerers = [
+  { id: "session", name: "Separate session" },
+  { id: "manager", name: "Project manager" },
+];
+
+function Status({ project }: { project: Project }) {
+  const navigate = useBbNavigate();
+  const noRoles = !project.roles.length && !project.rolesProblem;
+  const failed = !project.session && !!(project.rolesProblem || noRoles || project.problem);
+  return (
+    <div className={"flex items-baseline gap-2 border-t border-border py-2.5 " + hint}>
+      <span
+        className={
+          "size-2 shrink-0 rounded-full bg-current " +
+          (failed ? "text-destructive" : project.session ? "text-success" : "")
+        }
+      />
+      {project.session ? (
+        <div>
+          Session is idle and closes after 30 minutes without messages ·{" "}
+          <button
+            type="button"
+            className="text-foreground underline"
+            onClick={() => navigate.toThread(project.session)}
+          >
+            Open chat
+          </button>
+        </div>
+      ) : noRoles ? (
+        <div>
+          <span className="text-destructive">{project.name} allows no role for Slack yet.</span> Add one to the
+          project's Spawn Gate template. The project manager answers until then.
+        </div>
+      ) : failed ? (
+        <div role="alert">
+          <span className="text-destructive">Could not start: {project.rolesProblem || project.problem}</span> The
+          project manager answers until a session starts.
+        </div>
+      ) : (
+        <div>No session now. The next message starts one.</div>
+      )}
+    </div>
+  );
+}
+
+function Answerer({
+  project,
+  disabled,
+  change,
 }: {
-  page: Page;
-  refresh: () => void;
-  save: (input: { key: string; projectId: string; value: boolean; team: string }) => Promise<unknown>;
+  project: Project;
+  disabled: boolean;
+  change: (key: string, value: string) => void;
 }) {
+  const label = project.name + " · " + project.prefix;
+  const session = project.answerer === "session";
+  const names = (list: string[], chosen: string) =>
+    [...new Set([...list, ...(chosen ? [chosen] : [])])].map((id) => ({ id, name: id }));
+  return (
+    <>
+      <div className={row}>
+        <div className="min-w-0">
+          <h4 className="font-medium">{label}</h4>
+          <p className={hint}>
+            {session
+              ? "A separate session in this project does not wait for the manager."
+              : "The project manager answers in threads."}
+          </p>
+        </div>
+        <Picker
+          name={"Who answers for " + project.name}
+          options={answerers}
+          value={project.answerer}
+          disabled={disabled}
+          change={(value) => change("answerer", value)}
+        />
+      </div>
+      {session && (
+        <>
+          <div className={row}>
+            <div className={nested}>
+              <h4 className="font-medium">Role</h4>
+              <p className={hint}>
+                Roles that {project.name} lets Slack start without a card. The role says what may be shared.
+              </p>
+            </div>
+            <Picker
+              name={"Role for " + project.name}
+              options={names(project.roles, project.sessionRole)}
+              value={project.sessionRole}
+              disabled={disabled}
+              change={(value) => change("sessionRole", value)}
+            />
+          </div>
+          <div className={row}>
+            <div className={nested}>
+              <h4 className="font-medium">Model</h4>
+              <p className={hint}>A model tier from {project.name}'s Spawn Gate settings.</p>
+            </div>
+            <Picker
+              name={"Model for " + project.name}
+              options={names(project.tiers, project.sessionTier)}
+              value={project.sessionTier}
+              disabled={disabled}
+              change={(value) => change("sessionTier", value)}
+            />
+          </div>
+          <Status project={project} />
+        </>
+      )}
+    </>
+  );
+}
+export function SlackSettings({ page, refresh, save }: { page: Page; refresh: () => void; save: Save }) {
   const [dialog, open] = useState<Edit>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -67,6 +184,19 @@ export function SlackSettings({
     .filter((c) => !page.links.some((l) => l.channel === c.id))
     .map((c) => ({ id: c.id, name: (c.is_private ? "Private · " : "#") + c.name }));
   const selected = page.projects.find((p) => p.id === dialog?.project);
+  const linked = page.projects.filter((p) => page.links.some((l) => l.project === p.id));
+  async function answer(projectId: string, key: string, value: string) {
+    setBusy(true);
+    setError("");
+    try {
+      await save({ key, projectId, value });
+      refresh();
+    } catch {
+      setError("Could not save who answers. Check Work Board and try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
   function edit(value?: Edit) {
     setError("");
     open(value);
@@ -94,7 +224,9 @@ export function SlackSettings({
             <div className={hint}>Socket Mode</div>
           </div>
         </div>
-        <span className={"flex items-center gap-1.5 text-xs " + (page.connected ? "text-success" : "text-muted-foreground")}>
+        <span
+          className={"flex items-center gap-1.5 text-xs " + (page.connected ? "text-success" : "text-muted-foreground")}
+        >
           <span className="size-2 rounded-full bg-current" />
           {page.connected ? "Connected" : "Not connected"}
         </span>
@@ -119,8 +251,8 @@ export function SlackSettings({
             <code>message.groups</code>.
           </li>
           <li>
-            Install the app, set both tokens above and invite the bot to each channel. Only link projects whose information
-            may be shared with everyone in the channel.
+            Install the app, set both tokens above and invite the bot to each channel. Only link projects whose
+            information may be shared with everyone in the channel.
           </li>
         </ol>
       </details>
@@ -128,7 +260,7 @@ export function SlackSettings({
         <div className="flex flex-wrap items-center justify-between gap-3 py-4">
           <div className="min-w-0 flex-1 basis-60">
             <h3 className="font-medium">Channel links</h3>
-            <p className={hint}>Project managers answer questions in threads. Only work requests create tasks.</p>
+            <p className={hint}>Questions are answered in threads. Only work requests create tasks.</p>
           </div>
           <Button
             size="sm"
@@ -164,7 +296,7 @@ export function SlackSettings({
                     ? "Bot not in channel"
                     : !p
                       ? "Project unavailable"
-                      : "Manager · " + p.name + (p.result ? " · Tasks require a result" : "")}
+                      : p.name + (p.result ? " · Tasks require a result" : "")}
                 </div>
               </div>
               <Icon name="ArrowRight" className="hidden size-4 text-muted-foreground @xl:block" />
@@ -203,17 +335,36 @@ export function SlackSettings({
                   : "Link a channel to a project."}
           </div>
         )}
-        {!!page.channels.length && !channels.length && <p className={hint + " pb-3"}>All available channels are linked.</p>}
+        {!!page.channels.length && !channels.length && (
+          <p className={hint + " pb-3"}>All available channels are linked.</p>
+        )}
         {error && !dialog && (
           <p role="alert" className="pb-2 text-xs text-destructive">
             {error}
           </p>
         )}
       </section>
+      {linked.length > 0 && (
+        <section className={box}>
+          <div className="py-3.5">
+            <h3 className="font-medium">Who answers</h3>
+            <p className={hint}>For every channel linked to the project.</p>
+          </div>
+          {linked.map((p) => (
+            <Answerer
+              key={p.id}
+              project={p}
+              disabled={busy || !page.connected}
+              change={(key, value) => void answer(p.id, key, value)}
+            />
+          ))}
+        </section>
+      )}
       <div className="flex items-start gap-2">
         <Icon name="Info" className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
         <p className={hint + " flex-1"}>
-          New tasks wait outside the work queue. The bot replies in the original thread when a task is created or completed.
+          New tasks wait outside the work queue. The bot replies in the original thread when a task is created or
+          completed.
         </p>
         <Button variant="ghost" size="sm" onClick={refresh} disabled={busy}>
           Refresh
@@ -235,7 +386,7 @@ export function SlackSettings({
               </DialogTitle>
               <DialogDescription>
                 {dialog.add
-                  ? "Only new messages will be handled. The project manager may share project information with this channel."
+                  ? "Only new messages will be handled. The bot may share project information with this channel."
                   : "The bot will stop responding here. Existing tasks stay in Work Board."}
               </DialogDescription>
             </DialogHeader>

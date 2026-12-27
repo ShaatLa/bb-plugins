@@ -35,7 +35,7 @@ export function fixture() {
       m === "chat.getPermalink" ? { permalink: "https://example.com/p1" } : { ok: true },
     );
   const board = new Board(bb);
-  const task = { projectId: project.id, id: "card", key: "EXA-1", status: "incoming" };
+  const task = { projectId: project.id, id: "card", key: "EXA-1", status: "incoming", title: "Export" };
   const state = { manager: "thr_manager", dod: "off", task, failCreate: false };
   const thread = (id = state.manager) => makeThreadResponse({ id, projectId: project.linkedBbProjectId });
   const rpc = vi.fn(async ({ method, input }: { method: string; input: any }) => {
@@ -54,7 +54,7 @@ export function fixture() {
   const send = vi.fn(async () => ({ ok: true as const, delivery: "sent" as const, messageSequence: 1 }));
   harness.sdk.stub("threads.send", send);
   harness.sdk.stub("threads.events.list", async () => []);
-  const dispatch = registerManager(bb, store, board, () => {});
+  const { dispatch, sessions } = registerManager(bb, store, board, () => {});
   const intake = new Intake(store, board, api, identity);
   const error = vi.fn();
   const drain = () => intake.drain(error);
@@ -112,6 +112,7 @@ export function fixture() {
     send,
     state,
     dispatch,
+    sessions,
     intake,
     error,
     drain,

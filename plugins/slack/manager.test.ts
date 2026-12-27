@@ -184,7 +184,7 @@ it("resumes a busy manager's queue after restart and gives the delivered batch i
   let reopened!: Store, dispatch!: () => Promise<void>;
   const { harness } = await f.harness.lifecycle.reload((bb) => {
     reopened = new Store(bb);
-    dispatch = registerManager(bb, reopened, new Board(bb), () => {});
+    dispatch = registerManager(bb, reopened, new Board(bb), () => {}).dispatch;
   });
   onTestFinished(() => harness.lifecycle.dispose());
   harness.sdk.stub("threads.queuedMessages.list", async () => [entry] as never);
