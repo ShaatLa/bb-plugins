@@ -92,6 +92,8 @@ import type {
 
 type PluginDatabase = ReturnType<BbPluginApi["storage"]["database"]>;
 type SqlParameter = string | number;
+const COMMENT_KINDS: readonly Comment["kind"][] = ["user", "agent", "system"];
+type CommentRange = { after?: string | undefined; before?: string | undefined };
 
 const ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const POSITION_STEP = 1_024;
@@ -2404,6 +2406,97 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       .map(commentFromRow);
   }
 
+  // Narrow reads of one card's history: a caller that shows, counts or checks a few comments loads only their texts.
+
+  /** Comments strictly between two comments of the card, in listComments order. */
+  const COMMENT_RANGE = `task_id = @taskId
+    AND (@after IS NULL OR (created_at, rowid) > (SELECT created_at, rowid FROM comments WHERE id = @after))
+    AND (@before IS NULL OR (created_at, rowid) < (SELECT created_at, rowid FROM comments WHERE id = @before))`;
+  const rangeParams = (taskId: string, range: CommentRange) => ({ taskId, after: range.after ?? null, before: range.before ?? null });
+
+  function hasComment(taskId: string, id: string): boolean {
+    return db.prepare<[string, string]>("SELECT 1 FROM comments WHERE id = ? AND +task_id = ?").get(id, taskId) !== undefined;
+  }
+
+  function countCommentsByKind(taskId: string, range: CommentRange = {}): Map<Comment["kind"], number> {
+    return new Map(db
+      .prepare<[ReturnType<typeof rangeParams>], { kind: Comment["kind"]; n: number }>(
+        `SELECT kind, COUNT(*) AS n FROM comments WHERE ${COMMENT_RANGE} GROUP BY kind`,
+      )
+      .all(rangeParams(taskId, range))
+      .map((row) => [row.kind, row.n]));
+  }
+
+  function latestCommentId(taskId: string): string | null {
+    return db
+      .prepare<[string], { id: string }>("SELECT id FROM comments WHERE task_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1")
+      .get(taskId)?.id ?? null;
+  }
+
+  /** The newest `limit` comments of the range, oldest first. */
+  function listLatestComments(taskId: string, limit: number, range: CommentRange & { kinds?: readonly string[] } = {}): Comment[] {
+    return db
+      .prepare<[ReturnType<typeof rangeParams> & { kinds: string; limit: number }], CommentRow>(
+        `SELECT * FROM comments WHERE ${COMMENT_RANGE} AND kind IN (SELECT value FROM json_each(@kinds))
+         ORDER BY created_at DESC, rowid DESC LIMIT @limit`,
+      )
+      .all({ ...rangeParams(taskId, range), kinds: JSON.stringify(range.kinds ?? COMMENT_KINDS), limit })
+      .reverse()
+      .map(commentFromRow);
+  }
+
+  /** The newest agent comments that name their session, oldest first, without the texts. */
+  function listLatestAgentReports(taskId: string, limit: number): { id: string; threadId: string; createdAt: string }[] {
+    return db
+      .prepare<[string, number], Pick<CommentRow, "id" | "thread_id" | "created_at">>(
+        `SELECT id, thread_id, created_at FROM comments WHERE task_id = ? AND kind = 'agent' AND thread_id <> ''
+         ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+      )
+      .all(taskId, limit)
+      .reverse()
+      .map((row) => ({ id: row.id, threadId: row.thread_id!, createdAt: row.created_at }));
+  }
+
+  function listEvidenceComments(taskId: string): Comment[] {
+    return db
+      .prepare<[string], CommentRow>("SELECT * FROM comments WHERE task_id = ? AND evidence IS NOT NULL ORDER BY created_at, rowid")
+      .all(taskId)
+      .map(commentFromRow);
+  }
+
+  function listDecisions(taskId: string): Comment[] {
+    return db
+      .prepare<[string], CommentRow>("SELECT * FROM comments WHERE task_id = ? AND decision = 1 ORDER BY created_at, rowid")
+      .all(taskId)
+      .map(commentFromRow);
+  }
+
+  /** System comments whose last line is one of `lines`. Compared as bytes: SQLite's text functions stop at a NUL. */
+  function listSystemCommentsEndingWith(taskId: string, lines: readonly string[]): Comment[] {
+    return db
+      .prepare<[string, string], CommentRow>(
+        `SELECT * FROM comments WHERE task_id = ? AND kind = 'system' AND EXISTS (
+           SELECT 1 FROM json_each(?) WHERE body = value
+             OR substr(CAST(body AS BLOB), -length(CAST(value AS BLOB)) - 1) = CAST(char(10) || value AS BLOB)
+         ) ORDER BY created_at, rowid`,
+      )
+      .all(taskId, JSON.stringify(lines))
+      .map(commentFromRow);
+  }
+
+  /** The attach and detach notes of the card's sessions, oldest first, without the texts. */
+  function listThreadAttachNotes(taskId: string): { threadId: string; parentFallback: boolean }[] {
+    return db
+      .prepare<[string], { thread_id: string; fallback: number }>(
+        `SELECT thread_id, body GLOB 'Thread attached (parent fallback):*' AS fallback FROM comments
+         WHERE task_id = ? AND kind = 'system' AND thread_id <> ''
+           AND (body GLOB 'Thread attached (parent fallback):*' OR body GLOB 'Thread attached:*' OR body GLOB 'Thread detached*')
+         ORDER BY created_at, rowid`,
+      )
+      .all(taskId)
+      .map((row) => ({ threadId: row.thread_id, parentFallback: row.fallback === 1 }));
+  }
+
   /** A card's evidence records without the comment texts, for readers that only count and cite them. */
   function listEvidence(taskId: string): Pick<Comment, "id" | "taskId" | "threadId" | "createdAt" | "evidence">[] {
     return db
@@ -2555,6 +2648,17 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         "SELECT * FROM attachments WHERE comment_id IN (SELECT value FROM json_each(?)) ORDER BY created_at, id",
       )
       .all(JSON.stringify(commentIds))
+      .map(attachmentFromRow);
+  }
+
+  /** Comment-owned attachments of a card, grouped in the comments' own order. */
+  function listAttachmentsInCommentOrder(taskId: string): Attachment[] {
+    return db
+      .prepare<[string], AttachmentRow>(
+        `SELECT a.* FROM attachments a JOIN comments c ON c.id = a.comment_id
+         WHERE c.task_id = ? ORDER BY c.created_at, c.rowid, a.created_at, a.id`,
+      )
+      .all(taskId)
       .map(attachmentFromRow);
   }
 
@@ -3080,6 +3184,15 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     listComments,
     listEvidence,
     listCommentsByIds,
+    hasComment,
+    countCommentsByKind,
+    latestCommentId,
+    listLatestComments,
+    listLatestAgentReports,
+    listEvidenceComments,
+    listDecisions,
+    listSystemCommentsEndingWith,
+    listThreadAttachNotes,
     listCommentsForProject,
     getLatestAgentComment,
     updateComment,
@@ -3089,6 +3202,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     listAttachmentsForComment,
     listAttachmentsForCommentIds,
     listAttachmentsForTaskComments,
+    listAttachmentsInCommentOrder,
     listAttachmentsForProject,
     updateAttachment,
     deleteAttachment,

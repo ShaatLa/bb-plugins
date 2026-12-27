@@ -467,7 +467,7 @@ function writeSystemComments(
   }
 }
 
-function attachmentMetadata(attachment: StoredAttachment): AttachmentMetadata {
+export function attachmentMetadata(attachment: StoredAttachment): AttachmentMetadata {
   return {
     id: attachment.id,
     taskId: attachment.taskId,
@@ -640,6 +640,15 @@ async function displayComments<T extends StoredComment>(bb: BbPluginApi, comment
 
 export const COMMENT_BATCH_MAX = 20;
 
+/** Comments as `listComments` returns them, for a reader that picked the rows itself. */
+export async function presentComments(bb: BbPluginApi, comments: readonly StoredComment[]) {
+  const deliveries = new Map(bb.storage.database()
+    .prepare<[string], { comment_id: string; payload: string }>("SELECT comment_id,payload FROM decision_deliveries WHERE comment_id IN (SELECT value FROM json_each(?))")
+    .all(JSON.stringify(comments.filter((comment) => comment.decision).map((comment) => comment.id)))
+    .map((row) => [row.comment_id, JSON.parse(row.payload)]));
+  return displayComments(bb, comments.map((comment) => ({ ...comment, ...(deliveries.has(comment.id) ? { decisionDelivery: deliveries.get(comment.id) } : {}) })));
+}
+
 /**
  * Several comments of one card in one read, in the requested order. Each found entry carries what `comment show`
  * returns; a missing ID and another card's ID give the same unavailable entry.
@@ -648,11 +657,7 @@ export async function workBoardComments(bb: BbPluginApi, store: TasksApiStore, t
   const found = store.tasks.listCommentsByIds(taskId, [...new Set(ids)]);
   const foundIds = found.map((comment) => comment.id);
   const attachments = store.tasks.listAttachmentsForCommentIds(foundIds).map(attachmentMetadata);
-  const deliveries = new Map(bb.storage.database()
-    .prepare<[string], { comment_id: string; payload: string }>("SELECT comment_id,payload FROM decision_deliveries WHERE comment_id IN (SELECT value FROM json_each(?))")
-    .all(JSON.stringify(found.filter((comment) => comment.decision).map((comment) => comment.id)))
-    .map((row) => [row.comment_id, JSON.parse(row.payload)]));
-  const comments = await displayComments(bb, found.map((comment) => ({ ...comment, ...(deliveries.has(comment.id) ? { decisionDelivery: deliveries.get(comment.id) } : {}) })));
+  const comments = await presentComments(bb, found);
   const entries = new Map(comments.map((comment) => [comment.id, { id: comment.id, available: true as const, comment, attachments: attachments.filter((attachment) => attachment.commentId === comment.id) }]));
   return { results: ids.map((id) => entries.get(id) ?? { id, available: false as const }) };
 }
@@ -2004,7 +2009,7 @@ export function registerHandlers(
       return writeDecision(bb, store, { ...input, owner: true, operation: "set" });
     },
     listDecisionComments(input) {
-      return { comments: store.tasks.listComments(input.taskId).filter((comment) => comment.decision).sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)) };
+      return { comments: store.tasks.listDecisions(input.taskId).sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)) };
     },
     async getDecisionTarget(input) {
       const threadId = activeLeadOf(bb.storage.database(), input.taskId);

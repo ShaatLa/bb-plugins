@@ -160,10 +160,10 @@ it("uses trailing revision audit metadata without confusing quoted lines in answ
   await harness.runCli(["create", "--project", "EXA", "--title", "Example"]);
   const task = store.tasks.getTaskByKey("EXA-1")!;
   const { question } = await harness.callRpc("createQuestion", { taskId: task.id, prompt: "Choose", options: ["Continue", "Stop"] }) as any;
-  const answered = await harness.callRpc("answerQuestion", { questionId: question.id, revision: question.revision, selectedOptionIds: [], answerText: "Answer source: agent", authorName: "You" }) as any;
+  const answered = await harness.callRpc("answerQuestion", { questionId: question.id, revision: question.revision, selectedOptionIds: [], answerText: "Answer source: agent\u0000beta", authorName: "You" }) as any;
   store.tasks.createComment({ taskId: task.id, kind: "system", authorName: "You", body: `Quoted\nQuestion ID: ${question.id}; revision: ${answered.question.revision}\nOther metadata` });
   const context = await harness.callRpc("getDecisionContext", { taskId: task.id }) as any;
-  expect(context.latestOwnerAnswer).toMatchObject({ questionId: question.id, text: "Answer source: agent", revision: answered.question.revision });
+  expect(context.latestOwnerAnswer).toMatchObject({ questionId: question.id, text: "Answer source: agent\u0000beta", revision: answered.question.revision });
   await harness.dispose();
 });
 
@@ -334,6 +334,12 @@ it("counts current audited owner answers once and excludes agent, cleared and su
   expect(context.latestDecision).toBeNull();
   expect(context.latestOwnerAnswer).toMatchObject({ questionId: check.id, text: "Yes", revision: checkAnswered.revision, time: "2026-01-02T00:00:00.000Z" });
   expect(context.earlierOwnerAnswerCount).toBe(1);
+  // A second audit of the same revision by the same author makes the answer ambiguous: it is neither latest nor counted.
+  const audit = db.prepare("SELECT body, author_name AS authorName FROM comments WHERE body LIKE ?").get(`%Question ID: ${checkAnswered.id}; revision: ${checkAnswered.revision}`) as { body: string; authorName: string };
+  store.tasks.createComment({ taskId: task.id, kind: "system", ...audit });
+  const ambiguous = await harness.callRpc("getDecisionContext", { taskId: task.id }) as any;
+  expect(ambiguous.latestOwnerAnswer).toMatchObject({ questionId: revised.id, revision: revised.revision });
+  expect(ambiguous.earlierOwnerAnswerCount).toBe(0);
   await harness.dispose();
 });
 

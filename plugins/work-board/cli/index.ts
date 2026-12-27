@@ -41,6 +41,8 @@ import {
   registerHandlers,
   createPlanReviewFlow,
   workBoardComments,
+  presentComments,
+  attachmentMetadata,
   COMMENT_BATCH_MAX,
   type TasksApiStore,
 } from "../api";
@@ -551,30 +553,26 @@ function resolvePreset(presets: readonly Preset[], address: string): Preset {
   return matches[0]!;
 }
 
+/** The card's own files, then each comment's files in comment order. */
 async function listTaskAttachments(
   domain: TasksDomain,
+  store: TasksApiStore,
   taskId: string,
-  comments: readonly { id: string }[],
 ): Promise<Attachment[]> {
-  const attachments = [
-    ...tasksRpcContract.listAttachments.output.parse(
-      await domain.listAttachments(
-        tasksRpcContract.listAttachments.input.parse({ taskId }),
-      ),
-    ).attachments,
-  ];
-  for (const comment of comments) {
-    attachments.push(
-      ...tasksRpcContract.listAttachments.output.parse(
-        await domain.listAttachments(
-          tasksRpcContract.listAttachments.input.parse({
-            commentId: comment.id,
-          }),
-        ),
-      ).attachments,
-    );
-  }
-  return attachments;
+  const own = tasksRpcContract.listAttachments.output.parse(
+    await domain.listAttachments(
+      tasksRpcContract.listAttachments.input.parse({ taskId }),
+    ),
+  ).attachments;
+  const commented = tasksRpcContract.listAttachments.output.parse({
+    attachments: store.tasks.listAttachmentsInCommentOrder(taskId).map(attachmentMetadata),
+  }).attachments;
+  return [...own, ...commented];
+}
+
+/** Picked comment rows in the shape of the `listComments` RPC: authors are resolved for these rows only. */
+async function contractComments(bb: BbPluginApi, rows: Parameters<typeof presentComments>[1]) {
+  return tasksRpcContract.listComments.output.parse({ comments: await presentComments(bb, rows) }).comments;
 }
 
 async function listPresets(domain: TasksDomain): Promise<Preset[]> {
@@ -3277,13 +3275,6 @@ export function registerTasksCli(
                   }),
                 ),
               );
-              const comments = tasksRpcContract.listComments.output.parse(
-                await domain.listComments(
-                  tasksRpcContract.listComments.input.parse({
-                    taskId: task.id,
-                  }),
-                ),
-              ).comments;
               const { questions: stored } = await domain.listQuestions({
                 taskId: task.id,
               });
@@ -3291,16 +3282,19 @@ export function registerTasksCli(
               const newestQuestion = newestOpenQuestion(questions, new Map(questions.filter((question) => question.heldBy || question.oracle?.state === "pending" || question.oracle?.state === "assigned").map((question) => [question.id, question.heldBy?.id ?? "oracle"])));
               // Owner action: a question Oracle holds is on the card but is not waited on from the owner.
               const waiting = waitingOnOwner(task, newestQuestion ? 1 : 0);
-              const evidence = evidenceIndex(comments);
-              const attachments = await listTaskAttachments(
-                domain,
-                task.id,
-                comments,
-              );
+              const attachments = await listTaskAttachments(domain, store, task.id);
               const brief = input.options.brief === true;
-              const keep = input.options.comments ?? (brief || !input.options.json ? 0 : comments.length);
-              const shownComments = keep ? comments.slice(-keep) : [];
-              const omittedComments = comments.length - shownComments.length;
+              // Only the texts the output prints are loaded: the latest `keep` comments, and evidence records without --brief.
+              const commentCount = [...store.tasks.countCommentsByKind(task.id).values()].reduce((sum, n) => sum + n, 0);
+              const latestCommentId = store.tasks.latestCommentId(task.id);
+              const keep = input.options.comments ?? (brief || !input.options.json ? 0 : commentCount);
+              const recentRows = keep ? store.tasks.listLatestComments(task.id, keep) : [];
+              const evidence = evidenceIndex(brief
+                ? store.tasks.listEvidence(task.id).map((record) => ({ ...record, authorName: "", body: "" }))
+                : store.tasks.listEvidenceComments(task.id));
+              const agentReports = store.tasks.listLatestAgentReports(task.id, 5);
+              const shownComments = await contractComments(bb, recentRows);
+              const omittedComments = commentCount - shownComments.length;
               const shownQuestions = brief ? questions.map(({ history: _history, ...question }) => !isQuestionOpen(question) ? {
                 id: question.id, prompt: question.prompt, kind: question.kind, askedByThread: question.askedByThread,
                 ...(question.beyondDesign ? { beyondDesign: question.beyondDesign } : {}),
@@ -3318,7 +3312,6 @@ export function registerTasksCli(
                 ...(question.supersedesTask ? { supersedesTask: question.supersedesTask } : {}),
                 ...(question.supersededByTask ? { supersededByTask: question.supersededByTask } : {}),
               } : question) : questions;
-              const latestCommentId = comments.at(-1)?.id ?? null;
               const cardMeta = (await domain.listTaskCardMeta({ taskIds: [task.id] })).metadata[0]!;
               const { pauses, automatic } = await domain.listPauses({ taskId: task.id });
               const activity = cardMeta.activity;
@@ -3395,7 +3388,7 @@ export function registerTasksCli(
                   latestCommentId,
                   ...(Object.keys(more).length ? { more } : {}),
                   comments: shownComments,
-                  commentCount: comments.length,
+                  commentCount,
                   ...(omittedComments ? { commentsOmitted: omittedComments } : {}),
                   questions: shownQuestions,
                   ...(brief ? {} : { evidence: evidence.records }),
@@ -3460,7 +3453,7 @@ export function registerTasksCli(
 ${activity.diagnostics?.explanation ?? "Diagnostic details unavailable."}${activity.diagnostics && !activity.diagnostics.complete ? "\nWarning: session data is incomplete." : ""}
 ${activity.sessions.map((session) => `${ACTIVITY_LABELS[session.state]} · @thread:${session.threadId} · ${session.title}\n${session.diagnostics?.explanation ?? ""}${session.diagnostics ? `\nThread ${session.diagnostics.threadStatus ?? "unknown"}; runtime ${session.diagnostics.runtimeStatus ?? "unknown"}; focus ${session.diagnostics.focusedTaskKey ?? session.diagnostics.focusedTaskId ?? "none"}; turn ${session.diagnostics.turnId ?? "unknown"}; request ${session.diagnostics.requestId ?? "unknown"}; queue ${session.diagnostics.queueIds.join(", ") || "none"}; interactions ${session.diagnostics.interactionIds.join(", ") || "none"}` : ""}`).join("\n")}
 ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.threadId} · ${session.title} · ${session.reason}; excluded from current activity`).join("\n") ?? ""}`] : []),
-                ...(activity?.diagnostics?.hasWorked ? [`Activity reports\n${comments.filter((comment) => comment.kind === "agent" && comment.threadId).slice(-5).map((comment) => `${comment.createdAt} · @thread:${comment.threadId} · comment ${comment.id}`).join("\n") || "Previous work is recorded; historical execution details were not retained."}`] : []),
+                ...(activity?.diagnostics?.hasWorked ? [`Activity reports\n${agentReports.map((comment) => `${comment.createdAt} · @thread:${comment.threadId} · comment ${comment.id}`).join("\n") || "Previous work is recorded; historical execution details were not retained."}`] : []),
                 ...(waiting ? [`Waiting on you: ${newestQuestion?.prompt.split(/\r?\n/)[0] ?? "Question"}`] : []),
                 ...(brief ? [`Report types:\n${listReportTypes(bb.storage.database(), project.id).types.map(t => `- ${t.kind}: ${t.when ?? "missing guidance"}; recipient: ${t.recipient === "up" ? "up (lead sends to manager, others to lead)" : t.recipient}`).join("\n") || "(none)"}`] : []),
                 `Description\n${task.description || "(none)"}`,
@@ -3517,8 +3510,8 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
                 `Questions\n${questionText}`,
                 brief ? `Evidence: ${evidence.records.length} record(s); \`bb work-board evidence ${task.key}\` lists them` : `Evidence\n${evidenceText(evidence)}`,
                 !brief && input.options.comments === undefined
-                  ? `Comments: ${comments.length}\nLatest comment: ${latestCommentId ?? "(none)"}\nRead with \`bb work-board comment list ${task.key} --preview --limit 20\` or \`bb work-board comment show <comment-id>\``
-                  : `Comments\nLatest comment: ${latestCommentId ?? "(none)"}\n${commentsTable(shownComments)}${omittedComments ? `\n${omittedComments} of ${comments.length} comment(s) not shown; read them with \`bb work-board comment list ${task.key} --kind user --kind agent --kind system\`` : ""}`,
+                  ? `Comments: ${commentCount}\nLatest comment: ${latestCommentId ?? "(none)"}\nRead with \`bb work-board comment list ${task.key} --preview --limit 20\` or \`bb work-board comment show <comment-id>\``
+                  : `Comments\nLatest comment: ${latestCommentId ?? "(none)"}\n${commentsTable(shownComments)}${omittedComments ? `\n${omittedComments} of ${commentCount} comment(s) not shown; read them with \`bb work-board comment list ${task.key} --kind user --kind agent --kind system\`` : ""}`,
                 ...Object.entries(more).filter(([part]) => part !== "comments").map(([part, command]) => `${part} omitted; read with \`${command}\``),
                 ...(hint ? [`Next step\n${hint}`] : []),
               ].join("\n\n");
@@ -3802,11 +3795,10 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
               const id = input.positionals["comment-id"]!.trim().toUpperCase();
               const stored = store.tasks.getComment(id);
               if (!stored) throw new CliError(`comment not found: ${id}`);
-              const { comments } = await domain.listComments({ taskId: stored.taskId });
-              const comment = comments.find(comment => comment.id === id)!;
+              const [comment] = await presentComments(bb, [stored]);
               const { attachments } = await domain.listAttachments({ commentId: id });
               if (input.options.json) return JSON.stringify({ comment, attachments });
-              return commentText(comment, attachments);
+              return commentText(comment!, attachments);
             });
           },
         }),
@@ -3849,22 +3841,20 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
             return guard(async () => {
               const task = await resolveTask(domain, input.positionals["key-or-id"]);
               const kinds: readonly string[] = input.options.kind.length ? input.options.kind : ["user", "agent"];
-              const all = tasksRpcContract.listComments.output.parse(
-                await domain.listComments({ taskId: task.id }),
-              ).comments;
-              const boundary = (option: "after" | "cursor", fallback: number) => {
+              const boundary = (option: "after" | "cursor") => {
                 const id = input.options[option];
-                if (!id) return fallback;
-                const index = all.findIndex(comment => comment.id === id);
-                if (index < 0) throw new CliError(`${option} not found: ${id}; restart without --${option}`);
-                return index;
+                if (!id) return undefined;
+                if (!store.tasks.hasComment(task.id, id)) throw new CliError(`${option} not found: ${id}; restart without --${option}`);
+                return id;
               };
-              const window = all.slice(boundary("after", -1) + 1, boundary("cursor", all.length));
-              const hiddenSystem = kinds.includes("system") ? 0 : window.filter(c => c.kind === "system").length;
-              const comments = window.filter(comment => kinds.includes(comment.kind));
-              const page = comments.slice(-(input.options.limit ?? 20));
-              const nextCursor = comments.length > page.length ? page[0]!.id : null;
-              const latestCommentId = all.at(-1)?.id ?? null;
+              const range = { after: boundary("after"), before: boundary("cursor") };
+              const counts = [...store.tasks.countCommentsByKind(task.id, range)];
+              const total = counts.reduce((sum, [kind, n]) => sum + (kinds.includes(kind) ? n : 0), 0);
+              const hiddenSystem = kinds.includes("system") ? 0 : counts.find(([kind]) => kind === "system")?.[1] ?? 0;
+              const rows = store.tasks.listLatestComments(task.id, input.options.limit ?? 20, { ...range, kinds });
+              const latestCommentId = store.tasks.latestCommentId(task.id);
+              const page = await contractComments(bb, rows);
+              const nextCursor = total > page.length ? page[0]!.id : null;
               const previews = page.map(comment => ({
                 id: comment.id, createdAt: comment.createdAt, kind: comment.kind,
                 author: comment.threadTitle ?? comment.authorName,
@@ -3874,7 +3864,7 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
               }));
               const more: Record<string, string> = input.options.preview && page.length ? { comment: "bb work-board comment show <ID>" } : {};
               if (hiddenSystem) more.system = `bb work-board comment list ${task.key} --kind system${input.options.after ? ` --after ${input.options.after}` : ""}${input.options.cursor ? ` --cursor ${input.options.cursor}` : ""}`;
-              if (input.options.json) return JSON.stringify({ comments: input.options.preview ? previews : page, total: comments.length, nextCursor, latestCommentId, hiddenSystem, ...(Object.keys(more).length ? { more } : {}) });
+              if (input.options.json) return JSON.stringify({ comments: input.options.preview ? previews : page, total, nextCursor, latestCommentId, hiddenSystem, ...(Object.keys(more).length ? { more } : {}) });
               const rendered = input.options.preview ? table(["ID", "TIME", "KIND", "AUTHOR", "SIZE", "PREVIEW"], previews.map(c => [c.id, c.createdAt, c.kind, c.author, bytes(c.bytes), c.preview]), "(none)") : commentsTable(page);
               return `${rendered}${nextCursor ? `\n\nOlder comments: add --cursor ${nextCursor}` : ""}${hiddenSystem ? `\n${hiddenSystem} system comment(s) hidden; read with \`${more.system}\`` : ""}${more.comment ? `\nFull comment and attachments: \`${more.comment}\`` : ""}`;
             });
@@ -4443,18 +4433,7 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
                 domain,
                 input.positionals["key-or-id"],
               );
-              const comments = tasksRpcContract.listComments.output.parse(
-                await domain.listComments(
-                  tasksRpcContract.listComments.input.parse({
-                    taskId: task.id,
-                  }),
-                ),
-              ).comments;
-              const attachments = await listTaskAttachments(
-                domain,
-                task.id,
-                comments,
-              );
+              const attachments = await listTaskAttachments(domain, store, task.id);
               return input.options.json
                 ? JSON.stringify({ task, attachments })
                 : table(

@@ -61,15 +61,9 @@ async function reconcile(
   const links = store.listTaskThreads(taskId);
   if (!links.length) return { links };
   const inherited = new Set<string>();
-  for (const comment of store.listComments(taskId)) {
-    if (comment.kind !== "system" || !comment.threadId) continue;
-    if (comment.body.startsWith("Thread attached (parent fallback):"))
-      inherited.add(comment.threadId);
-    else if (
-      comment.body.startsWith("Thread attached:") ||
-      comment.body.startsWith("Thread detached")
-    )
-      inherited.delete(comment.threadId);
+  for (const note of store.listThreadAttachNotes(taskId)) {
+    if (note.parentFallback) inherited.add(note.threadId);
+    else inherited.delete(note.threadId);
   }
   const snapshots = new Map<string, SdkThread | null>();
   let changedDuringReads = false;

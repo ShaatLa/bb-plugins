@@ -2,6 +2,7 @@ import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/tes
 import { afterEach, expect, it, vi } from "vitest";
 import { createStore, registerTasksApi } from "../api";
 import { registerTasksCli } from "../cli";
+import { decisionContext } from "../decision/context";
 import { ORACLE_ANSWER_TOOL } from "../structured/oracle";
 import { registerOracleAnswerTool } from "../structured/oracle-tool";
 import type { PlanAuthor } from "../shared/contract";
@@ -109,6 +110,7 @@ it("requires one listed option and refuses another session, and the owner's iden
   expect(takeover.author_name).toBe("Owner app");
   expect(takeover.body.endsWith(`\nQuestion ID: ${f.hold().question_id}; revision: 3`)).toBe(true);
   expect(takeover.body).not.toMatch(/Answer source: oracle/);
+  expect(decisionContext(f.bb, f.store, f.task.id).latestOwnerAnswer).toMatchObject({ questionId: f.hold().question_id, author: "Owner app", revision: 3 });
 });
 
 it("applies Oracle's Close answer through the native tool: cancellation, attribution and the closure notice survive the route's retirement", async () => {
@@ -146,6 +148,7 @@ it("writes the shared revision marker on a changed owner choice that replaces Or
   expect(record.author_name).toBe("Owner app");
   expect(record.body.endsWith(`\nQuestion ID: ${f.hold().question_id}; revision: 3`)).toBe(true);
   expect(record.body).not.toMatch(/Answer source: oracle/);
+  expect(decisionContext(f.bb, f.store, f.task.id).latestOwnerAnswer).toMatchObject({ questionId: f.hold().question_id, author: "Owner app", revision: 3 });
 });
 
 it("returns the limit question to the owner on cannot decide", async () => {
