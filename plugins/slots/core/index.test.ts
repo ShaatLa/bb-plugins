@@ -453,10 +453,10 @@ describe("Slots deterministic engine", () => {
     expect(tick.effects.find(e => e.type === "notify" && e.threadId === "a")).toMatchObject({ title: "Queued request dropped" });
     expect(tick.effects.filter(e => e.type === "audit").map(e => e.type === "audit" && e.event.type)).toEqual(["use-expired", "release", "use-expired", "release"]);
     expect(h.state.requests).toEqual([]);
-    // A detached request whose grace ends sends no thread notice.
+    // A detached request whose grace ends sends its thread the same single notice.
     const use = queue("d", "heavy");
     h.send({ type: "detach", threadId: "d", useId: use.useId }); h.now += 600_000;
-    expect(notices(h.send({ type: "tick" })).filter(n => n.includes(":d"))).toEqual([]);
+    expect(notices(h.send({ type: "tick" })).filter(n => n.includes(":d"))).toEqual(["expire:d"]);
     // An observer that follows only `release` still gets exactly one notice.
     const r = harness({ observerThreadId: "obs", observerEvents: ["release"] }); r.sample(5, 99);
     r.send({ type: "acquire", threadId: "a", hostId: "h", pool: "heavy", job: "suite", estMs: minute }); r.now += 600_000;
@@ -608,6 +608,56 @@ it("tracks independent uses through grant, renewal, completion and grace", () =>
   h.send({ type: "detach", threadId: "a", useId: h.state.requests[0].uses![0].id });
   h.now += h.settings.heartbeatIntervalMs; h.send({ type: "tick" });
   expect(h.state.requests).toHaveLength(0); expect(h.state.audit.some(e => e.type === "unclaimed")).toBe(true);
+});
+
+it("tells the thread once when a timed-out wait is not repeated and its queued request is dropped", () => {
+  const h = harness({ observerThreadId: "obs", observerEvents: ["expire", "release"] });
+  h.send({ type: "acquire", hostId: "h", pool: "heavy", threadId: "a", job: "test", estMs: minute });
+  h.send({ type: "detach", threadId: "a", useId: h.state.requests[0].uses![0].id });
+  h.now += h.settings.heartbeatIntervalMs;
+  const tick = h.send({ type: "tick" });
+  expect(tick.effects.flatMap(e => e.type === "notify" ? [`${e.reason}:${e.threadId}`] : []).sort()).toEqual(["expire:a", "release:obs"]);
+  const notice = rendered(tick.effects.find(e => e.type === "notify" && e.threadId === "a"));
+  expect(notice).toContain("Queued request dropped");
+  expect(notice).toContain("req-1");
+  expect(notice).toContain("was not repeated within 10m");
+  expect(notice).toContain("rerun your original `slots-run` or `bb slots acquire` command with the same arguments");
+  expect(notice).not.toContain("request --wait");
+  const observed = rendered(tick.effects.find(e => e.type === "notify" && e.threadId === "obs"));
+  expect(observed).toContain("Slot released");
+  expect(observed).toContain("Thread: `a`");
+  expect(observed).not.toContain("Queue again");
+  expect(h.state.audit.filter(e => e.type === "release")).toMatchObject([{ requestId: "req-1", reason: "unclaimed" }]);
+  expect(h.send({ type: "tick" }).effects.filter(e => e.type === "notify")).toEqual([]);
+});
+
+it("sends an unclaimed drop on the release route, once when that route is the requester", () => {
+  for (const [releaseThread, expected] of [["rel", ["Slot released:rel", "Queued request dropped:a"]], ["a", ["Queued request dropped:a"]]] as const) {
+    const h = harness({ observerThreadId: "obs", observerEvents: ["expire", "release"], observerEventThreads: { expire: "exp", release: releaseThread } });
+    h.send({ type: "acquire", hostId: "h", pool: "heavy", threadId: "a", job: "test", estMs: minute });
+    h.send({ type: "detach", threadId: "a", useId: h.state.requests[0].uses![0].id });
+    h.now += h.settings.heartbeatIntervalMs;
+    expect(h.send({ type: "tick" }).effects.flatMap(e => e.type === "notify" ? [`${e.title}:${e.threadId}`] : [])).toEqual(expected);
+  }
+});
+
+it("adds no notice for an unclaimed local-model request or an unclaimed granted lease", () => {
+  const h = harness({ observerThreadId: "obs", observerEvents: ["expire", "release"] });
+  const notices = () => h.send({ type: "tick" }).effects.flatMap(e => e.type === "notify" ? [`${e.title}:${e.threadId}`] : []);
+  const acquire = (pool: "heavy" | "local-model", threadId: string) => {
+    const { useId } = (h.send({ type: "acquire", hostId: "h", pool, threadId, job: "test", estMs: minute }).result as { data: { useId: string } }).data;
+    h.send({ type: "detach", threadId, useId });
+  };
+  h.sample(5, 99);
+  acquire("local-model", "m");
+  h.now += h.settings.heartbeatIntervalMs;
+  expect(notices()).toEqual(["Slot released:obs"]);
+  expect(h.state.requests).toEqual([]);
+  acquire("heavy", "a"); h.open();
+  expect(h.state.leases).toHaveLength(1);
+  h.now = h.state.leases[0].graceUntil!;
+  expect(notices()).toEqual(["Slot released:a", "Slot released:obs"]); // as before: the lease's own release, no dropped-request notice
+  expect(h.state.leases).toEqual([]);
 });
 
 it("expires uses independently of thread heartbeat and preserves plain leases", () => {

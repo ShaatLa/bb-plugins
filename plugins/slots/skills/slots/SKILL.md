@@ -132,7 +132,8 @@ the request queued until canceled or the thread ends; rerun the same command
 to keep waiting. `acquire` / `slots-run` timeout exits 75 and keeps its queue
 position for one heartbeat interval (10 minutes by default); rerun within that
 time. A Slots reload can also return 75 with the same retry window. `slots-run`
-prints the reason to stderr. If a queued use stops being renewed (its waiter ended), the request is
+prints the reason to stderr. If a queued use stops being renewed (its waiter ended), or you do not
+rerun within that time, the request is
 dropped and you get a "Queued request dropped" notice: queue again.
 For scripts, `bb slots acquire` returns a use ID; renew with `bb slots heartbeat
 --use <id>` and finish with `bb slots done <id>`. Manual request, heartbeat and

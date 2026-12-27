@@ -1070,15 +1070,17 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
           if (!expired.length) audit("unclaimed", { hostId: target.hostId, pool: target.pool, reason: target.id });
           // An unclaimed local-model lease is the idle grace ending; its thread is not waiting, so no message.
           if ("holderThreadId" in target) free(target, "release", expired.length ? "use expired" : "unclaimed", !expired.length && target.pool === "local-model" ? target.holderThreadId : null);
-          else if (!expired.length) release(target.threadId, target.id, "unclaimed");
           else {
-            // The waiter stopped renewing (its process ended or the thread went idle): tell the thread it is no longer queued.
-            release(target.threadId, target.id, "use expired", false, true);
-            const message: NotificationMessage = { title: "Queued request dropped", lines: [{ value: target.job }, { label: "Request", value: `\`${target.id}\` · ${target.pool}` }, { label: "Reason", value: "use expired while queued; you are no longer in the queue" }],
-              hint: `Queue again with \`sh -c "$(bb slots wrapper)" slots-run …\` or \`bb slots request --wait\`, and keep that waiter running until it is granted.` };
-            if (target.pool !== "local-model") notify(target.threadId, "expire", message); // a local-models thread's withSlot sees its use vanish; a message would cost it a model turn
-            // One observer notice: on `expire` when the observer follows it, else on `release` as before.
-            observer(target.hostId, settingsFor(ctx.settings, target.hostId).observerEvents.includes("expire") ? "expire" : "release", message, ...(target.pool !== "local-model" ? [target.threadId] : []));
+            // The waiter stopped renewing (its process ended or the thread went idle), or a timed-out wait was not repeated: tell the thread it is no longer queued.
+            const tell = target.pool !== "local-model"; // a local-models thread's withSlot sees its use vanish; a message would cost it a model turn
+            // An unclaimed wait keeps the release observer's own notice, unless that observer is the thread told here.
+            release(target.threadId, target.id, expired.length ? "use expired" : "unclaimed", false, expired.length > 0 || (tell && observerRecipient(settingsFor(ctx.settings, target.hostId), "release")?.threadId === target.threadId));
+            const retryWithin = minutes(settingsFor(ctx.settings, target.hostId).heartbeatIntervalMs);
+            const message: NotificationMessage = { title: "Queued request dropped", lines: [{ value: target.job }, { label: "Request", value: `\`${target.id}\` · ${target.pool}` }, { label: "Reason", value: expired.length ? "use expired while queued; you are no longer in the queue" : `the wait was not repeated within ${retryWithin}; you are no longer in the queue` }],
+              hint: `Queue again: rerun your original \`slots-run\` or \`bb slots acquire\` command with the same arguments, and keep it running until it is granted; after exit 75, rerun it within ${retryWithin}.` };
+            if (tell) notify(target.threadId, "expire", message);
+            // One observer notice of an expired use: on `expire` when the observer follows it, else on `release` as before.
+            if (expired.length) observer(target.hostId, settingsFor(ctx.settings, target.hostId).observerEvents.includes("expire") ? "expire" : "release", message, ...(tell ? [target.threadId] : []));
           }
         }
       }

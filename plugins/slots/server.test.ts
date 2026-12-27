@@ -330,7 +330,27 @@ it("renders each machine's Docker health in the CLI status, with unknown parts a
     dockerHosts: [{ ...host, hostId: "a", files: { state: "known", value: { used: 5, limit: 100 }, at: 1 }, containers: { state: "known", value: 0, at: 1 } },
       { ...host, hostId: "b", remote: true, files: { state: "unknown", code: "timeout", lastAt: null }, containers: { state: "unknown", code: "timeout", lastAt: null } }] };
   expect(renderResult("status", { ok: true, data }, false).stdout?.split("\n").filter(line => line.includes("Docker")))
-    .toEqual(["  Docker health · observe · files 5/100 · test containers 0 old", "  Docker health · observe · files unknown (timeout) · test containers unknown (timeout) · Container inventory unknown does not by itself hold heavy runs"]);
+    .toEqual(["  Docker health · not closing this machine · check mode observe · files 5/100 · test containers 0 old", "  Docker health · not closing this machine · check mode observe · files unknown (timeout) · test containers unknown (timeout) · Container inventory unknown does not by itself hold heavy runs"]);
+});
+
+it("names the load and memory limits that close a machine to new heavy runs in the CLI status", () => {
+  const settings = { memFreeMinPct: 30, loadMax: 18, loadMaxAway: 40 };
+  const reading = (memFreePct: number, load1: number, at = 100_000) => ({ latest: { memFreePct, load1, at, passed: false }, streak: 0 });
+  const pool = (hostId: string, away = false) => ({ pool: "heavy", hostId, capacity: 1, leases: [], queue: [], ...(away ? { presence: { away, idleMinutes: 20, extra: 0, reason: "no input 20 min" } } : {}) });
+  const strict = { ...settings, loadMaxAway: 12 };
+  const data = { at: 100_000, titles: {}, localHostId: "a",
+    pools: [pool("a"), pool("away", true), pool("both", true), pool("strict", true), pool("tight", true), pool("same", true), pool("remote"), pool("stale"), pool("ok")],
+    gates: { a: reading(29.96, 21.37), away: reading(50, 21), both: reading(50, 42), strict: reading(50, 15), tight: reading(10, 15), same: reading(50, 21), remote: reading(10, 1), stale: reading(1, 99, 0), ok: reading(50, 1) },
+    hostSettings: { a: settings, away: settings, both: settings, strict, tight: strict, same: { ...settings, loadMaxAway: 18 }, remote: { ...settings, gated: false }, stale: { ...settings, gated: false }, ok: settings } };
+  expect(renderResult("status", { ok: true, data }, false).stdout?.split("\n").filter(line => !line.includes("Docker")))
+    .toEqual(["heavy · 0/1 slot held · 0 queued", "  New heavy runs closed: memory free 29.96% (minimum 30%)", "  New heavy runs closed: load 21.37 (must be below 18)",
+      "heavy · away · 0/1 slot held · 0 queued", "  Away 20 min: no extra slots", "  Normal load check fails: load 21 (must be below 18)",
+      "heavy · both · 0/1 slot held · 0 queued", "  Away 20 min: no extra slots", "  Normal load check fails: load 42 (must be below 18)", "  Away load check fails: load 42 (must be below 40)",
+      "heavy · strict · 0/1 slot held · 0 queued", "  Away 20 min: no extra slots", "  Away load check fails: load 15 (must be below 12)",
+      "heavy · tight · 0/1 slot held · 0 queued", "  Away 20 min: no extra slots", "  New heavy runs closed: memory free 10% (minimum 30%)", "  Away load check fails: load 15 (must be below 12)",
+      "heavy · same · 0/1 slot held · 0 queued", "  Away 20 min: no extra slots", "  New heavy runs closed: load 21 (must be below 18)",
+      "heavy · remote · 0/1 slot held · 0 queued", "  New heavy runs closed: memory free 10% (minimum 30%)",
+      "heavy · stale · 0/1 slot held · 0 queued", "heavy · ok · 0/1 slot held · 0 queued"]);
 });
 
 it.each([

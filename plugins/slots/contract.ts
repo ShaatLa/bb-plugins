@@ -318,11 +318,11 @@ export const presenceText = (p: PresenceView, capacity: number) => p.away ? `Awa
 /** Why more jobs run than a machine has slots open, when away grants are the cause. */
 export const overText = (pool: { capacity: number; presence?: PresenceView; leases: Lease[] }) => pool.leases.length > openSlots(pool) && pool.leases.some(lease => lease.away)
   ? "Over the limit: the extra jobs started while you were away and will finish on their own" : undefined;
-/** Panel and CLI line of one machine's Docker health, e.g. `Docker health · observe · files 13752/491520 · test containers 0 old · would hold: stale-container`. */
+/** Panel and CLI line of one machine's Docker health, e.g. `Docker health · not closing this machine · check mode observe · files 13752/491520 · test containers 0 old · would hold: stale-container`. */
 export function dockerHostText(h: DockerHostView): string {
   const signal = <T,>(value: DockerHostView["files"] | DockerHostView["containers"], known: (v: T) => string) => value.state === "known" ? known(value.value as T) : `unknown (${value.code})`;
   const mode = h.requested === h.mode || h.requested === "off" ? h.mode : `${h.mode} (${h.requested} requested)`;
-  return ["Docker health", mode,
+  return ["Docker health", h.holding ? "closing this machine to new heavy work" : "not closing this machine", `check mode ${mode}`,
     `files ${signal<{ used: number; limit: number }>(h.files, v => `${v.used}/${v.limit}`)}`,
     `test containers ${signal<number>(h.containers, v => `${v} old`)}`,
     ...(h.reasons.length ? [`${h.holding ? "holding" : "would hold"}: ${h.reasons.join(", ")}`] : []),

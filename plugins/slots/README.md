@@ -133,7 +133,11 @@ grant messages wake idle threads. Tool names are `slots_request`, `slots_release
 The native tools are enabled alongside the bundled `slots` skill.
 
 `gate` samples freshly and exits 1 when the reading fails; it prints readings
-and thresholds. A holder can launch additional wrapper commands without another gate check; the lease was gated when granted. Two consecutive passing samples
+and thresholds. While a machine's latest reading is over its load limit or under
+its free-memory minimum, `bb slots status` shows `New heavy runs closed:` with the
+value and the limit under its heavy pool. While the owner is away and the away
+load limit differs, each failing load check has its own line instead (`Normal load
+check fails:`, `Away load check fails:`). A holder can launch additional wrapper commands without another gate check; the lease was gated when granted. Two consecutive passing samples
 spaced 15s apart are required for automatic grants; every grant resets the
 streak. Manual grant bypasses queue order and streak, but checks a fresh sample
 and capacity. There is no force option. The `local-model` pool runs on the GPU,
@@ -687,10 +691,11 @@ approximate and do not exclude PID reuse. A stuck renewal supervisor can leave
 an in-flight heartbeat running until it returns. The wrapper supports macOS and
 Linux. Acquire timeout exits 75 and keeps the queue position for one use TTL;
 retry within that grace period. A queued request whose use expires (its waiter
-stopped renewing) is dropped with one urgent "Queued request dropped" notice to
-the thread and one observer notice (on `expire`, or on `release` when the observer
-follows only that); a `local-model`
-request notifies only the observer. A holder may reuse its lease for nested, sequential or concurrent wrapper runs without re-gating. Each use must be renewed independently.
+stopped renewing), or whose timed-out wait is not retried within that grace
+period, is dropped with one urgent "Queued request dropped" notice to
+the thread and one observer notice (for an expired use the same notice on `expire`,
+or on `release` when the observer follows only that; for an unretried wait the usual
+"Slot released" on `release`); a `local-model` request notifies only the observer. A holder may reuse its lease for nested, sequential or concurrent wrapper runs without re-gating. Each use must be renewed independently.
 
 A thread has one request or lease per pool (per device for `local-model`). Release without an ID works only
 when the thread has exactly one lease or request; with several it is refused and
@@ -1215,7 +1220,8 @@ Unknown codes: `cli-missing`, `socket-missing`, `command-failed`, `timeout`,
 `unsupported-platform`, `invalid-sample`, `expired`, `disabled` and `pending`.
 `containers` counts old test containers; `0` is a clean inventory, never
 unknown. The panel and `bb slots status` print one line per machine while any
-machine uses the feature. In `bb slots log --json`, each `docker-health`
+machine uses the feature: first whether Docker health is closing the machine to
+new heavy work now, then its check mode. In `bb slots log --json`, each `docker-health`
 sample event of a machine (including one where a requested hold ran as observe
 because there was no observer) says whether a probe answer was `received`, the
 old-container count in `containers` and the reason code of each unknown signal.

@@ -9,11 +9,12 @@ import type { Invoke } from "./server.js";
 import type { OrphanReport } from "./orphans.js";
 import type { WindowResult } from "./window-check.js";
 import { summarizeCpu, type CpuRecord, type CpuSummary } from "./cpu-series.js";
-import type { CpuView, ExplainReport, LocalModelReadiness, PlacementBrief, PlacementSummary, Result, SettingsFormView, SettingView, ObserverView, RpcMethods, RequestOutcome, UseOutcome, StatusView, GateOutcome, HostSettings, Lease, AuditEvent, ReleaseOutcome, SlotRequest, MineItem, MineStatus, WaitStatus } from "./contract.js";
+import type { CpuView, ExplainReport, LocalModelReadiness, PlacementBrief, PlacementSummary, Result, SettingsFormView, SettingView, ObserverView, RpcMethods, RequestOutcome, UseOutcome, StatusView, GateOutcome, HostSettings, Lease, AuditEvent, ReleaseOutcome, SlotRequest, MineItem, MineStatus, WaitStatus, PoolSnapshot } from "./contract.js";
 import { dockerHostLine, LOCAL_OVERRIDE_REASONS, openSlots, overText, presenceText, SETUP_STEPS, isSetupError, WRAPPER_REASONS } from "./contract.js";
 import { plural } from "./lib/plural.js";
 import { duration } from "./lib/duration.js";
 import { parseSince } from "./runtime.js";
+import { REMOTE_READING_MS } from "./core/index.js";
 import { MIRROR_KEY, type MirrorRecoverOutput } from "./mirror-recover-schema.js";
 import { gitToplevel, recoverLines, worktreeKeys } from "./mirror-recover-render.js";
 function dockerHealthLine(health: import("./docker-health.js").DockerHealth) {
@@ -42,6 +43,18 @@ function dockerAuditParts(d: NonNullable<AuditEvent["dockerHealth"]>) {
 function dockerLines(view: StatusView, hostId: string) {
   if (view.dockerHosts) return dockerHostLine(view, hostId) ? [`  ${dockerHostLine(view, hostId)}`] : [];
   return view.dockerHealth?.[hostId] ? [dockerHealthLine(view.dockerHealth[hostId])] : [];
+}
+/** Which limit keeps new heavy runs off a machine now, judged as `poolGateOpen` does: a remote machine's reading counts for a minute only. */
+function loadLines(view: StatusView, { hostId, presence }: PoolSnapshot) {
+  const settings = view.hostSettings?.[hostId], latest = view.gates?.[hostId]?.latest;
+  if (!settings || !latest || (settings.gated === false && view.at - latest.at > REMOTE_READING_MS)) return [];
+  // While away, a fresh away check judges load by the away limit and every other check by the normal one.
+  const { loadMax, memFreeMinPct } = settings, awayMax = presence?.away ? settings.loadMaxAway ?? loadMax : loadMax;
+  const load = (label: string, limit: number) => latest.load1 >= limit ? [`  ${label}: load ${latest.load1} (must be below ${limit})`] : [];
+  return [
+    ...(latest.memFreePct < memFreeMinPct ? [`  New heavy runs closed: memory free ${latest.memFreePct}% (minimum ${memFreeMinPct}%)`] : []),
+    ...(awayMax === loadMax ? load("New heavy runs closed", loadMax) : [...load("Normal load check fails", loadMax), ...load("Away load check fails", awayMax)]),
+  ];
 }
 /** Carried inputs of a report window, then the copies still not confirmed removed per machine. */
 function inputTransportLines(summary: PlacementSummary, name: (hostId: string) => string): string[] {
@@ -145,6 +158,7 @@ function humanOutput(method: string, data: unknown): string {
         ...(p.mode ? [`  ${p.mode.reason === "model-queued" ? "No new heavy jobs: local model queued" : p.mode.reason === "model-running" ? `Local model running · with model ${p.mode.withModel} · high ${p.mode.high}` : `Model hold over · heavy back to ${p.mode.high}`}`] : []),
         ...(p.presence ? [`  ${presenceText(p.presence, p.capacity)}`] : []),
         ...(overText(p) ? [`  ${overText(p)}`] : []),
+        ...(p.pool === "heavy" ? loadLines(view, p) : []),
         ...(p.pool === "heavy" ? dockerLines(view, p.hostId) : []),
         ...(p.pool === "heavy" ? diskLines(view, p.hostId) : []),
         ...p.leases.map(l => `  ${leaseLine(l)} · ${line(view.titles[l.holderThreadId] ?? l.holderThreadId)}${(l.uses ?? []).map(u => view.mirrorWaits?.[u.id] === undefined ? "" : ` · ${u.id} waiting for the mirror since ${new Date(view.mirrorWaits[u.id]).toISOString()}`).join("")}`),

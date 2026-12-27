@@ -46,14 +46,14 @@ describe("Docker health", () => {
       expect(view).toMatchObject({ remote: true, files: { state: "unknown", code: "command-failed", lastAt: null }, containers: { state: "known", value: 0, at } });
       const cli = dockerHostView("host_example", true, "observe", observe({ files: { used: 5, limit: 100 }, containers: null, unknown: { containers: "cli-missing" } }), at + 1);
       expect(cli).toMatchObject({ files: { state: "known", value: { used: 5, limit: 100 } }, containers: { state: "unknown", code: "cli-missing" } });
-      expect(dockerHostLine({ dockerHosts: [cli] }, "host_example")).toBe("Docker health · observe · files 5/100 · test containers unknown (cli-missing) · Container inventory unknown does not by itself hold heavy runs");
+      expect(dockerHostLine({ dockerHosts: [cli] }, "host_example")).toBe("Docker health · not closing this machine · check mode observe · files 5/100 · test containers unknown (cli-missing) · Container inventory unknown does not by itself hold heavy runs");
       // Same unknown inventory: no explanation while holding, with the inventory known, requested off, or disabled.
       const line = (patch: Partial<DockerHostView>) => dockerHostLine({ dockerHosts: [{ ...cli, ...patch }] }, "host_example");
-      expect(line({ holding: true, reasons: ["file-table"] })).toBe("Docker health · observe · files 5/100 · test containers unknown (cli-missing) · holding: file-table");
-      expect(line({ containers: { state: "known", value: 0, at } })).toBe("Docker health · observe · files 5/100 · test containers 0 old");
-      expect(line({ containers: { state: "unknown", code: "disabled", lastAt: null } })).toBe("Docker health · observe · files 5/100 · test containers unknown (disabled)");
+      expect(line({ holding: true, reasons: ["file-table"] })).toBe("Docker health · closing this machine to new heavy work · check mode observe · files 5/100 · test containers unknown (cli-missing) · holding: file-table");
+      expect(line({ containers: { state: "known", value: 0, at } })).toBe("Docker health · not closing this machine · check mode observe · files 5/100 · test containers 0 old");
+      expect(line({ containers: { state: "unknown", code: "disabled", lastAt: null } })).toBe("Docker health · not closing this machine · check mode observe · files 5/100 · test containers unknown (disabled)");
       const off = dockerHostView("host_other", true, "off", undefined, at);
-      expect(dockerHostLine({ dockerHosts: [cli, off] }, "host_other")).toBe("Docker health · off · files unknown (disabled) · test containers unknown (disabled)");
+      expect(dockerHostLine({ dockerHosts: [cli, off] }, "host_other")).toBe("Docker health · not closing this machine · check mode off · files unknown (disabled) · test containers unknown (disabled)");
     });
 
     it("keeps the last-known time, and treats a reading older than two intervals as expired", () => {
