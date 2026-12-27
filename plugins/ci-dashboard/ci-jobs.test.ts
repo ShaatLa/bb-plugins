@@ -106,6 +106,95 @@ test("one step spends at most its per-step share of the hourly budget", async ()
   expect(calls.length).toBeLessThanOrEqual(3); expect(first.remaining).toBeGreaterThan(0);
 });
 
+/** Run 7 has 45 jobs, 31 of them cancelled: 32 requests. Run 8, older, has one job. */
+function bigRun() {
+  const calls: string[] = [];
+  const raw = (id: number, conclusion: string) => ({ id, name: `Job ${id}`, status: "completed", conclusion, created_at: at(0), started_at: at(1), completed_at: at(2), labels: ["self-hosted"], runner_name: "runner-a", runner_group_name: "default", steps: [] });
+  const big = Array.from({ length: 45 }, (_, i) => raw(100 + i, i < 31 ? "cancelled" : "success"));
+  const request: GitHubRequest = async (path) => {
+    calls.push(path);
+    return { body: path.includes("/annotations?") ? [] : { jobs: path.includes("/runs/7/") ? big : [raw(200, "success")] }, hasNext: false };
+  };
+  const run = (id: number, day: number) => ({ ...syntheticRun().run, id, run_attempt: 1, status: "completed", conclusion: "cancelled", created_at: `2026-10-0${day}T00:00:00Z` });
+  return { calls, request, runs: [run(7, 2), run(8, 1)] };
+}
+const storedCounts = (store: ReturnType<typeof createJobStore>) => [7, 8].map((id) => store.listAttemptJobs("o/r", [{ runId: id, attempt: 1 }]).length);
+
+test("an attempt that needs more than one step is finished by the next one, and the queue behind it moves on", async () => {
+  const { calls, request, runs } = bigRun(), { store } = fresh();
+  const backfill = createBackfill({ store, request });
+  backfill.enqueue("o/r", runs);
+  expect(await backfill.step(signal())).toMatchObject({ processed: 0, remaining: 2, failed: 0 });
+  expect(calls).toHaveLength(25);
+  expect(storedCounts(store)).toEqual([0, 0]);
+  expect(await backfill.step(signal())).toMatchObject({ processed: 2, remaining: 0, failed: 0 });
+  expect(calls).toHaveLength(33); // 32 for run 7, each asked once, and 1 for run 8
+  expect(new Set(calls).size).toBe(33);
+  expect(storedCounts(store)).toEqual([45, 1]);
+});
+
+test("the hourly budget bounds an attempt spread over steps", async () => {
+  const { calls, request, runs } = bigRun(), { store } = fresh();
+  let now = 0;
+  const backfill = createBackfill({ store, request, budgetPerHour: 20, maxPerStep: 25, now: () => now });
+  backfill.enqueue("o/r", runs);
+  await backfill.step(signal()); await backfill.step(signal());
+  expect(calls).toHaveLength(20);
+  now = 3_600_000;
+  expect(await backfill.step(signal())).toMatchObject({ processed: 2, remaining: 0 });
+  expect(calls).toHaveLength(33);
+});
+
+test.each([
+  ["a rate limit", () => new Error("GitHub returned 403."), 900_000],
+  ["a quota deferral", () => new QuotaDeferred({ reason: "reserve", until: 60_000 }), 60_000],
+  ["a GitHub error", () => new Error("GitHub returned 500."), 1_800_000],
+])("%s in the middle of an attempt keeps what was read and stores the attempt once, whole", async (_name, error, wait) => {
+  const { calls, request, runs } = bigRun(), { store } = fresh(), save = vi.spyOn(store, "saveAttempt");
+  let now = 0, sent = 0;
+  const backfill = createBackfill({ store, now: () => now, request: async (path) => { if (++sent === 10) throw error(); return request(path); } });
+  backfill.enqueue("o/r", runs.slice(0, 1));
+  expect(await backfill.step(signal())).toMatchObject({ processed: 0, remaining: 1, failed: 0 });
+  expect(storedCounts(store)).toEqual([0, 0]);
+  now = wait;
+  for (let i = 0; i < 2; i++) await backfill.step(signal());
+  expect(sent).toBe(33); // the failed request is the only one sent twice
+  expect(new Set(calls).size).toBe(32);
+  expect(save).toHaveBeenCalledTimes(1);
+  expect(storedCounts(store)).toEqual([45, 0]);
+});
+
+test("a malformed answer is not kept: the retry asks again", async () => {
+  const { calls, request, runs } = bigRun(), { store } = fresh();
+  let now = 0, broken = true;
+  const backfill = createBackfill({ store, now: () => now, request: async (path) => {
+    if (broken && path.includes("/annotations?")) { broken = false; return { body: { message: "unexpected" }, hasNext: false }; }
+    return request(path);
+  } });
+  backfill.enqueue("o/r", runs.slice(0, 1));
+  expect(await backfill.step(signal())).toMatchObject({ processed: 0, remaining: 1 });
+  now = 1_800_000;
+  await backfill.step(signal());
+  expect(await backfill.step(signal())).toMatchObject({ processed: 1, remaining: 0, failed: 0 });
+  expect(calls).toHaveLength(1 + 32); // the job page before the malformed answer, then the attempt afresh
+  expect(storedCounts(store)).toEqual([45, 0]);
+});
+
+test("after a restart an unfinished attempt is read again and stored once, whole", async () => {
+  const { calls, request, runs } = bigRun(), { db, store } = fresh();
+  const before = createBackfill({ store, request });
+  before.enqueue("o/r", runs);
+  await before.step(signal());
+  expect(storedCounts(store)).toEqual([0, 0]);
+  const after = createBackfill({ store: createJobStore(db), request });
+  after.enqueue("o/r", runs);
+  await after.step(signal());
+  expect(await after.step(signal())).toMatchObject({ processed: 2, remaining: 0 });
+  expect(calls).toHaveLength(25 + 33);
+  expect(storedCounts(store)).toEqual([45, 1]);
+  expect(db.prepare("SELECT count(*) AS attempts FROM ci_attempts").get()).toEqual({ attempts: 2 });
+});
+
 test("a quota deferral retains the queued attempt and resumes at reset", async () => {
   const { data, request, store } = setup();
   let now = 0;

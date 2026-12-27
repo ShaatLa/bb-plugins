@@ -464,6 +464,45 @@ describe("re-scan of stored jobs", () => {
     await backfill.step(signal(), config("# nothing"));
     expect(text).not.toHaveBeenCalled();
   });
+  it("an attempt fetched over several steps asks for each log and archive once and applies what an earlier step read", async () => {
+    const store = storeWith(), calls: string[] = [];
+    const rawJob = (id: number) => ({ id, name: `Job ${id}`, status: "completed", conclusion: "failure", created_at: at(1), started_at: at(2), completed_at: at(3), labels: ["self-hosted"], runner_name: "runner-a", runner_group_name: "default", steps: [{ name: "Run tests", conclusion: "failure" }] });
+    const api = async (path: string) => {
+      calls.push(path);
+      if (path.includes("/annotations?")) return { body: [], hasNext: false };
+      if (path.includes("/artifacts?")) return { body: { artifacts: [9, 10].map((id) => ({ id, name: `test-results-${id}`, size_in_bytes: 10, expired: false, created_at: at(2) })) }, hasNext: false };
+      return { body: { jobs: [1, 2, 3].map(rawJob) }, hasNext: false };
+    };
+    const text = async (path: string, scan?: LogScan) => {
+      calls.push(path);
+      if (path.includes("/jobs/2/")) throw new Error("Log fetch 404");
+      if (path.includes("/jobs/1/")) scan!.hit = { label: "FLAKE-1", match: "socket hang up" };
+      return "y\n##[error]Process completed with exit code 1.";
+    };
+    const fetchArtifact = async (path: string) => { calls.push(path); return zip([{ name: "a.txt", data: "nothing here" }]); };
+    const backfill = createBackfill({ store, request: api, fetchText: text, fetchArtifact, maxPerStep: 2 });
+    backfill.enqueue("acme/widgets", [{ ...syntheticRun().run, run_attempt: 1, status: "completed", conclusion: "failure" }]);
+    const flake = { ...config(SOCKET), ...flakeSettings(SOCKET, "test-results-*") };
+    for (let i = 0; i < 4; i++) expect(await backfill.step(signal(), flake)).toMatchObject({ processed: 0, remaining: 1 });
+    expect(await backfill.step(signal(), flake)).toMatchObject({ processed: 1, remaining: 0 });
+    expect(calls).toHaveLength(10); // jobs, 3 annotations, 3 logs, the artifact listing and 2 archives
+    expect(new Set(calls).size).toBe(10);
+    expect(stored(store).map((j) => [j.jobId, j.signature?.label, j.signature?.source, j.logExcerpt !== null])).toEqual([[1, "FLAKE-1", "log", true], [2, undefined, undefined, false], [3, null, null, true]]);
+  });
+  it("an archive that falls into two attempts of a run is downloaded once for each", async () => {
+    const store = storeWith(), zips: string[] = [];
+    const api = async (path: string) => {
+      if (path.includes("/annotations?")) return { body: [], hasNext: false };
+      if (path.includes("/artifacts?")) return { body: { artifacts: [{ id: 9, name: "test-results-a", size_in_bytes: 10, expired: false, created_at: at(3) }] }, hasNext: false };
+      const attempt = Number(path.match(/attempts\/(\d+)/)![1]), minute = (attempt - 1) * 2;
+      return { body: { jobs: [{ id: attempt, name: "Unit tests", status: "completed", conclusion: "failure", created_at: at(minute), started_at: at(minute), completed_at: at(minute + 1), labels: ["self-hosted"], runner_name: "runner-a", runner_group_name: "default", steps: [{ name: "Run tests", conclusion: "failure" }] }] }, hasNext: false };
+    };
+    const fetchArtifact = async (path: string) => { zips.push(path); return ARTIFACT_ZIP; };
+    const backfill = createBackfill({ store, request: api, fetchArtifact, maxPerStep: 10 });
+    backfill.enqueue("acme/widgets", [{ ...syntheticRun().run, run_attempt: 2, status: "completed", conclusion: "failure" }]);
+    expect(await backfill.step(signal(), { ...config(SOCKET), ...flakeSettings(SOCKET, "test-results-*") })).toMatchObject({ processed: 2, remaining: 0 });
+    expect(zips).toHaveLength(2);
+  });
   it("does not retry a job whose log cannot be read and pauses on a rate limit", async () => {
     const store = storeWith(real(1));
     const broken = vi.fn(async () => { throw new Error("Log fetch 404"); });

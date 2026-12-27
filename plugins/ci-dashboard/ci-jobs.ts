@@ -153,7 +153,7 @@ type FetchText = (path: string, scan?: LogScan) => Promise<string>;
 type FetchBinary = (path: string, maxBytes: number) => Promise<Buffer>;
 /** Known-flake scan settings for one repository (the backfill serves one repository per instance). */
 export type FlakeConfig = { repository: string; rules: FlakeRule[]; hash: string; artifacts: RegExp[]; classify: Omit<ClassifyOptions, "flakeRules" | "flakeHash">; /** Start of the job-history window re-scanned after a rules change. */ since: string };
-type FlakeScan = { config: FlakeConfig; fetchArtifact?: FetchBinary; /** Artifact scan result per run attempt and rules version: an archive is downloaded once. */ cache: Map<string, ZipEvidence> };
+type FlakeScan = { config: FlakeConfig; fetchArtifact?: FetchBinary; /** Artifact scan result per run attempt and rules version: an archive is downloaded once. */ cache: Map<string, ZipEvidence>; /** Per archive results of the one attempt being fetched over several steps; dropped with it. */ read?: Map<string, unknown> };
 const sign = (hash: string, hit: SignatureHit | null, source: JobSignature["source"]): JobSignature => ({ rules: hash, label: hit?.label ?? null, match: hit?.match ?? null, source: hit ? source : null });
 const rateLimited = (error: unknown) => /403|429/.test(String(error));
 const artifactListing = z.object({ artifacts: z.array(z.object({ id: z.number(), name: z.string(), size_in_bytes: z.number(), expired: z.boolean().optional(), created_at: z.string().nullable().optional() })) });
@@ -175,14 +175,17 @@ async function attemptArtifacts(request: GitHubRequest, repository: string, run:
  * Scans the run's artifacts. `report` is true when any is a recognized test report: then `hit` and `build` come from the failed tests of the reports only.
  * Errors propagate and leave the cache untouched; null without globs or a downloader.
  */
-async function artifactEvidence(request: GitHubRequest, repository: string, run: { id: number; attempt: number }, attemptJobs: JobRecord[], { config, fetchArtifact, cache }: FlakeScan): Promise<ZipEvidence | null> {
+async function artifactEvidence(request: GitHubRequest, repository: string, run: { id: number; attempt: number }, attemptJobs: JobRecord[], { config, fetchArtifact, cache, read }: FlakeScan): Promise<ZipEvidence | null> {
   if (!config.artifacts.length || !fetchArtifact) return null;
   const key = `${repository}#${run.id}#${run.attempt}#${config.hash}`;
   if (cache.has(key)) return cache.get(key)!;
   let report = false, reportHit: SignatureHit | null = null, textHit: SignatureHit | null = null, build: string | null = null;
   // The listing is newest first; like failedTests, only the newest 5 are downloaded.
   for (const a of (await attemptArtifacts(request, repository, run, attemptJobs, config.artifacts)).slice(0, 5)) {
-    const found = scanZip(await fetchArtifact(`/repos/${repository}/actions/artifacts/${a.id}/zip`, MAX_ARTIFACT_BYTES), config.rules);
+    const path = `/repos/${repository}/actions/artifacts/${a.id}/zip`;
+    // Kept per archive too: a step that runs out of budget between archives does not download them again.
+    const found = (read?.get(`${config.hash}${path}`) as ZipEvidence | undefined) ?? scanZip(await fetchArtifact(path, MAX_ARTIFACT_BYTES), config.rules);
+    read?.set(`${config.hash}${path}`, found);
     if (found.report) { report = true; reportHit ??= found.hit; build ??= found.build; } else textHit ??= found.hit;
   }
   const evidence: ZipEvidence = { report, hit: report ? reportHit : textHit, build };
@@ -331,7 +334,7 @@ const commitRow = z.object({ parents: z.array(z.object({ sha: z.string() })) });
 type Summary = { id: number; run_attempt: number; status: string; conclusion: string | null; name: string | null; event: string; head_branch: string | null; head_sha: string; pull_requests: (number | { number: number })[]; created_at: string };
 // maxPerStep bounds one step so the caller's loop (live stall detection) never waits on a full hourly burst.
 export function createBackfill({ store, request, fetchText, fetchArtifact, budgetPerHour = 1500, now = Date.now, maxPerStep = Math.ceil(budgetPerHour / 60) }: { store: ReturnType<typeof createJobStore>; request: GitHubRequest; fetchText?: FetchText; fetchArtifact?: FetchBinary; budgetPerHour?: number; now?: () => number; maxPerStep?: number }) {
-  type Item = { repository: string; run: Run; createdAt: string; /** Just finished: fetched before the history backlog. */ urgent?: boolean };
+  type Item = { repository: string; run: Run; createdAt: string; /** Just finished: fetched before the history backlog. */ urgent?: boolean; /** What the unfinished fetch has read from GitHub, so that the next step asks only for the rest. */ read?: Map<string, unknown> };
   const queue: Item[] = [], queued = new Map<string, Item>(), failed = new Map<string, string>(), retries = new Map<string, { count: number; at: number }>(); let tokens = budgetPerHour, last = now(), pausedUntil: number | null = null;
   // Re-scan state: the rules version each repository is fully scanned for, jobs that failed to scan (not retried until restart) and the artifact results.
   const rescanned = new Map<string, string>(), unscannable = new Set<string>(), artifactCache = new Map<string, ZipEvidence>();
@@ -508,6 +511,25 @@ export function createBackfill({ store, request, fetchText, fetchArtifact, budge
       const guard = <A extends unknown[], R>(call: (...args: A) => Promise<R>) => async (...args: A) => { charge(); try { return await call(...args); } catch (error) { if (/403|429/.test(String(error))) logRateError = error; throw error; } };
       const chargedText = fetchText && guard(fetchText);
       const flake: FlakeScan | undefined = flakeConfig?.rules.length ? { config: flakeConfig, fetchArtifact: fetchArtifact && guard(fetchArtifact), cache: artifactCache } : undefined;
+      // An attempt may need more requests than one step has. A completed attempt no longer changes, so its answers can be kept until it is saved.
+      const once = async <R>(read: Map<string, unknown>, key: string, call: () => Promise<R>): Promise<R> => {
+        if (!read.has(key)) read.set(key, await call());
+        return read.get(key) as R;
+      };
+      const keptRequest = (read: Map<string, unknown>): GitHubRequest => (path) => once(read, path, () => chargedRequest(path));
+      // The fetch goes on without an unreadable log, so that failure is kept like an answer: otherwise every later step would pay for it again.
+      const keptText = (read: Map<string, unknown>): FetchText | undefined => chargedText && (async (path, scan) => {
+        const found = await once(read, `${scan ? flakeConfig!.hash : ""}${path}`, async () => {
+          try { return { text: await chargedText(path, scan), hit: scan?.hit ?? null, build: scan?.build ?? null }; }
+          catch (error) {
+            if (exhausted || signal.aborted || error instanceof QuotaDeferred || rateLimited(error)) throw error;
+            return { error };
+          }
+        });
+        if ("error" in found) throw found.error;
+        if (scan) Object.assign(scan, { hit: found.hit, build: found.build });
+        return found.text;
+      });
       let examined = queue.length;
       while (examined-- > 0 && queue.length && !pausedUntil && !signal.aborted && tokens >= 1 && spent < maxPerStep) {
         const item = queue[0];
@@ -516,7 +538,8 @@ export function createBackfill({ store, request, fetchText, fetchArtifact, budge
         if ((retries.get(key)?.at ?? 0) > current) { queue.push(queue.shift()!); continue; }
         if (store.hasCompletedAttempt(item.repository, item.run.id, item.run.attempt)) { done(); continue; }
         try {
-          const jobs = await fetchAttemptJobs(chargedRequest, item.repository, item.run, chargedText, flake);
+          const read = item.read ??= new Map();
+          const jobs = await fetchAttemptJobs(keptRequest(read), item.repository, item.run, keptText(read), flake && { ...flake, read });
           if (logRateError) throw logRateError;
           if (exhausted || signal.aborted) break;
           store.saveAttempt(item.repository, item.run.id, item.run.attempt, jobs, true); done(); processed++;
@@ -525,6 +548,8 @@ export function createBackfill({ store, request, fetchText, fetchArtifact, budge
           if (flake && jobs.some(j => j.conclusion === "failure" && j.failedSteps.length && !j.signature)) rescanned.delete(item.repository);
         } catch (error) { if (error instanceof QuotaDeferred) { pausedUntil = error.pause.until; break; }
           if (exhausted || signal.aborted) break; if (/403|429/.test(String(error))) { pausedUntil = now() + 900_000; break; }
+          // An answer is kept before it is checked: after a malformed one the retry reads everything afresh.
+          if (error instanceof z.ZodError || /Incomplete job pagination/.test(String(error))) item.read = undefined;
           const count = (retries.get(key)?.count ?? 0) + 1;
           if (/\b404\b/.test(String(error)) || count >= 3) { failed.set(key, String(error instanceof Error ? error.message : error)); done(); }
           else { retries.set(key, { count, at: now() + (count === 1 ? 1_800_000 : 7_200_000) }); queue.push(queue.shift()!); } }
