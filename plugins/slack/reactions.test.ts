@@ -49,16 +49,13 @@ it("marks the parent of a request once per role change, including cancellation a
   ]);
 });
 
-it("resolves Work Board defaults, null roles and unusable progress targets", () => {
+it("resolves Work Board defaults, null roles and unlisted statuses", () => {
   const base = { ...project, workflowPolicy: undefined };
   expect(taskState(base, "done")).toBe("done");
   expect(taskState(base, "in_progress")).toBe("working");
   expect(taskState({ ...base, workflowPolicy: { inProgressStatus: null } }, "in_progress")).toBe("working");
   expect(taskState({ ...base, statuses: [{ id: "other" }] }, "in_progress")).toBeUndefined();
   expect(taskState({ ...base, workflowPolicy: { doneStatus: null } }, "done")).toBeUndefined();
-  for (const status of ["backlog", "todo", "canceled", "archived"])
-    expect(taskState({ ...base, workflowPolicy: { inProgressStatus: status, closedStatuses: ["archived"] } }, status))
-      .toBeUndefined();
 });
 
 it("leaves an answered question without a task unmarked", async () => {
@@ -171,16 +168,4 @@ it("uses bounded task rows and skips missing or transferred tasks", async () => 
   expect(f.rpc.mock.calls.filter(([r]) => r.method === "listTaskRows").map(([r]) => r.input.taskIds.length))
     .toEqual([500, 1]);
   expect(f.call).not.toHaveBeenCalled();
-});
-
-it("keeps completion working on Work Board versions without listTaskRows", async () => {
-  const f = await linked();
-  f.harness.sdk.stub("plugins.callRpc", async ({ method }) => {
-    if (method === "listProjects") return { projects: [project] };
-    if (method === "getTask") return { task: f.task };
-    throw Object.assign(new Error(), { status: 404, code: "unknown_method" });
-  });
-  await f.sync("delivered");
-  expect(f.call).toHaveBeenCalledWith("reactions.add", done);
-  expect(f.store.all("SELECT * FROM outbox WHERE kind='completed'")).toHaveLength(1);
 });

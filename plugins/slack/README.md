@@ -1,6 +1,6 @@
 # Slack
 
-An internal Slack app for one workspace. Requires BB 0.52 or later and Work Board with manager, checklist and idempotent task RPCs. Tokenomos is optional.
+An internal Slack app for one workspace. Requires BB 0.52 or later and Work Board 0.292.3 or later. Tokenomos is optional.
 
 ## Connect a workspace
 
@@ -16,7 +16,9 @@ An internal Slack app for one workspace. Requires BB 0.52 or later and Work Boar
 
 ## Task reactions
 
-Every minute the bot checks linked tasks in both Discussion and Alerts channels. It marks the first message of the Slack thread with `:workingonit:` for the project's In progress role and replaces it with `:white_check_mark:` for Done. Other states, including cancellation, clear the bot's marks. Reopening updates the reaction without repeating the completion notice. Replies and task offers alone leave the thread unmarked.
+Every minute the bot checks linked tasks in both Discussion and Alerts channels. It marks the first message of the Slack thread with `:workingonit:` for the project's In progress role and replaces it with `:white_check_mark:` for Done. Other states, including review and cancellation, clear the bot's marks. Reopening updates the reaction without repeating the completion notice. Replies and task offers alone leave the thread unmarked.
+
+Unlinking a channel, deleting a task or moving it to another project stops updates and leaves existing reactions in place.
 
 `:workingonit:` is a custom workspace emoji. If it is unavailable, the bot can still add the check mark and send the usual completion notice. After adding the emoji, reload the plugin to mark tasks already in progress.
 
