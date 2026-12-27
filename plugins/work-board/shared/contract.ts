@@ -1474,7 +1474,7 @@ export const tasksRpcContract = {
           /** The card that holds the replaced check, when it is not the card that gets the new one; it must be linked to it. */
           taskId: idSchema.optional(),
         }).strict().optional(),
-        /** The question is about the interface: it goes to the UI Oracle while that is turned on. */
+        /** The question is about the interface: with a mockup it goes to the UI Oracle while that is turned on. */
         ui: z.boolean().optional(),
         /** What the UI Oracle looks at: the ID of an attachment of this card names the exact file; a link is stored as written. */
         mockup: mockupRefSchema.optional(),

@@ -1341,7 +1341,7 @@ Oracle's history and training live in the Oracle repository, not here. Agent Hub
 
 ### UI Oracle
 
-A second Oracle for how the product looks: it opens a mockup and answers mockup checks and interface decisions. It is off by default and changes nothing for the Oracle above while it is off. It has its own settings, sessions, mode and history.
+A second Oracle for how the product looks: it opens a mockup and answers mockup checks and interface decisions that have one. It is off by default and changes nothing for the Oracle above while it is off. It has its own settings, sessions, mode and history.
 
 **Settings** (project settings, **UI Oracle** block): `uiOracleEnabled` (`on`/`off`, default `off`), `uiOracleMode` (`test`, default, or `autonomous`), `uiOracleSessionType` (`permanent` or `card`), `uiOracleThread` (the permanent session), `uiOracleCardProject`, `uiOracleTier` and `uiOracleReasoning`. They work as the Oracle's keys of the same name, `uiOracleProject` is read-only, and an agent changes them only through `config set` with the project manager's [authorization](#manager-settings). One session cannot be both Oracles. A change of one Oracle's settings returns only the questions that Oracle holds. What the session knows about reviewing is not the plugin's: a card's own UI Oracle is told to read `instructions/ui/role.md` in its working copy.
 
@@ -1349,13 +1349,13 @@ A second Oracle for how the product looks: it opens a mockup and answers mockup 
 
 ```bash
 bb work-board question add KEY --kind check --ui --mockup ATTACHMENT_ID --prompt 'Does the settings mockup look right?'
-bb work-board question add KEY --ui --prompt 'Which layout?' --option Compact --option Spacious
+bb work-board question add KEY --ui --mockup ATTACHMENT_ID --prompt 'Which layout?' --option Compact --option Spacious
 bb work-board question update KEY --question ID --revision N --mockup NEW_ATTACHMENT_ID --reopen --prompt '...'
 ```
 
-`--mockup` takes an attachment ID or an `http(s)` link (a local server, a test stand, a live site). It needs `--ui`, a `--ui` check needs `--mockup`, and an attachment must be on the card or one of its comments. Work Board never opens a link or saves the page: the UI Oracle opens it itself, and when it cannot (server off, sign-in required) the question stays with the owner. The question on the card shows the link. `question update --mockup` sets the mockup of the new revision and counts as a change; without it the previous mockup carries over. The mark stays with the question ID. A check that replaces another with `--supersedes` needs its own `--ui --mockup`.
+`--mockup` takes an attachment ID or an `http(s)` link (a local server, a test stand, a live site). It needs `--ui`, the UI Oracle gets only a question that has one, a `--ui` check needs `--mockup`, and an attachment must be on the card or one of its comments. Work Board never opens a link or saves the page: the UI Oracle opens it itself, and when it cannot (server off, sign-in required) the question stays with the owner. The question on the card shows the link. `question update --mockup` sets the mockup of the new revision and counts as a change; without it the previous mockup carries over. The mark stays with the question ID. A check that replaces another with `--supersedes` needs its own `--ui --mockup`.
 
-**Who gets a question.** A marked question goes only to the UI Oracle while it is on: in `test` mode the owner answers it and the UI Oracle gets a copy, even when the Oracle is autonomous; in `autonomous` mode the UI Oracle answers it. Every other decision goes to the Oracle as above. Unmarked checks stay with the owner. While the UI Oracle is off, a marked question is routed as an unmarked one. With no session, or with the mockup removed, it stays with the owner.
+**Who gets a question.** A marked question with a mockup goes only to the UI Oracle while it is on: in `test` mode the owner answers it and the UI Oracle gets a copy, even when the Oracle is autonomous; in `autonomous` mode the UI Oracle answers it. Every other decision goes to the Oracle as above, a marked one without a mockup too (0.293.5; `question add` warns about it). `question update --mockup` sends the new revision to the UI Oracle: the Oracle can no longer answer the earlier one, and an answer it already gave stays in the question's history. Unmarked checks stay with the owner. While the UI Oracle is off, a marked question is routed as an unmarked one. With no session, or with the mockup removed, it stays with the owner.
 
 **Message.** One message per question revision, never merged with another: the plugin header, the marker `[work-board:ui-oracle-question:v1]` and one line of compact JSON.
 
@@ -1365,7 +1365,7 @@ bb work-board question update KEY --question ID --revision N --mockup NEW_ATTACH
 | `questionId`, `revision`, `askedByThread` | what to answer and who asked |
 | `mode` | `test` or `autonomous` |
 | `kind`, `prompt`, `steps`, `selectionMode`, `allowOther`, `options` | the question; each option has `id`, `label` and `recommended` |
-| `mockup` | `{attachmentId, fileName, mime, sizeBytes, addedAt}` for a file, `{url}` for a link, or null for a decision without one; open a file with `bb work-board attachment get ATTACHMENT_ID --out PATH` |
+| `mockup` | `{attachmentId, fileName, mime, sizeBytes, addedAt}` for a file, `{url}` for a link; open a file with `bb work-board attachment get ATTACHMENT_ID --out PATH` |
 | `previous` | the latest answered round of this question, or of the one it replaced: `{questionId, revision, answer, remarks, answeredBy, mockupAttachmentId}`, or null; for a link `mockupAttachmentId` is null and `mockupUrl` holds it |
 | `answerInstructions` | null in `test` mode; in `autonomous` mode how to open the mockup and answer |
 

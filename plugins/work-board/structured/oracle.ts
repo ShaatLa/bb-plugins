@@ -58,8 +58,8 @@ function wireText(card: { id: string; title: string; key: string }, question: Ta
 }
 
 /**
- * Called inside the question's own write, after the revision is saved. A question marked for the UI Oracle goes to it alone while it is
- * turned on; any other decision goes to the decision Oracle. In test mode it only builds the copy; in autonomous mode it also
+ * Called inside the question's own write, after the revision is saved. A question marked for the UI Oracle that has a mockup goes to it
+ * alone while it is turned on; any other decision goes to the decision Oracle. In test mode it only builds the copy; in autonomous mode it also
  * assigns the route in the same transaction, so a reader sees the question held by Oracle from the first commit.
  */
 export function captureOracle(db: Database, question: TaskQuestion): OracleSnapshot | undefined {
@@ -71,13 +71,13 @@ export function captureOracle(db: Database, question: TaskQuestion): OracleSnaps
   if (!card) return;
   const bound = db.prepare<[string, string], Binding>(`SELECT * FROM ${ORACLE_BINDINGS} WHERE task_id=? AND audience=?`);
   const mark = uiMark(db, question.id, question.revision);
-  const ui = mark ? bound.get(card.id, "ui") : undefined;
+  const ui = mark?.mockup ? bound.get(card.id, "ui") : undefined;
   if (!ui && question.kind !== "decision") return;
   const binding = ui ?? bound.get(card.id, "decision");
   // The permanent type with no session stays silent. A per-card type with no project goes on: its dispatch says why nothing starts.
   if (!binding || (binding.session_type === "permanent" && !binding.thread_id)) return;
   // A removed mockup leaves nothing to look at: the owner answers.
-  if (ui && mark?.mockup && !mockupSource(db, card.id, mark.mockup)) return;
+  if (ui && !mockupSource(db, card.id, mark!.mockup!)) return;
   const { audience } = binding;
   const snapshot = { trackerId: card.trackerId, taskId: card.id, questionId: question.id, binding };
   if (binding.mode === "autonomous") {

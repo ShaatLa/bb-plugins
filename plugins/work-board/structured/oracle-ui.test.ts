@@ -78,14 +78,15 @@ async function setup(options: { ui?: Mode | "off"; perCard?: boolean; start?: "r
 
 describe("which Oracle gets a question", () => {
   it.each([
-    ["off", { uiDecision: [ORACLE], uiCheck: [], decision: [ORACLE], check: [] }],
-    ["test", { uiDecision: [UI], uiCheck: [UI], decision: [ORACLE], check: [] }],
-    ["autonomous", { uiDecision: [UI], uiCheck: [UI], decision: [ORACLE], check: [] }],
+    ["off", { uiDecision: [ORACLE], uiText: [ORACLE], uiCheck: [], decision: [ORACLE], check: [] }],
+    ["test", { uiDecision: [UI], uiText: [ORACLE], uiCheck: [UI], decision: [ORACLE], check: [] }],
+    ["autonomous", { uiDecision: [UI], uiText: [ORACLE], uiCheck: [UI], decision: [ORACLE], check: [] }],
   ] as const)("sends each question to one recipient with the UI Oracle %s", async (ui, expected) => {
     const f = await setup({ ui });
     const mockup = f.attach();
     const questions = {
-      uiDecision: await f.ask({ ui: true, prompt: "Which button look?" }),
+      uiDecision: await f.ask({ ui: true, mockup, prompt: "Which button look?" }),
+      uiText: await f.ask({ ui: true, prompt: "Which button label?" }),
       uiCheck: await f.check({ ui: true, mockup }),
       decision: await f.ask({ prompt: "Which store?" }),
       check: await f.check({ prompt: "Is the release right?" }),
@@ -103,11 +104,30 @@ describe("which Oracle gets a question", () => {
   it("leaves the question with the owner when the UI Oracle has no session", async () => {
     const f = await setup();
     await writeOracleBinding(f.bb, f.project.id, { threadId: null }, undefined, "ui");
-    const question = await f.ask({ ui: true });
+    const question = await f.ask({ ui: true, mockup: f.attach() });
     await pause();
     expect(f.recipients(question.id)).toEqual([]);
     expect(f.route(question.id)).toBeUndefined();
     expect(await f.owned()).toBe(1);
+  });
+});
+
+describe("a mockup added to an interface decision", () => {
+  it.each(["unanswered", "answered"])("moves the new revision of an %s question to the UI Oracle", async (state) => {
+    const f = await setup();
+    const question = await f.ask({ ui: true });
+    await f.delivered(question.id);
+    expect(f.route(question.id)).toMatchObject({ audience: "decision" });
+    if (state === "answered") expect((await f.answer(ORACLE, question, 0)).isError).toBeUndefined();
+
+    const next = (await f.update(f.saved(question.id), { mockup: f.attach(), prompt: "Which layout?", reopen: state === "answered" })).question;
+    await f.delivered(question.id);
+    expect(f.route(question.id)).toMatchObject({ audience: "ui", state: "assigned" });
+    expect(f.uiBlocks()).toEqual([expect.objectContaining({ questionId: question.id, revision: next.revision })]);
+    expect((await f.answer(ORACLE, question, 1)).isError).toBe(true);
+    expect((await f.answer(ORACLE, next, 1)).isError).toBe(true);
+    expect(f.saved(question.id)).toMatchObject({ answeredBy: null, selectedOptionIds: [] });
+    expect(f.saved(question.id).history.at(-1)).toMatchObject({ answeredBy: state === "answered" ? "Oracle" : null });
   });
 });
 
@@ -188,7 +208,7 @@ describe("a mockup check of the UI Oracle", () => {
 
   it("answers a UI decision with a listed option, which the decision Oracle cannot", async () => {
     const f = await setup();
-    const ui = await f.ask({ ui: true });
+    const ui = await f.ask({ ui: true, mockup: f.attach() });
     const plain = await f.ask({ prompt: "Which store?" });
     await f.delivered(ui.id);
     await f.delivered(plain.id);
@@ -385,6 +405,15 @@ describe("asking and settings", () => {
     expect(added.exitCode, added.stderr).toBe(0);
     await vi.waitFor(() => expect(f.starts[0]?.brief).toContain(UI_ORACLE_PREFIX));
     await vi.waitFor(async () => expect((await f.harness.runCli(["threads", "EXA-1"])).stdout).toContain("UI Oracle · EXA-1"));
+  });
+
+  it("takes a --ui decision without --mockup and says it went as an ordinary one", async () => {
+    const f = await setup();
+    const add = (...extra: string[]) => f.harness.runCli(["question", "add", "EXA-1", "--kind", "decision", "--ui", "--prompt", "Which layout?", "--option", "Compact", "--option", "Spacious", ...extra]);
+    const bare = await add();
+    expect(bare.exitCode, bare.stderr).toBe(0);
+    expect(bare.stdout).toMatch(/^Warning: .*goes as an ordinary decision.*UI Oracle.*--mockup/m);
+    expect((await add("--mockup", f.attach())).stdout).not.toContain("Warning: This question has no mockup");
   });
 
   it("reports the UI Oracle's keys, off by default", async () => {

@@ -749,6 +749,8 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       if (input.supersedes && !cross && (!predecessor || predecessor.taskId !== input.taskId))
         throw new Error(`Question ${input.supersedes.questionId} is not on ${taskKey(input.taskId)}; --supersedes names a check on the same card (see \`bb work-board question list ${taskKey(input.taskId)}\`).`);
       const warnings: string[] = [];
+      if (input.ui && !input.mockup)
+        warnings.push("This question has no mockup, so it goes as an ordinary decision. The UI Oracle sees it only with a mockup: add --mockup ATTACHMENT_ID or an http(s) link with `question update`.");
       if (input.supersedes && !input.ui && predecessor && uiMark(db, predecessor.id, predecessor.revision))
         warnings.push(`Check ${predecessor.id} was asked with --ui; this one goes to the owner. To send it to the UI Oracle, pass --ui --mockup ATTACHMENT_ID or an http(s) link.`);
       let sourceTaskId: string | undefined;

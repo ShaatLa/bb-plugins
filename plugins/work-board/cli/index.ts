@@ -1581,8 +1581,8 @@ export function registerTasksCli(
               required: true,
               description: "One or two short sentences, at most one link; evidence and history go in a task comment",
             },
-            ui: { type: "boolean", description: "The question is about the interface (a mockup check, or a choice of look or behaviour): it goes to the UI Oracle while that is on. Not for acceptance of the installed product, permissions or a change of scope or policy" },
-            mockup: { type: "string", description: "The mockup for --ui, required for a --ui check: the ID of an attachment on this card or one of its comments, or an http(s) link the UI Oracle opens itself" },
+            ui: { type: "boolean", description: "The question is about the interface (a mockup check, or a choice of look or behaviour): with --mockup it goes to the UI Oracle while that is on; without one it goes as an ordinary decision. Not for acceptance of the installed product, permissions or a change of scope or policy" },
+            mockup: { type: "string", description: "The mockup for --ui, which the UI Oracle needs to get the question, required for a --ui check: the ID of an attachment on this card or one of its comments, or an http(s) link the UI Oracle opens itself" },
             step: {
               type: "string",
               repeatable: true,
