@@ -1,5 +1,6 @@
 import { extractLeadingQuote, formatWholeMessageQuote, quoteMatchesAsk } from './reply-message';
 import { spawnGateMessageBody } from './spawn-gate-message';
+import { slackQuestionId, SlackChannel, SlackMessages } from './slack-question';
 import { DesktopNotifier } from './desktop-notifier';
 import { useQuestionStack } from './question-stack';
 import { AgentHubSettings } from './settings-section';
@@ -244,9 +245,10 @@ export function unlabel(text: string) {
   const body = tag && !/^[A-Z][A-Z0-9]*-\d+/.test(tag[1]!) ? rest.slice(tag[0].length) : rest;
   return text.startsWith('[bb system]') ? body.replace(/^@thread:thr_[\w-]+ (?:completed:?|failed\.?)[ \t]*/gm, '').trim() : body;
 }
+export const slackItemId = (item: Item) => item.kind === 'update' && item.trigger?.kind === 'plugin' ? slackQuestionId(item.trigger.sourceId, item.question) : null;
 // The thread, plugin or script an update comes from; the header (and its timestamp) exists only with one.
 const incomingSource = (item: Item) => (item.trigger?.kind === 'system' ? noticeChildren(item.question).ids[0] : null) ?? item.trigger?.sourceId ?? null;
-function IncomingHeader({ item, time }: { item: Item; time: ReactNode }) {
+function IncomingHeader({ item, time, extra }: { item: Item; time: ReactNode; extra?: ReactNode }) {
   const { threads } = experimental_useSidebarThreads(), trigger = item.trigger, system = trigger?.kind === 'system' ? noticeChildren(item.question) : null;
   const source = incomingSource(item), brand = usePluginBrand(trigger?.kind === 'plugin' ? source : null);
   const thread = threads.find(t => t.id === source), projectId = thread?.projectId ?? item.projectId, title = thread?.displayTitle ?? thread?.title ?? trigger?.sourceTitle ?? source ?? '';
@@ -267,7 +269,7 @@ function IncomingHeader({ item, time }: { item: Item; time: ReactNode }) {
     // A tagged script waking its own thread: bb's automation icon.
     : trigger?.kind === 'other' ? ['Repeat', <span className="min-w-0 truncate whitespace-pre text-foreground/80">{source}</span>] : [null, null];
   if (!body) return null;
-  return <div data-update-caption className="flex min-w-0 items-center gap-2 px-2 text-sm leading-5">{icon && <Icon name={icon} aria-hidden className={`size-4 shrink-0 ${failures ? 'text-destructive' : 'text-muted-foreground'}`} />}{(body || time) && <span className="inline-flex min-w-0 max-w-full items-baseline overflow-hidden whitespace-nowrap">{body}{time && <span className="shrink-0 whitespace-pre text-muted-foreground [&_time]:text-sm">{body && ' · '}{time}</span>}</span>}</div>;
+  return <div data-update-caption className="flex min-w-0 items-center gap-2 px-2 text-sm leading-5">{icon && <Icon name={icon} aria-hidden className={`size-4 shrink-0 ${failures ? 'text-destructive' : 'text-muted-foreground'}`} />}{(body || time) && <span className={`inline-flex min-w-0 max-w-full items-baseline overflow-hidden whitespace-nowrap ${extra ? 'flex-wrap' : ''}`}>{body}{extra}{time && <span className="shrink-0 whitespace-pre text-muted-foreground [&_time]:text-sm">{body && ' · '}{time}</span>}</span>}</div>;
 }
 // A run of agent updates that ask nothing, collapsed like bb's "N threads updated" batch row, with a two-line preview of the
 // latest on bb's nested-rows rail; expanded, each shows as usual. reveal: a jump or search target that opens the group.
@@ -446,7 +448,8 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
   const userBubble = 'max-w-full rounded-xl border border-border-seam bg-surface-recessed px-4 py-2.5 text-sm leading-relaxed text-foreground';
   const agentText = 'w-full px-2 text-sm leading-relaxed';
   // An incoming message (not the owner's, not this agent's) is drawn as a quote under its header; the agent's reply to it is a separate agent message.
-  const incoming = chat && item.kind === 'update' && !!item.trigger, quoteText = incoming ? incomingBody(item).trim() : '';
+  const slack = slackItemId(item);
+  const incoming = chat && item.kind === 'update' && !!item.trigger && !slack, quoteText = incoming ? incomingBody(item).trim() : '';
   const bare = chat && item.kind === 'update' && !item.answer, hasHeader = item.kind === 'update' && !!incomingSource(item), hasQuote = !!(quoteText || item.question.trim());
   const iconProps = (text: string) => ({ 'aria-label': text, title: text, variant: 'ghost' as const, className: 'size-6 px-0 [&_[data-icon-root]]:size-[13px] [@media(hover:none)]:size-8' });
   // In the chat every clamped body (owner bubble, agent text, incoming quote) expands from this icon at the left of its message's action row.
@@ -502,10 +505,11 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
       {/* A question of several parts still to answer shows each prompt in its form's tabs, so its text above would only repeat them. */}
       {!(askable && (item.questions?.length ?? 0) > 1) && <div ref={question} className={expanded ? '' : 'line-clamp-6'}>{agentBody(item.question, item.questionSeq)}</div>}
       {chat && (clamped || expanded) && <Button variant="ghost" size="sm" className="px-2" data-preserve-message-top aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? 'Collapse question' : 'Expand question'}</Button>}
-    </div> : item.kind === 'update' ? <><IncomingHeader item={item} time={chat ? time : null} />
+    </div> : item.kind === 'update' ? <><IncomingHeader item={slack ? { ...item, trigger: { ...item.trigger!, sourceId: 'slack' } } : item} time={chat ? time : null} extra={slack && <SlackChannel id={slack} />} />
+      {slack && <SlackMessages id={slack} />}
       {/* The quote has no header text: bb's [bb message from …] header, a notice's own line and a sender's leading [tag] are already in the header. */}
       {quoteText && <div data-agent-message className="ml-3 mr-2 border-l-2 sm:ml-8 border-border-seam pl-3 text-sm text-muted-foreground"><div ref={question} className={`break-words ${expanded ? '' : '[&_p]:my-0 line-clamp-3'}`}><AgentMarkdown sent content={quoteText} threadId={item.threadId} /></div></div>}
-      {chat && hasQuote && <div className={`flex items-center gap-0.5 px-1 ${rowFade}`}>{!hasHeader && bare && <span className="pr-1">{time}</span>}{expandButton}{wholeReply(quoteText || item.question, item.id, item.questionSeq)}{!placeholder && <MessageCopy small link text={messageLink(item.projectId, item.threadId, item.questionSeq)} />}</div>}
+      {chat && hasQuote && <div className={`flex items-center gap-0.5 px-1 ${rowFade}`}>{!hasHeader && bare && <span className="pr-1">{time}</span>}{expandButton}{!slack && wholeReply(quoteText || item.question, item.id, item.questionSeq)}{!placeholder && <MessageCopy small link text={messageLink(item.projectId, item.threadId, item.questionSeq)} />}</div>}
     </> : part === 'answer' ? <div className="ml-auto flex w-fit min-w-0 max-w-[85%] sm:max-w-[70%] flex-col items-end gap-1">{group.map(echo)}</div> : <div className={`ml-auto flex ${inEdit ? 'w-full' : 'w-fit'} max-w-[85%] sm:max-w-[70%] flex-col items-end gap-1`}>
       {late?.map(echo)}
       {group.map(member => inEdit && member === item ? <div key={member.id} data-sent-message-inline-editor className="w-full"><SentEditor /></div> : <div key={member.id} className={`${userBubble} ${saved && member === item ? 'opacity-70' : ''}`}>{(shown => <>{shown.text && <div ref={member === item ? question : undefined} className={`break-words ${expanded ? '' : 'line-clamp-6 [&_blockquote]:line-clamp-3'}`}><InlineCommentText threadId={member.threadId} text={shown.text} /></div>}{shown.files.length > 0 && <ItemAttachments attachments={[...shown.files]} projectId={member.projectId} />}</>)(saved && member === item ? { text: saved.text, files: saved.files } : { text: ownText(member.question), files: member.attachments })}</div>)}
