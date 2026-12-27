@@ -76,6 +76,23 @@ const reportOutput = z.object({
   selectionEvents: z.array(selectionEvent).optional(),
 });
 
+/** Retention removes rows dated before these: raw events by timestamp, daily totals by day. */
+export function retentionCutoffs(now: number) {
+  return { raw: new Date(now - 30 * 86_400_000).toISOString(), daily: new Date(now - 179 * 86_400_000).toISOString().slice(0, 10) };
+}
+
+/** The whole result of `report`, for typed scripts that read its JSON. */
+export type ActivityReport = z.infer<typeof reportOutput>;
+export type CardReport = {
+  projectId: string; from: string; to: string; coverageStartedAt: string;
+  incomplete: ("raw_events_expired" | "totals_expired" | "coverage_started_later" | "details_differ_from_totals")[];
+  card: {
+    key: string; startFailures: number; reasons: { reason: string; count: number }[]; repeatedReasons: string[];
+    providerDecisions: { selected: number; held: number };
+  };
+  projectTotals: { starts: number; startFailures: number; startFailuresWithoutCard: number };
+};
+
 const reportTag = (projectId?: string) => projectId ? `report:${projectId}` : "report";
 export const reportContract = defineRpcContract({
   report: { experimental_description: 'Read activity over inclusive UTC dates. Omit projectId for all projects. Set events to include refusals, provider pace fallbacks, pinned overrides, pace notices missing role grants and candidate selections, e.g. {"projectId":"proj_example","events":true}.', input: reportInput, output: reportOutput, tags: ({ projectId }) => [reportTag(projectId)] },
@@ -265,10 +282,22 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
       bb.log.warn("Could not record a missing role grants event");
     }
   };
-  const report = async (raw: z.input<typeof reportInput>) => {
-    const { projectId, from: requestedFrom, to = new Date().toISOString().slice(0, 10), events } = reportInput.parse(raw);
+  const startDetails = db.prepare<[string, string, string, string], { reason: string; count: number; onCard: number; withoutCard: number }>(`
+    SELECT reason, count(*) AS count, count(CASE WHEN card = ? THEN 1 END) AS onCard, count(CASE WHEN card IS NULL THEN 1 END) AS withoutCard
+    FROM gate_refusal_events WHERE timestamp BETWEEN ? AND ? AND projectId = ? AND operation = 'start' GROUP BY reason`);
+  const cardDecisions = db.prepare<[string, string, string, string], { state: "selected" | "held"; count: number }>(`
+    SELECT json_extract(value, '$.state') AS state, count(*) AS count FROM gate_selection_events
+    WHERE timestamp BETWEEN ? AND ? AND projectId = ?
+      AND json_extract(value, '$.operation') = 'start' AND json_extract(value, '$.card') = ?
+    GROUP BY state`);
+  const reportWindow = (requestedFrom: string | undefined, to = new Date().toISOString().slice(0, 10)) => {
     const from = requestedFrom ?? new Date(Date.parse(to) - 6 * 86_400_000).toISOString().slice(0, 10);
     if (from > to) throw new Error("from must be on or before to");
+    return { from, to };
+  };
+  const report = async (raw: z.input<typeof reportInput>) => {
+    const { projectId, from: requestedFrom, to: requestedTo, events } = reportInput.parse(raw);
+    const { from, to } = reportWindow(requestedFrom, requestedTo);
     const projects = new Map<string, ProjectReport>();
     const addProject = (projectId: string, name: string): ProjectReport => {
       const row = { projectId, name, starts: 0, dryRuns: 0, blockedStarts: 0, refusals: [] };
@@ -308,8 +337,36 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
       ...(selectionEvents.length ? { selectionEvents } : {}),
     };
   };
+  const cardReport = async ({ card, ...raw }: { projectId: string; card: string; from?: string; to?: string }): Promise<CardReport> => {
+    // The project totals, the window rules and the unknown-project refusal are the full report's own.
+    const { from, to, projects: [project] } = await report(raw);
+    const range = [`${from}T00:00:00.000Z`, `${to}T23:59:59.999Z`, raw.projectId] as const;
+    const failures = project.refusals.filter(row => row.operation === "start");
+    const details = startDetails.all(card, ...range);
+    const reasons = details.filter(row => row.onCard).map(({ reason, onCard }) => ({ reason, count: onCard }))
+      .sort((a, b) => b.count - a.count || a.reason.localeCompare(b.reason));
+    const decisions = { selected: 0, held: 0 };
+    for (const { state, count } of cardDecisions.all(...range, card)) decisions[state] = count;
+    const sum = (rows: { count: number }[]) => rows.reduce((total, row) => total + row.count, 0);
+    const detailed = new Map(details.map(row => [row.reason, row.count]));
+    const cutoffs = retentionCutoffs(Date.now());
+    const incomplete: CardReport["incomplete"] = [];
+    // Possible gaps by age: the daily pass prunes at its own, earlier time, so the rows may still be there.
+    if (range[0] < cutoffs.raw) incomplete.push("raw_events_expired");
+    if (from < cutoffs.daily) incomplete.push("totals_expired");
+    if (coverageStartedAt > range[0]) incomplete.push("coverage_started_later");
+    if (detailed.size !== failures.length || failures.some(row => detailed.get(row.reason) !== row.count)) incomplete.push("details_differ_from_totals");
+    return {
+      projectId: raw.projectId, from, to, coverageStartedAt, incomplete,
+      card: {
+        key: card, startFailures: sum(reasons), reasons, repeatedReasons: reasons.filter(row => row.count > 1).map(row => row.reason),
+        providerDecisions: decisions,
+      },
+      projectTotals: { starts: project.starts, startFailures: sum(failures), startFailuresWithoutCard: details.reduce((total, row) => total + row.withoutCard, 0) },
+    };
+  };
   const invalidateReports = (projects: Set<string>) => {
     if (projects.size) bb.rpc.experimental_invalidate([reportTag(), ...[...projects].map(reportTag)]);
   };
-  return { record, recordRoleGrantEvent, recordSelection, report, invalidateReports };
+  return { record, recordRoleGrantEvent, recordSelection, report, cardReport, invalidateReports };
 }

@@ -1,5 +1,6 @@
 import { setImmediate } from "node:timers/promises";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { retentionCutoffs } from "./metrics";
 
 const DAY_MS = 86_400_000;
 const BATCH_SIZE = 500;
@@ -43,8 +44,7 @@ export function createRetention(
   const run = async (now = Date.now()) => {
     if (running || disposed) return;
     running = true;
-    const rawCutoff = new Date(now - 30 * DAY_MS).toISOString();
-    const dailyCutoff = new Date(now - 179 * DAY_MS).toISOString().slice(0, 10);
+    const { raw: rawCutoff, daily: dailyCutoff } = retentionCutoffs(now);
     const deleted: Record<string, number> = {};
     const projects = new Set<string>();
     try {

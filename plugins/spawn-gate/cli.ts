@@ -2,7 +2,7 @@ import { isCardAdmissionRefusal, isCardParentRefusal, StartRefusal } from "./ref
 import { parseArgs } from "node:util";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { LaunchActivity } from "./launch-activity";
-import type { createMetrics } from "./metrics";
+import type { createMetrics, CardReport } from "./metrics";
 import { roleName } from "./card";
 import { findSessionsByRole } from "./session-roles";
 import { checkText, sourceText, type RulesSource } from "./rules-source";
@@ -14,24 +14,38 @@ function oneSelection(flag: string, values?: string[]) {
   return values?.[0];
 }
 
-export function registerGateCli(bb: BbPluginApi, { start, activity, clearOpenSpawns, report, configGet, configSet, readInstructions, checkSource, getSource }: {
+/** The launch parameters of one successful dry run. A null value is one the result does not set. */
+export function summarizeDryRun(run: Extract<Awaited<ReturnType<ReturnType<typeof createStart>>>, { dryRun: true }>) {
+  const { brief, spawn, requiresHeavyLease } = run.build;
+  const environment = spawn.environment;
+  return {
+    dryRun: true as const, sourceCommit: run.sourceCommit,
+    provider: spawn.providerId ?? null, model: spawn.model ?? null, reasoningLevel: spawn.reasoningLevel ?? null,
+    explicitHostId: run.hostId ?? null,
+    environment: environment?.type ?? null, workspace: environment?.type === "host" ? environment.workspace.type : null,
+    builderRequiresHeavyLease: requiresHeavyLease ?? null, briefBytes: Buffer.byteLength(brief),
+  };
+}
+
+export function registerGateCli(bb: BbPluginApi, { start, activity, clearOpenSpawns, report, cardReport, configGet, configSet, readInstructions, checkSource, getSource }: {
   start: ReturnType<typeof createStart>;
   activity: (projectId: string, windowMs: number) => Promise<ReturnType<LaunchActivity["read"]>>;
   clearOpenSpawns: (projectId: string, callerThreadId: string | undefined) => Promise<{ projectId: string; cleared: number; spawnedAt: string[] }>;
   report: Awaited<ReturnType<typeof createMetrics>>["report"];
+  cardReport: (input: Parameters<Awaited<ReturnType<typeof createMetrics>>["cardReport"]>[0]) => Promise<CardReport>;
   configGet: (input: unknown) => Promise<unknown>;
   configSet: (input: unknown) => Promise<unknown>;
   readInstructions: (projectId: string, signal?: AbortSignal) => Promise<{ instruction: string; sourceBranch?: string; sourceCommit?: string }>;
   checkSource: (projectId: string) => ReturnType<RulesSource["report"]>;
   getSource: RulesSource["get"];
 }) {
-  const usage = "bb agent-spawn-gate start [--project <id>] [--parent-thread <id>] [--machine <id-or-name>] [--requires-heavy-lease] [--dry-run] -- <builder args...>";
+  const usage = "bb agent-spawn-gate start [--project <id>] [--parent-thread <id>] [--machine <id-or-name>] [--requires-heavy-lease] [--dry-run [--summary]] -- <builder args...>";
   const activityUsage = [
     "bb agent-spawn-gate activity [--project <id>] [--since 5m] [--json]",
     "bb agent-spawn-gate activity clear [--project <id>]",
   ].join("\n");
   const sessionsUsage = "bb agent-spawn-gate sessions [--project <id>] --card <key> --role <role>";
-  const reportUsage = "bb agent-spawn-gate report [--project <id>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--events] [--json]";
+  const reportUsage = "bb agent-spawn-gate report [--project <id>] [--card <key> | --events] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--json]";
   const instructionsUsage = "bb agent-spawn-gate instructions [--project <id>] [--json]";
   const checkUsage = "bb agent-spawn-gate check [--project <id>] [--json]";
   const sourceUsage = "bb agent-spawn-gate source [--project <id>] [--sync] [--json]";
@@ -44,8 +58,10 @@ export function registerGateCli(bb: BbPluginApi, { start, activity, clearOpenSpa
       usage,
       "Script mode only. Omitted project and parent use the current thread context. Pass each selector once.",
       "Use --dry-run before -- to run the builder without minting or spawning. Builder args follow --.",
+      "Add --summary to --dry-run to print only the source commit, provider, model, reasoning level, explicit host, environment and workspace types, the builder's heavy lease requirement and the brief's size in UTF-8 bytes; null means not set. Omit it to read the brief and its provider selection note, the title, permission mode or base branch. A dry run does not guarantee a later start.",
       "Use --machine to override the project's execution machine. Use --requires-heavy-lease if the child will need a heavy Slots lease.",
       "Example: bb agent-spawn-gate start --project proj_example --parent-thread thr_example --dry-run -- --card EXA-1",
+      "Example: bb agent-spawn-gate start --dry-run --summary --json -- --card EXA-1 --role impl",
     ].join("\n"),
     activity: [
       activityUsage,
@@ -61,7 +77,9 @@ export function registerGateCli(bb: BbPluginApi, { start, activity, clearOpenSpa
     report: [
       reportUsage,
       "Reads all projects unless --project is passed. Dates are inclusive UTC, defaulting to seven days ending at --to (today if omitted). --events includes individual refusals, provider pace fallbacks, pinned overrides and pace notices and candidate selections.",
+      "--card prints a short summary for one card of --project, or of the current project: failed starts by reason and the repeated reasons, selected and held provider decisions, and the project's totals. incomplete names gaps: raw_events_expired and totals_expired (the window is old enough that retention may have removed rows), coverage_started_later, details_differ_from_totals (observed mismatch). No record is not proof of success.",
       "Example: bb agent-spawn-gate report --project proj_example --from 2025-01-01 --to 2025-01-07 --events",
+      "Example: bb agent-spawn-gate report --project proj_example --card EXA-1 --from 2025-01-01 --to 2025-01-07 --json",
     ].join("\n"),
     instructions: [instructionsUsage, "Read current launch instructions for an Instruction-mode project."].join("\n"),
     check: [checkUsage, "Show the state of the project's own rules source, the skills selectable now and each skipped skill with its reason. Works before sourceEnabled is on."].join("\n"),
@@ -152,8 +170,16 @@ export function registerGateCli(bb: BbPluginApi, { start, activity, clearOpenSpa
         }
         if (argv[0] === "report") {
           const { values } = parseArgs({ args: argv.slice(1), options: {
-            project: { type: "string", multiple: true }, from: { type: "string" }, to: { type: "string" }, events: { type: "boolean" }, json: { type: "boolean" },
+            project: { type: "string", multiple: true }, card: { type: "string", multiple: true }, from: { type: "string" }, to: { type: "string" }, events: { type: "boolean" }, json: { type: "boolean" },
           } });
+          const card = oneSelection("--card", values.card);
+          if (card !== undefined) {
+            const projectId = oneSelection("--project", values.project) ?? ctx.projectId;
+            if (!projectId) throw new Error("Supply --project when no bb project context is available");
+            if (!cardKey.safeParse(card).success) throw new Error("Set --card to a card key such as EXA-1");
+            if (values.events) throw new Error("Pass either --card or --events");
+            return { exitCode: 0, stdout: JSON.stringify(await cardReport({ projectId, card, from: values.from, to: values.to })) };
+          }
           const result = await report({ projectId: oneSelection("--project", values.project), from: values.from, to: values.to, events: values.events });
           return { exitCode: 0, stdout: JSON.stringify(result) };
         }
@@ -183,8 +209,10 @@ export function registerGateCli(bb: BbPluginApi, { start, activity, clearOpenSpa
           machine: { type: "string", multiple: true },
           "requires-heavy-lease": { type: "boolean" },
           "dry-run": { type: "boolean" },
+          summary: { type: "boolean" },
           json: { type: "boolean" },
         } });
+        if (values.summary && !values["dry-run"]) throw new Error("--summary needs --dry-run. Nothing was started.");
         const projectId = oneSelection("--project", values.project) ?? ctx.projectId;
         const parentThreadId = oneSelection("--parent-thread", values["parent-thread"]) ?? ctx.threadId;
         if (!projectId || !parentThreadId) throw new Error("Supply --project and --parent-thread for a parent in that project");
@@ -204,7 +232,7 @@ export function registerGateCli(bb: BbPluginApi, { start, activity, clearOpenSpa
           throw error;
         });
         if ("exitCode" in result) return result;
-        return { exitCode: 0, stdout: JSON.stringify(result) };
+        return { exitCode: 0, stdout: JSON.stringify(values.summary && result.dryRun ? summarizeDryRun(result) : result) };
       } catch (error) { return { exitCode: 1, stderr: error instanceof Error ? error.message : String(error) }; }
     },
   });

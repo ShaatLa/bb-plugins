@@ -69,7 +69,7 @@ async function fixture(resolveSource: ResolveProcessSource = async () => null, e
   const metrics = await createMetrics(bb, bb.storage.database());
   const ledger = enforceActiveCards ? createActiveCardLedger(bb.storage.database()) : undefined;
   const start = createStart(scoped, mint, () => policy, revoke, metrics, resolveSource, undefined, ledger);
-  registerGateCli(scoped, { start, activity: vi.fn(), clearOpenSpawns: vi.fn(), report: metrics.report, configGet: vi.fn(), configSet: vi.fn(), readInstructions: vi.fn(), checkSource: vi.fn(), getSource: vi.fn() });
+  registerGateCli(scoped, { start, activity: vi.fn(), clearOpenSpawns: vi.fn(), report: metrics.report, cardReport: metrics.cardReport, configGet: vi.fn(), configSet: vi.fn(), readInstructions: vi.fn(), checkSource: vi.fn(), getSource: vi.fn() });
   const request = { projectId: "proj_example", parentThreadId: "thr_parent", args: [] };
   const v2 = (overrides: Partial<Parameters<typeof start>[0]> = {}) => startV2(start, { ...request, ...overrides });
   return { root, repo, git, write, first, start, v2, request, mint, spawn, revoke, policy, bb, harness, ledger, report: metrics.report };
@@ -877,7 +877,7 @@ it("counts coded and uncoded builder exits without retaining free-form diagnosti
     await writeFile(join(f.repo, "builder.py"), `import sys\nprint(${JSON.stringify(firstLine)}, file=sys.stderr)\nprint(${JSON.stringify(lastLine)}, file=sys.stderr)\nsys.exit(1)\n`);
     f.git("add", "."); f.git("commit", "-m", "Update builder exit");
   };
-  await fail("private diagnostic", '{"reasonCode":"missing_required_sections"}');
+  await fail("private diagnostic", '{"reasonCode":"missing_brief_field"}');
   await expect(f.start(f.request)).rejects.toThrow("private diagnostic");
   await fail("private diagnostic", '{"reasonCode":"Not a code"}');
   await expect(f.start({ ...f.request, dryRun: true })).rejects.toThrow("private diagnostic");
@@ -889,15 +889,82 @@ it("counts coded and uncoded builder exits without retaining free-form diagnosti
   expect(report.projects[0]?.refusals).toEqual([
     { operation: "dry-run", reason: "builder:unknown_role", count: 2 },
     { operation: "dry-run", reason: "builder_error", count: 1 },
-    { operation: "start", reason: "builder:missing_required_sections", count: 1 },
+    { operation: "start", reason: "builder:missing_brief_field", count: 1 },
   ]);
   expect(report.events).toMatchObject([
     { operation: "dry-run", reason: "builder:unknown_role", stderr: '{"reasonCode":"unknown_role"}' },
     { operation: "dry-run", reason: "builder:unknown_role", stderr: '{"reasonCode":"unknown_role"}' },
     { operation: "dry-run", reason: "builder_error", stderr: null },
-    { operation: "start", reason: "builder:missing_required_sections", stderr: null },
+    { operation: "start", reason: "builder:missing_brief_field", stderr: null },
   ]);
   expect(f.mint).not.toHaveBeenCalled();
+});
+
+it("summarizes one dry run without its brief and agrees with the full result", async () => {
+  const f = await machineFixture();
+  const hostId = f.host.id;
+  const eligible = [{ providerId: "codex", model: "model-a" }, { providerId: "claude-code", model: "model-b", reasoningLevel: "high" }];
+  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: f.request.projectId, environmentId: "env_parent" }));
+  f.harness.sdk.stub("environments.get", async () => ({ hostId }));
+  f.harness.sdk.stub("system.config", async () => ({ primaryHostId: hostId }));
+  // The first provider is not ready, so the fallback one is selected.
+  f.harness.sdk.stub("system.providerStates", async () => ({ providers: [{ providerId: "codex", status: "unavailable" }, { providerId: "claude-code", status: "ready" }] }));
+  f.harness.sdk.stub("providers.models", async () => ({ models: [{ id: "model-b", reasoningDiscovery: "known", supportedReasoningEfforts: [{ reasoningEffort: "high" }] }] }));
+  const run = (...flags: string[]) => f.harness.behavior.runCli(["start", "--project", f.request.projectId, "--parent-thread", f.request.parentThreadId, ...flags]);
+  const brief = "Секретный план. ".repeat(600);
+  const worktree = { type: "host", workspace: { type: "managed-worktree", baseBranch: { kind: "default" } } };
+  for (const [environment, type, workspace] of [
+    [worktree, "host", "managed-worktree"],
+    [{ type: "host", workspace: { type: "personal" } }, "host", "personal"],
+    [{ type: "reuse", environmentId: "env_parent" }, "reuse", null],
+    [undefined, null, null],
+  ] as const) {
+    const commit = await f.write(brief, environment, { eligible }, environment === worktree ? true : undefined, { model: "model-a" });
+    const raw = await run("--dry-run");
+    expect(raw.exitCode, raw.stderr).toBe(0);
+    const full = JSON.parse(raw.stdout!);
+    const asked = f.harness.sdk.callsTo("providers.models").length;
+    const output = await run("--dry-run", "--summary", "--json");
+    expect(output.exitCode, output.stderr).toBe(0);
+    expect(f.harness.sdk.callsTo("providers.models").length - asked).toBe(1);
+    expect(Buffer.byteLength(output.stdout!)).toBeLessThanOrEqual(512);
+    expect(output.stdout).not.toContain("план");
+    expect(JSON.parse(output.stdout!)).toEqual({
+      dryRun: true, sourceCommit: commit, provider: "claude-code", model: "model-b", reasoningLevel: "high", explicitHostId: null,
+      environment: type, workspace, builderRequiresHeavyLease: environment === worktree ? true : null,
+      briefBytes: Buffer.byteLength(full.build.brief),
+    });
+    expect(full.build.spawn).toMatchObject({ providerId: "claude-code", model: "model-b", reasoningLevel: "high", ...(type ? { environment: { type } } : {}) });
+    expect(full.sourceCommit).toBe(commit);
+  }
+  // Values the builder does not set stay visible as null.
+  await f.write("Short.", undefined, undefined, false, { providerId: null });
+  const bare = JSON.parse((await run("--dry-run", "--summary")).stdout!);
+  expect(bare).toMatchObject({ provider: null, model: null, reasoningLevel: null, explicitHostId: null, briefBytes: 6 });
+  // An explicit machine is named.
+  await f.write("Short.");
+  f.harness.sdk.stub("system.providerStates", async () => ({ providers: [f.provider] }));
+  expect(JSON.parse((await run("--dry-run", "--summary", "--machine", f.host.id)).stdout!)).toMatchObject({ explicitHostId: hostId, provider: "codex" });
+  expect(f.mint).not.toHaveBeenCalled(); expect(f.spawn).not.toHaveBeenCalled();
+});
+
+it("rejects --summary without --dry-run before any work and keeps refusals unchanged", async () => {
+  const resolve = vi.fn<ResolveProcessSource>(async () => null);
+  const f = await fixture(resolve);
+  const run = (...flags: string[]) => f.harness.behavior.runCli(["start", "--project", f.request.projectId, "--parent-thread", f.request.parentThreadId, ...flags]);
+  expect(await run("--summary", "--json")).toMatchObject({ exitCode: 1, stderr: "--summary needs --dry-run. Nothing was started." });
+  expect(resolve).not.toHaveBeenCalled();
+  expect(f.mint).not.toHaveBeenCalled(); expect(f.spawn).not.toHaveBeenCalled();
+  await f.write("Cloud.", undefined, { eligible: [{ providerId: "codex", model: "model-a" }, { providerId: "claude-code", model: "model-b" }] });
+  f.harness.sdk.stub("system.config", async () => ({ primaryHostId: "host_example" }));
+  f.harness.sdk.stub("system.providerStates", async () => ({ providers: [] }));
+  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: f.request.projectId, environmentId: "env_parent" }));
+  f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
+  const full = await run("--dry-run", "--json");
+  const short = await run("--dry-run", "--summary", "--json");
+  expect(short).toEqual(full);
+  expect(short.exitCode).toBe(1);
+  expect(JSON.parse(short.stdout!)).toMatchObject({ outcome: "refused", reasonCode: "provider_not_ready", retryable: true });
 });
 
 it("uses host-scoped advice in dry-run and start, and falls back when unavailable", async () => {

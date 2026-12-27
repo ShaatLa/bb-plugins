@@ -7,7 +7,7 @@
   "roles": {
     "*": { "aboveTiers": ["deep"] },
     "lead": { "aboveTiers": [] },
-    "reviewer": { "worktree": true, "tiers": ["standard:medium", "deep:high"], "requiredSections": ["## Done when"], "grants": "You may record your review on {card}." }
+    "reviewer": { "worktree": true, "tiers": ["standard:medium", "deep:high"], "grants": "You may record your review on {card}." }
   },
   "providers": {
     "local-models": { "roles": ["executor"], "permissionMode": "full" }

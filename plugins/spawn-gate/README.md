@@ -256,8 +256,7 @@ Card mode replaces a project builder script. Spawn Gate itself builds the
 launch from a Work Board card, the project's model tiers and one Markdown
 template in the rules source. The template's JSON front matter
 holds the project's rules (title, role file, worktree roles, allowed tiers,
-above-default tiers, provider limits, task patterns, required card sections
-), and its body is the brief with fixed placeholders.
+above-default tiers, provider limits and task patterns), and its body is the brief with fixed placeholders.
 
 ```sh
 bb agent-spawn-gate config set templateFile .bb/brief.md --project proj_example
@@ -304,6 +303,20 @@ Put Spawn Gate flags before the first `--` and builder arguments after it:
 ```sh
 bb agent-spawn-gate start --project proj_example --parent-thread thr_example --dry-run -- --card EXA-1
 ```
+
+Add `--summary` to a dry run to print only its launch parameters, for example
+`bb agent-spawn-gate start --dry-run --summary --json -- --card EXA-1 --role impl`:
+
+```json
+{"dryRun":true,"sourceCommit":"<commit>","provider":"example","model":"sample","reasoningLevel":"medium","explicitHostId":null,"environment":"host","workspace":"managed-worktree","builderRequiresHeavyLease":null,"briefBytes":10485}
+```
+
+`null` means the result does not set the value. `explicitHostId` is set only when
+`--machine` or the project setting chose the machine, and `briefBytes` counts
+UTF-8 bytes. Read the full form for the brief, its provider selection note, the
+title, permission mode or base branch. A refusal prints as without the flag, and
+`--summary` without `--dry-run` is refused before anything runs. RPC results are
+unchanged.
 
 A misplaced `--dry-run` among builder options is rejected. A later real start
 fetches and runs the builder again. The plugin owns a clean checkout under its
@@ -447,6 +460,21 @@ project to report all projects. Each row counts successful Script-mode
 refusals by operation and reason. A successful start means bb accepted the
 spawn request. Legacy `mint` calls do not enter the start totals.
 A rejected spawn can appear in both the start and dispatch counts.
+
+`report --card EXA-1` prints a short summary for one card of `--project`, or of
+the current bb project: its failed starts by reason (most frequent first), the
+repeated reasons, the selected and held provider decisions, and the project's
+totals, including failed starts that have no card key. Dry runs, dispatches and
+other cards are not counted for the card. `incomplete` names gaps.
+`raw_events_expired` (the window starts more than 30 days ago) and
+`totals_expired` (more than 180 days ago) are possible retention gaps: the rows
+may be removed, or still be there until the daily pass. `coverage_started_later`
+means counting began inside the window, and `details_differ_from_totals` reports
+an observed mismatch. No record is not proof of success. It cannot be combined with `--events`.
+
+```sh
+bb agent-spawn-gate report --project proj_example --card EXA-1 --from 2025-01-01 --to 2025-01-07 --json
+```
 
 The report includes `coverageStartedAt`. Counts start on first load of a
 version with metrics. Counters persist across reloads and contain only dates,

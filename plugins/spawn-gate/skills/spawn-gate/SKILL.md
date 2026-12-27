@@ -25,6 +25,19 @@ spawn parameters. It must never mint or spawn. Absolute builder input paths
 must be readable on the bb server. See START-CONTRACT.md for builder arguments
 and output, and RPC `start` with `{projectId,parentThreadId,args,dryRun?}`.
 
+To check only what a launch would run on, add `--summary`:
+
+```sh
+bb agent-spawn-gate start --dry-run --summary --json -- --card EXA-1 --role impl
+```
+
+It prints `sourceCommit`, `provider`, `model`, `reasoningLevel`, `explicitHostId`,
+`environment`, `workspace`, `builderRequiresHeavyLease` and `briefBytes`; `null`
+means not set. Read the full form instead for the brief and its provider
+selection note (why this provider, whether readiness was confirmed), the title,
+permission mode or base branch. Neither form guarantees a later start, and a
+start needs no earlier dry run.
+
 For a one-off machine choice, pass `--machine host_example` before `--`.
 This overrides the optional per-project `machine` setting. Check `hostId`
 in the dry-run or start result. The project source or reused workspace and
@@ -164,7 +177,42 @@ launching. A settings write changes project-wide policy for future starts.
 ```sh
 bb agent-spawn-gate config get method --project proj_example
 bb agent-spawn-gate config set ttlMinutes 15 --project proj_example
-bb agent-spawn-gate report --project proj_example --from 2025-01-01 --to 2025-01-07 --events
+bb agent-spawn-gate report --project proj_example --from 2025-01-01 --to 2025-01-07
+```
+
+Choose the report by the question:
+
+- How is the project doing: `report`, with its totals by operation and reason.
+- Why did this card's starts fail, and does it repeat: `report --card EXA-1`.
+  `card.reasons` is sorted by count, so the first entry is the leading reason.
+  `providerDecisions` counts selected and held choices, not confirmed starts.
+  `projectTotals` belongs to the whole project; a failure without a card key is
+  never counted for a card. A nonempty `incomplete` means the numbers can be
+  short (the two `_expired` entries say only that retention may have removed
+  rows), and no record is not proof that a start succeeded.
+- Anything else: `report --events`, filtered by your own script. It can exceed
+  1 MB, so print only the answer.
+
+```sh
+bb agent-spawn-gate report --project proj_example --card EXA-1 --from 2025-01-01 --to 2025-01-07
+bb agent-spawn-gate report --project proj_example --events | node --experimental-strip-types hours.ts
+```
+
+`hours.ts`, failed starts by UTC hour. Node drops the type import; to type-check
+the script, replace `SPAWN_GATE` with this plugin's directory.
+
+```ts
+import { readFileSync } from "node:fs";
+import type { ActivityReport } from "SPAWN_GATE/metrics.ts";
+
+const report = JSON.parse(readFileSync(0, "utf8")) as ActivityReport;
+const hours: Record<string, number> = {};
+for (const event of report.events ?? []) {
+  if (event.operation !== "start") continue;
+  const hour = event.timestamp.slice(11, 13);
+  hours[hour] = (hours[hour] ?? 0) + 1;
+}
+console.log(JSON.stringify(hours));
 ```
 
 Settings keys are `enabled`, `method` (`script`, `instruction` or `card`), `templateFile`, `script`, `remote`, `branch`, `machine`, `instruction`, `instructionFile`, `ttlMinutes`

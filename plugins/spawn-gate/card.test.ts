@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { buildFromCard, missingSections, parseTemplate, renderBrief, type CardContext } from "./card";
+import { buildFromCard, parseTemplate, renderBrief, type CardContext } from "./card";
 
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); });
@@ -10,7 +10,7 @@ const rules = {
   version: 1, title: "{card} {role} · {Tier} {effort}: {task}", roleFile: "docs/roles/{role}.md",
   roles: {
     "*": { aboveTiers: ["high"] }, lead: { aboveTiers: [] },
-    reader: { worktree: true, tiers: ["mid:medium", "high:high"], requiredSections: ["**Done when:**"] },
+    reader: { worktree: true, tiers: ["mid:medium", "high:high"] },
   },
   providers: { "local-models": { roles: ["executor"], permissionMode: "full" } },
   taskRoles: [{ pattern: "\\breview\\b.*\\bPR\\s*#?\\d+", role: "reader" }],
@@ -160,20 +160,6 @@ it("refuses bad templates and cards before minting", async () => {
   await refusal(shown('{"ok":false,"error":{"code":"unknown_command"}}'), "board_unavailable", "Work Board did not answer.");
   await expect(shown("")).rejects.toMatchObject({ reasonCode: "board_unavailable", retryable: true });
   await refusal(shown(card({ project: { linkedBbProjectId: "proj_other" } })), "wrong_project", "not linked to this bb project");
-  await refusal(shown(card({ task: { key: "EXA-1", description: "**Done when:**" } })), "missing_sections", "EXA-1 lacks sections a reader needs: **Done when:**.");
-});
-
-it("matches required sections by exact headings or labels with content", () => {
-  const missing = (description: string, headings = ["## Done", "**Done when:**"]) => missingSections(description, headings);
-  expect(missing("## Done\nShip it.\n**Done when:** it works")).toEqual([]);
-  expect(missing("## Done\n\n  Ship it.\n**Done when:**\nIt works.")).toEqual([]);
-  expect(missing("## Done later\nShip it.\n**Done when:**later\n**Done whenever:** now")).toEqual(["## Done", "**Done when:**"]);
-  expect(missing("## Done\n## Next\nText\n**Done when:**\n## Section\nx")).toEqual(["## Done", "**Done when:**"]);
-  expect(missing("**Done when:**\n**Other:** x", ["**Done when:**"])).toEqual([]);
-  expect(missing("## Done\n\n\n**Done when:**  \n\n")).toEqual(["## Done", "**Done when:**"]);
-  expect(missing("Text ## Done\nmore **Done when:** x")).toEqual(["## Done", "**Done when:**"]);
-  expect(missing("**Done when:**\n**Done when:** filled")).toEqual(["## Done"]);
-  expect(missing("Anything", [])).toEqual([]);
 });
 
 it("parses front matter and keeps literal braces", async () => {

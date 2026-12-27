@@ -16,7 +16,6 @@ const role = z.object({
   tiers: z.array(z.string().regex(/^[a-z][a-z0-9-]{0,31}(?::[a-z0-9_-]{1,32})?$/, "Use <tier> or <tier>:<effort>")).max(64).optional(),
   aboveTiers: z.array(tierName).max(64).optional(),
   grants: z.string().max(2_000).optional(),
-  requiredSections: z.array(z.string().trim().min(1).max(200)).max(16).optional(),
 }).strict();
 const frontMatter = z.object({
   version: z.literal(1),
@@ -101,22 +100,6 @@ export function shortTaskTitle(line: string, keys: string[], role: string) {
 export function renderBrief(body: string, values: Record<string, string>) {
   const blocks = body.split(/\n[ \t]*\n/).filter(block => ![...block.matchAll(token)].some(([, name]) => name && optional.has(name) && !values[name]));
   return `${fill(blocks.join("\n\n"), values).trim()}\n`;
-}
-
-/** Headings that are absent or have no content. `#` headings match the whole line; labels match the line or a prefix followed by whitespace. */
-export function missingSections(description: string, headings: string[]) {
-  const lines = description.split(/\r?\n/).map(line => line.trim());
-  const matches = (line: string, heading: string) => line === heading || (!heading.startsWith("#") && line.startsWith(heading) && /\s/.test(line[heading.length]));
-  const boundary = (line: string) => /^#{1,6}\s/.test(line) || headings.some(heading => matches(line, heading));
-  return headings.filter(heading => !lines.some((line, index) => {
-    if (!matches(line, heading)) return false;
-    if (!heading.startsWith("#") && line.slice(heading.length).trim()) return true;
-    for (const next of lines.slice(index + 1)) {
-      if (boundary(next)) return false;
-      if (next) return true;
-    }
-    return false;
-  }));
 }
 
 const usage = "Pass --card KEY --role ROLE --tier TIER --effort LEVEL --task TEXT, each once, and optionally --brief-file, --consumers, --boundary, --reason, --environment or --new-environment worktree [--base-branch], --permission-mode, --plan-part. Only a manager successor omits --card (--role manager --tier TIER --effort LEVEL --task TEXT); there --brief-file adds to --task instead of replacing it.";
@@ -252,8 +235,6 @@ export async function buildFromCard(context: CardContext) {
   const version = approvedVersion(card.plan);
   const reference = args.planPart === undefined ? undefined
     : await referenceForPart(context, card.task.key, version, args.planPart);
-  const missing = missingSections(card.task.description ?? "", roleRules.requiredSections ?? []);
-  if (missing.length) throw new StartRefusal("missing_sections", `${args.card} lacks sections a ${args.role} needs: ${missing.join(", ")}. Add them to the card description, then start again.`);
   const blockers = card.dependencies.blockedBy;
   const values: Record<string, string> = {
     card: args.card, role: args.role, tier: args.tier, Tier: args.tier[0].toUpperCase() + args.tier.slice(1), tierLevel: above ? "above" : "default",

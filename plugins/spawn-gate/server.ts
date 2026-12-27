@@ -483,7 +483,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
     bb.log.info(`Project ${projectId}: ${spawnedAt.length} open spawn(s) cleared by ${callerThreadId ?? "a caller outside a thread"}`);
     return { projectId, cleared: spawnedAt.length, spawnedAt };
   };
-  registerGateCli(bb, { start, activity: readActivity, clearOpenSpawns, report: metrics.report, configGet, configSet, readInstructions, checkSource: ownRules.report, getSource: ownRules.get });
+  registerGateCli(bb, { start, activity: readActivity, clearOpenSpawns, report: metrics.report, cardReport: metrics.cardReport, configGet, configSet, readInstructions, checkSource: ownRules.report, getSource: ownRules.get });
   const briefPreview = createPreview(bb, start, policy, spawnInstructions, ownRules, rolePart);
   bb.rpc.register(rpcContract, {
     async "settings.read"() {

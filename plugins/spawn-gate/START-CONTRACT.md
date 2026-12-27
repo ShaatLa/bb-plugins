@@ -27,7 +27,7 @@ Builder execution:
 - Servers supporting review author fallback set `BB_SPAWN_GATE_REVIEW_AUTHOR_FALLBACK=1`. Only then may a Script builder emit `reviewAuthorFallback` in `providerPolicy`, naming the last eligible provider. Other confirmed-ready providers take priority and the author is placed last: it is selected only when no other eligible provider can be, including when it alone did not answer the readiness check in time. A pin to the author requires a nonempty reason and retains normal pin quota semantics. Selection events and briefs record the choice and reason. Without the capability, builders must retain the previous policy format.
 - Servers set `BB_SPAWN_GATE_ORDERED_FALLBACK=1` as a legacy pin-capability signal for external builders. It does not configure automatic selection; `orderedFallback` is accepted but ignored.
 - stdout: exactly one JSON object, UTF-8. The combined stdout/stderr limit is 1 MiB. All logs go to stderr. Exit nonzero, invalid JSON, unsupported version, unknown fields or invalid spawn values abort before mint/spawn.
-- On nonzero exit, write a JSON object with `reasonCode` and optional `retryable` on the first stderr line, e.g. `{"reasonCode":"missing_required_sections"}`. Codes match `^[a-z][a-z0-9_]{0,39}$`. Use a fixed code per refusal reason and write human-readable details on following lines. For report compatibility, Spawn Gate checks the last nonempty line if the first has no valid code. The report counts valid codes as `builder:<reasonCode>` and uncoded failures as `builder_error`. The caller still receives the failure diagnostic.
+- On nonzero exit, write a JSON object with `reasonCode` and optional `retryable` on the first stderr line, e.g. `{"reasonCode":"missing_brief_field"}`. Codes match `^[a-z][a-z0-9_]{0,39}$`. Use a fixed code per refusal reason and write human-readable details on following lines. For report compatibility, Spawn Gate checks the last nonempty line if the first has no valid code. The report counts valid codes as `builder:<reasonCode>` and uncoded failures as `builder_error`. The caller still receives the failure diagnostic.
 - For the refusal journal, the first stderr line may use the same bounded JSON format, even when the builder exits zero. The journal stores only that structured diagnostic. It saves a card reference only when builder arguments contain a valid task key in `--card EXA-1` or `--card=EXA-1`. It discards raw stderr, arguments, stdout and briefs.
 - No mint or bb thread spawn inside the builder.
 
@@ -130,6 +130,7 @@ start result (CLI always prints this same JSON):
 - Normal: {dryRun:false,threadId:string,projectId:string,parentThreadId:string,sourceBranch:string,sourceCommit:string}.
 - --dry-run: {dryRun:true,projectId:string,parentThreadId:string,sourceBranch:string,sourceCommit:string,build:<validated builder stdout>}. Refreshes checkout and runs the builder without minting or creating a thread. A later launch fetches and runs the builder again.
 - Both results include `hostId` when the request or project setting selected an execution machine.
+- --dry-run --summary (CLI only): {dryRun:true,sourceCommit:string,provider:string|null,model:string|null,reasoningLevel:string|null,explicitHostId:string|null,environment:string|null,workspace:string|null,builderRequiresHeavyLease:boolean|null,briefBytes:number}, taken from the same dry-run result. --summary without --dry-run is refused before any work.
 Existing mint input/output remains unchanged: {projectId,parentThreadId,brief} -> {token,expiresAt,prompt}.
 Enforcement is not changed by installation or start. Enable each project explicitly after its builder integration is ready.
 
@@ -261,15 +262,10 @@ line; the brief template follows. See [examples/card/brief.md](examples/card/bri
 | `title` | Title template, with the brief placeholders. Whitespace collapses; at most 200 characters. `{task}` is shortened (see Short title task below). |
 | `roleFile` | Optional clone-relative path with `{role}`. |
 | `parentNotifications` | `auto`, `stuck` (default) or `off`. |
-| `roles.<role>` | `worktree` (always a new managed worktree), `tiers` (only these `tier` or `tier:effort` values), `aboveTiers` (need `--reason`), `requiredSections` (headings the card must have). `roles["*"]` gives defaults; a role's own entry replaces them field by field. See also the exact-role `grants` field below. |
+| `roles.<role>` | `worktree` (always a new managed worktree), `tiers` (only these `tier` or `tier:effort` values), `aboveTiers` (need `--reason`). `roles["*"]` gives defaults; a role's own entry replaces them field by field. See also the exact-role `grants` field below. |
 | `providers.<providerId>` | `roles` that may start it and a forced `permissionMode`. |
 | `taskRoles` | Up to 16 `{pattern, role}`: a case-insensitive JavaScript regular expression on `--task` and the brief file that requires the role. |
 | `quotaLimits` | Ignored legacy compatibility input. |
-
-A `requiredSections` entry that starts with `#` must equal a whole card
-description line. Any other entry is a label: it must equal the line or start
-it, followed by whitespace. The section needs a nonblank line, on the label's
-own line or below, before the next Markdown heading or configured heading.
 
 | Placeholder | Value |
 | --- | --- |
@@ -377,7 +373,6 @@ does not already contain it. Starts without the flag keep the existing brief.
 | `invalid_environment` | false | `--environment` with `--new-environment`, or `--base-branch` without a new worktree |
 | `invalid_brief_path` / `unreadable_brief` | false | Relative path / unreadable, not UTF-8 or larger than 100 KB |
 | `role_required` | false | A `taskRoles` pattern matched |
-| `missing_sections` | false | A required section is absent or empty |
 | `capacity_unavailable` | true | No verified free local-model device is available. |
 
 ## Role files in session instructions
