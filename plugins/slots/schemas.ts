@@ -117,7 +117,8 @@ export const inputs = {
   grant: z.object({ requestId: id }).strict(),
   setCapacity: z.object({ ...host, pool, capacity: z.number().int().min(0).max(10000), withModel: z.boolean().optional() }).strict().refine(p => p.pool !== "local-model" || p.capacity <= LOCAL_MODEL_MAX, { message: `Local model capacity cannot exceed ${LOCAL_MODEL_MAX}`, path: ["capacity"] }).refine(p => p.pool !== "service" || p.capacity <= SERVICE_MAX, { message: `Service capacity cannot exceed ${SERVICE_MAX}`, path: ["capacity"] }),
   log: z.object({ since: time.optional(), hostId: id.optional(), limit: z.number().int().min(1).max(1000).optional() }).strict(),
-  placement: z.object({ since: time.optional(), until: time.optional(), projectId: id.optional() }).strict(),
+  placement: z.object({ since: time.optional(), until: time.optional(), projectId: id.optional(), summary: z.boolean().optional() }).strict(),
+  explain: z.object({ useId: id }).strict(),
   clockBegin: z.object({ ...thread, useId: id }).strict(),
   clockStep: z.object({ ...thread, useId: id, profile: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/), machineId: z.string().regex(/^[0-9a-f]{32}$/) }).strict(),
   clockEnd: z.object({ ...thread, useId: id, result: z.enum(["in-range", "synced", "still-skewed", "failed", "skipped"]), stepState: z.enum(STEP_STATES), beforeUs: range.optional(), afterUs: range.optional(), offsetUs: clockRecord.shape.offsetUs, detail: z.string().trim().max(200).optional() }).strict(),
@@ -137,7 +138,7 @@ export const rpcContract = defineRpcContract({
   config: method("config"), settingsRead: method("settingsRead"), settingsWrite: method("settingsWrite"),
   observer: method("observer"), request: method("request"), acquire: method("acquire"), done: method("done"), detach: method("detach"), heartbeatUse: method("heartbeatUse"), release: method("release"), heartbeat: method("heartbeat"),
   gate: method("gate"), status: method("status"), localModelReadiness: method("localModelReadiness"), transfer: method("transfer"), port: method("port"),
-  prioritize: method("prioritize"), revoke: method("revoke"), grant: method("grant"), setCapacity: method("setCapacity"), log: method("log"), devices: method("devices"), placement: method("placement"), cpu: method("cpu"),
+  prioritize: method("prioritize"), revoke: method("revoke"), grant: method("grant"), setCapacity: method("setCapacity"), log: method("log"), devices: method("devices"), placement: method("placement"), explain: method("explain"), cpu: method("cpu"),
   clockBegin: method("clockBegin"), clockStep: method("clockStep"), clockEnd: method("clockEnd"), clockConfirm: method("clockConfirm"), clockRelease: method("clockRelease"), input: method("input"), runRegister: method("runRegister"), runBind: method("runBind"), orphans: method("orphans"), orphansRefresh: method("orphansRefresh"), mirrorRecover: method("mirrorRecover"), windowCheck: method("windowCheck"),
 });
 const placementMetadata = { projectId: id.optional(), trigger: z.enum(PATH_TRIGGERS).optional(), pathClass: z.enum(PATH_CLASSES).optional(), gitRootLookup: z.literal("failed").optional(), localReasonStatus: z.enum(LOCAL_REASON_STATUSES).optional(), localReason: z.string().optional(), commandName: z.string().optional() };

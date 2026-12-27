@@ -9,7 +9,7 @@ import type { Invoke } from "./server.js";
 import type { OrphanReport } from "./orphans.js";
 import type { WindowResult } from "./window-check.js";
 import { summarizeCpu, type CpuRecord, type CpuSummary } from "./cpu-series.js";
-import type { CpuView, LocalModelReadiness, PlacementSummary, Result, SettingsFormView, SettingView, ObserverView, RpcMethods, RequestOutcome, UseOutcome, StatusView, GateOutcome, HostSettings, Lease, AuditEvent, ReleaseOutcome, SlotRequest, MineItem, MineStatus } from "./contract.js";
+import type { CpuView, ExplainReport, LocalModelReadiness, PlacementBrief, PlacementSummary, Result, SettingsFormView, SettingView, ObserverView, RpcMethods, RequestOutcome, UseOutcome, StatusView, GateOutcome, HostSettings, Lease, AuditEvent, ReleaseOutcome, SlotRequest, MineItem, MineStatus } from "./contract.js";
 import { dockerHostLine, LOCAL_OVERRIDE_REASONS, openSlots, overText, presenceText, SETUP_STEPS, isSetupError, WRAPPER_REASONS } from "./contract.js";
 import { plural } from "./lib/plural.js";
 import { duration } from "./lib/duration.js";
@@ -89,6 +89,22 @@ const leaseLine = (lease: Lease) => `${lease.id} ${lease.pool}${lease.device ? `
 export const placementLine = (summary: PlacementSummary, name: (hostId: string) => string, label = "heavy 24h") => summary.total === 0 ? `${label} · no heavy runs` : [label,
   ...Object.entries(summary.hosts).sort((a, b) => b[1] - a[1]).map(([host, n]) => `${name(host)} ${n} (${Math.round(n / summary.total * 100)}%)`),
   `reasons: ${Object.entries(summary.reasons).sort((a, b) => b[1]! - a[1]!).map(([reason, n]) => `${reason} ${n}`).join(", ")}`, `avoidable ${summary.avoidable}`].join(" · ");
+const iso = (at: number) => new Date(at).toISOString();
+const slotMinutes = (ms: number) => (ms / 60_000).toFixed(2);
+export function explainLines(report: ExplainReport): string[] {
+  const at = (value?: number) => value === undefined ? "unknown" : iso(value);
+  return [`${report.useId} · ${plural(report.total ?? report.attempts.length, "attempt")}${report.truncated ? ` · truncated, ${report.attempts.length} shown` : ""} · searched ${at(report.searched.from)}..${at(report.searched.to)}`,
+    ...report.attempts.map(a => `${a.useId}${a.retryOf ? ` (retry of ${a.retryOf})` : ""} · ${a.placement ?? "placement unknown"} on ${a.host ?? "unknown machine"} (${a.reason ?? "reason unknown"}) · ${at(a.start)} → ${at(a.end)} · ${a.outcome === "unknown" ? "result unknown" : a.outcome}${a.setupStep ? ` at ${a.setupStep}` : ""}${a.setupError ? ` (${a.setupError})` : ""}${a.issues ? ` · issues: ${a.issues.join(", ")}` : ""}`)];
+}
+export function placementBriefLines(brief: PlacementBrief): string[] {
+  const { local, unknownProject: unknown } = brief;
+  const name = (host: string) => host === brief.localHostId ? `This Mac (${host})` : host;
+  return [`heavy${brief.project ? ` project ${brief.project}` : ""} ${iso(brief.since)}..${iso(brief.until)} · ${plural(brief.total, "run")}`,
+    ...Object.entries(brief.hosts).sort((a, b) => b[1].runs - a[1].runs).map(([host, h]) => `${name(host)} · ${plural(h.runs, "run")} · ${slotMinutes(h.slotMs)} slot-minutes, ${slotMinutes(h.avoidableSlotMs)} avoidable`),
+    `Avoidable share of this Mac's runs: ${local.share !== null ? `${local.avoidable} of ${local.runs} (${(local.share * 100).toFixed(1)}%)` : local.why === "not-measured" ? "not measured" : "no local runs"}`,
+    `Measured intervals: ${brief.measuredIntervals} · runs without a time measure: ${brief.unmeasuredStarts}`,
+    ...(unknown ? [`Unknown project, not counted above: ${unknown.runs} runs, ${slotMinutes(unknown.slotMs)} slot-minutes, ${unknown.unmeasuredStarts} unmeasured starts`] : [])];
+}
 /** e.g. `queued req-1 · heavy · this Mac · 2 of 5 · 4/4 held · waited 3m · reason unknown`. */
 function mineLine(item: MineItem) {
   const iso = (at: number) => new Date(at).toISOString();
@@ -188,11 +204,12 @@ function humanOutput(method: string, data: unknown): string {
       const outcome = data as { kind?: string; token?: string; canStep?: boolean; reason?: string } | null;
       return !outcome ? "Done." : outcome.kind === "held" ? `held ${outcome.token} canStep ${outcome.canStep}` : outcome.kind === "refused" ? `refused: ${outcome.reason}` : outcome.kind ?? "Done.";
     }
+    case "explain": return explainLines(data as ExplainReport).join("\n");
+    case "placementBrief": return placementBriefLines(data as PlacementBrief).join("\n");
     case "placement": {
       const summary = data as PlacementSummary;
       const runs = placementLine(summary, host => host, `heavy${summary.project ? ` project ${summary.project.id}` : ""} ${new Date(summary.since).toISOString()}..${new Date(summary.until).toISOString()}`);
       const outsideCount = summary.reasons["outside-path"] ?? 0;
-      const minutes = (ms: number) => (ms / 60_000).toFixed(2);
       const detail = [
         ...(summary.avoidableByThread ?? []).slice(0, 10).map(row =>
           `  ${row.runs} avoidable · ${row.hostId} · ${row.threadId ?? "unknown thread"} · ${row.reason}`),
@@ -201,17 +218,17 @@ function humanOutput(method: string, data: unknown): string {
         ...(summary.outsidePaths ?? []).slice(0, 10).map(row =>
           `  ${row.runs} outside-path · ${row.hostId} · ${row.threadId ?? "unknown thread"} · ${row.trigger} · ${row.pathClass}`),
         ...(summary.time?.avoidableByThread ?? []).slice(0, 10).map(row =>
-          `  ${minutes(row.slotMs)} avoidable slot-minutes · ${row.hostId} · ${row.threadId ?? "unknown thread"} · ${row.reason}`),
+          `  ${slotMinutes(row.slotMs)} avoidable slot-minutes · ${row.hostId} · ${row.threadId ?? "unknown thread"} · ${row.reason}`),
       ];
       if ([summary.avoidableByThread, summary.outsidePaths, summary.time?.avoidableByThread].some(rows => (rows?.length ?? 0) > 10)) {
         detail.push("  More rows in --json.");
       }
       // Counts above are the project's only; what has no recorded project is shown apart, never added in.
-      const unknown = summary.project ? [`Unknown project, not counted above: ${summary.project.unknown.runs} runs, ${minutes(summary.project.unknown.slotMs)} measured slot-minutes, ${summary.project.unknown.unmeasuredStarts} unmeasured starts`] : [];
+      const unknown = summary.project ? [`Unknown project, not counted above: ${summary.project.unknown.runs} runs, ${slotMinutes(summary.project.unknown.slotMs)} measured slot-minutes, ${summary.project.unknown.unmeasuredStarts} unmeasured starts`] : [];
       detail.push(...inputTransportLines(summary, host => host));
       if (!summary.time) return [runs, ...detail, ...unknown].join("\n");
       const time = summary.time;
-      return `${[runs, ...detail].join("\n")}\nMeasured slot-minutes: ${minutes(time.slotMs)}, avoidable: ${minutes(time.avoidableSlotMs)} (${time.measuredIntervals} intervals, ${time.unmeasuredStarts} unmeasured starts)${unknown.map(row => `\n${row}`).join("")}`;
+      return `${[runs, ...detail].join("\n")}\nMeasured slot-minutes: ${slotMinutes(time.slotMs)}, avoidable: ${slotMinutes(time.avoidableSlotMs)} (${time.measuredIntervals} intervals, ${time.unmeasuredStarts} unmeasured starts)${unknown.map(row => `\n${row}`).join("")}`;
     }
     default: return "Done.";
   }
@@ -623,11 +640,14 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
       } }),
     orphans: cliCommand({ summary: "Orphan sweep report (read only)", options: { json, refresh: { type: "boolean", description: "Probe now" }, host: { type: "string", description: "Machine to probe" } }, async run(i, c) { const method = i.options.refresh ? "orphansRefresh" : "orphans"; return renderResult(method, await call(method, i.options.refresh && i.options.host ? { hostId: i.options.host } : {}, c, false), !!i.options.json); } }),
     "window-check": cliCommand({ summary: "Check a machine before or during a window", options: { json, host: { type: "string", required: true, description: "Machine to probe" }, lease: { type: "string", description: "Your heavy lease to exclude" } }, async run(i, c) { return renderResult("windowCheck", await call("windowCheck", { hostId: i.options.host, ...(i.options.lease !== undefined ? { leaseId: i.options.lease } : {}) }, c, false), !!i.options.json); } }),
-    placement: cliCommand({ summary: "Count heavy runs per machine and placement reason in a window (default the last 24 h)", options: { json, since: { type: "string", description: "Duration (24h) or ISO UTC time" }, until: { type: "string", description: "ISO UTC time; default now" }, project: { type: "string", description: "Exact BB project ID: count only that project's runs and report runs of unknown project apart" } },
+    explain: cliCommand({ summary: "Why did a run go where it went and how did each attempt end: the remote use and its local retry from either ID, e.g. `bb slots explain use-123` (read only, journal of 14 days)", options: { json },
+      positionals: [{ name: "useId", description: "Use ID, e.g. use-123", required: true }],
+      async run(i, c) { return renderResult("explain", await call("explain", { useId: i.positionals.useId }, c, false), !!i.options.json); } }),
+    placement: cliCommand({ summary: "Count heavy runs per machine and placement reason in a window (default the last 24 h); --summary gives runs, slot time and this Mac's avoidable share per machine", options: { json, summary: { type: "boolean", description: "Only per machine: runs, slot time (avoidable apart) and this Mac's avoidable share of runs, e.g. `bb slots placement --summary --since 168h`" }, since: { type: "string", description: "Duration (24h) or ISO UTC time" }, until: { type: "string", description: "ISO UTC time; default now" }, project: { type: "string", description: "Exact BB project ID: count only that project's runs and report runs of unknown project apart" } },
       async run(i, c) {
         const now = Date.now(), until = i.options.until ? Date.parse(i.options.until) : undefined;
         if (until !== undefined && (!/^\d{4}-\d\d-\d\dT/.test(i.options.until!) || !Number.isFinite(until))) return renderResult("placement", { ok: false, error: { code: "invalid-input", message: "until must be an ISO UTC time, e.g. 2026-12-01T21:00:00Z" } }, !!i.options.json);
-        return renderResult("placement", await call("placement", { since: parseSince(i.options.since ?? "24h", now), ...(until !== undefined ? { until } : {}), ...(i.options.project !== undefined ? { projectId: i.options.project } : {}) }, c, false), !!i.options.json);
+        return renderResult(i.options.summary ? "placementBrief" : "placement", await call("placement", { since: parseSince(i.options.since ?? "24h", now), ...(until !== undefined ? { until } : {}), ...(i.options.project !== undefined ? { projectId: i.options.project } : {}), ...(i.options.summary ? { summary: true } : {}) }, c, false), !!i.options.json);
       } }),
     cpu: cliCommand({ summary: "Per-minute whole-machine CPU use of this Mac and the machines in remoteHosts (read only, kept 7 days); --summary gives the share of valid records and the count per flag",
       options: { json, host: { type: "string", description: "One machine id; default every machine" }, since: { type: "string", description: "Duration (1h) or ISO UTC time; default 1h" }, until: { type: "string", description: "ISO UTC time; default now" },

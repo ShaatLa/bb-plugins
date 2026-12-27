@@ -98,6 +98,8 @@ bb slots grant <request>
 bb slots capacity --pool heavy 4
 bb slots log --since 2h --limit 100 --json
 bb slots placement --since 2026-12-01T09:00:00Z --until 2026-12-01T21:00:00Z [--project proj_example] [--json]
+bb slots placement --summary --since 168h [--project proj_example] [--json]
+bb slots explain use-123 [--json]
 bb slots cpu [--host host_example] [--since 1h] [--until <iso>] [--summary] [--json]   # per-minute whole-machine CPU, see "CPU series of each machine"
 bb slots mirror recover --host host_example (--key <key> | --worktree [<path>]) [--dry-run] [--json]   # save files left only in a work mirror, see "Recovering an unreturned mirror"
 bb slots mirror recover --host host_example --dry-run   # list the old unreturned markers on that machine and which block runs
@@ -265,11 +267,30 @@ show `placement`, `placeReason` and `preferHost`; uses keep their own reason.
 `status` adds `placementDay` for the last 24 hours (`total`, `hosts`, `reasons`,
 `byHost`, `avoidable`, `avoidableByHost`), and `bb slots placement` counts any
 window from the audit files. To compute this Mac's share of avoidable heavy
-runs, first check that `bb slots placement --json` includes the
-`avoidableByHost` map. If it is absent, the measurement is unavailable.
-With the map present, take `localHostId` from `bb slots status --json` and
-divide `avoidableByHost[localHostId] ?? 0` by `hosts[localHostId] ?? 0`.
-A zero denominator means there were no runs to measure.
+runs, use `bb slots placement --summary` (below).
+
+**Summary per machine.** `bb slots placement --summary --since 168h` (RPC
+`placement` with `summary: true`) answers in one call where the heavy work of a
+window ran and how much of it could have left this Mac. It takes the same
+`--since`, `--until` and `--project` as the full report and uses the same counts
+and slot time, without the session and path lists:
+
+```json
+{"since":0,"until":1,"localHostId":"host_local","total":10,
+ "hosts":{"host_local":{"runs":4,"slotMs":240000,"avoidableSlotMs":60000},
+          "host_other":{"runs":6,"slotMs":360000,"avoidableSlotMs":0}},
+ "local":{"avoidable":1,"runs":4,"share":0.25},
+ "measuredIntervals":10,"unmeasuredStarts":0}
+```
+
+`runs` counts runs; `slotMs` is measured slot time, and `measuredIntervals` and
+`unmeasuredStarts` say how much of the window was measured. `local.share` is
+`avoidableByHost[localHostId] / hosts[localHostId]` of the full report: `0.25`
+is 1 of 4 local runs. It is `null` with `local.why` `no-local-runs` when this Mac
+ran nothing in the window, or `not-measured` when the report has no avoidable
+counts. With `--project` the answer adds `project` and `unknownProject` (`runs`,
+`slotMs`, `unmeasuredStarts` with no recorded project), which are not in the
+project's numbers. The text output shows minutes; `--json` keeps milliseconds.
 
 **One project.** `bb slots placement --project proj_example` (RPC `placement` with
 `projectId`) takes an exact BB project ID, never a name or a board key; an ID BB does
@@ -338,9 +359,32 @@ stderr text:
 The field is absent when the phase is unknown: events recorded before it
 existed, a marker in the old form, a cancelled wrapper, an unexplained loss of
 the terminal, and any outcome other than `setup-failed`. The local retry has its
-own `place` and `place-end` events and a `retryOf` naming the remote use. To
-see why a retry happened, find the remote use ID in `retryOf` of the retry's
-`place` event, then read that use's `place-end` in `bb slots log --json`.
+own `place` and `place-end` events and a `retryOf` naming the remote use.
+
+**Why did this run go there, and how did it end?** `bb slots explain use-123`
+(RPC `explain` with `useId`, read only, CLI only) takes the ID of either
+attempt and returns both, oldest first: each with `useId`, `host`, `placement`,
+`reason`, `start`, `end`, `outcome`, `setupStep`, `setupError` and `retryOf`.
+A remote setup failure stays visible next to the local retry that succeeded:
+
+```
+use-124 · 2 attempts · searched 2026-12-13T00:00:00.000Z..2026-12-27T09:00:00.000Z
+use-123 · remote on host_other (preferred) · 2026-12-26T23:58:00.000Z → 2026-12-26T23:59:00.000Z · setup-failed at upload (transfer-timeout)
+use-124 (retry of use-123) · local on host_local (setup-failed) · 2026-12-26T23:59:01.000Z → 2026-12-27T00:01:00.000Z · exit:0
+```
+
+Records are joined only by an exact `useId` and `retryOf`, never by lease,
+command, thread or time, so parallel uses of one lease stay apart. The whole
+retained journal is searched (`searched` gives its bounds); nothing is changed,
+started or queued. A value that is not recorded is omitted and `outcome` is
+`unknown`; an attempt's `issues` say why: `missing-start`, `no-end`,
+`no-outcome`, `conflict` (records of one use disagree; a disputed ending, also
+one naming another machine than the start, is `unknown`) and `missing-original` (the replaced use has no retained record). An
+unknown result does not mean the run hangs or that it should be repeated. At
+most 4 attempts are shown, with `total` and `truncated` when there are more.
+Errors are `invalid-input` (not a use ID), `not-found` (no place record of it in
+the retained journal) and `read-failed` (the journal could not be read). The
+answer carries no command, job, path or thread.
 
 The wrapper sends the code with `bb slots done <use> --outcome setup-failed
 --setup-step <code>`. The server accepts only a listed code together with that

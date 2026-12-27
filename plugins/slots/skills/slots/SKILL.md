@@ -68,11 +68,14 @@ with `bb slots log --json`. Accepted reasons are excluded from avoidable counts,
 minutes and alerts. Retained events without a recorded reason keep their
 original classification. Count accepted local reasons with
 `localReasonByHost[hostId][reason]` in `bb slots placement --json`.
-For this Mac's avoidable share, use
-`avoidableByHost[localHostId] / hosts[localHostId]` from `bb slots placement --json`
-with `localHostId` from status, a present `avoidableByHost` map and a nonzero denominator.
+For runs and slot time per machine and this Mac's avoidable share, one call:
+`bb slots placement --summary --since 168h` (add `--json`, `--project` or `--until`);
+`local.share` is `null` when nothing ran here or it was not measured.
+To see why a run went where it went and how it ended, including a remote failure and
+its local retry, run `bb slots explain use-123` with either attempt's use ID. An
+`unknown` result does not mean the run hangs or should be repeated.
 For one project, add `--project <bb-project-id>` (the exact BB project ID, not a name or
-board key): every figure then covers only that project, with the same formula taken from
+board key): every figure then covers only that project, with the same share taken from
 that report. `project.unknown` (`runs`, `slotMs`, `unmeasuredStarts`) counts runs with no
 recorded project in the same window; they are not in the project's numbers. A run keeps the
 project of its thread from when it was accepted, so older events stay unknown. For a full

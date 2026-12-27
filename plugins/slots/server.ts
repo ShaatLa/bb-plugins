@@ -1,5 +1,6 @@
 import { wrapperRefusal, type AcquireClient } from "./wrapper-version.js";
 import { placementTime } from "./placement-time.js";
+import { explainUse, placementBrief } from "./reports.js";
 import { dockerSample, dockerDesktopDescriptors, dockerHostView, evaluateDocker, dockerHealthModes, dockerHealthReasons, withObservation, DOCKER_HEALTH_INTERVAL, DOCKER_HEALTH_REMINDER, DOCKER_HEALTH_RETRY, type DockerHealth, type DockerHealthMode, type DockerSample, type DockerUnknownCode } from "./docker-health.js";
 import { slotsHostContract, type DockerProbe } from "./host-contract.js";
 import { randomInt } from "node:crypto";
@@ -10,7 +11,7 @@ import { registerRecoveryWait } from "./recovery-wait";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
-import { DISK_RECLAIM_RESULTS, DEFAULT_SETTINGS, LOCAL_OVERRIDE_REASONS, SETUP_STEPS, isSetupError, INPUT_CLEANUP_RETRY_MS, type InputRecord, type InputCleanupResult, type InputPendingCode, type DiskReclaimResult, visiblePlaceEvent, LOCAL_MODEL_MAX, SERVICE_MAX, POOLS, SLOTS_CHANGED, type AuditEvent, type ObserverDelivery, type ObserverEvent, OBSERVER_EVENTS, type Effect, type Settings, type State, type Input, type Result, type RpcMethods, type HostSettings, SETTING_KEYS, type SettingKey, type SettingValues, type SettingsFormView, type SettingView } from "./contract.js";
+import { DISK_RECLAIM_RESULTS, DEFAULT_SETTINGS, LOCAL_OVERRIDE_REASONS, SETUP_STEPS, isSetupError, INPUT_CLEANUP_RETRY_MS, type InputRecord, type InputCleanupResult, type InputPendingCode, type DiskReclaimResult, visiblePlaceEvent, USE_ID, LOCAL_MODEL_MAX, SERVICE_MAX, POOLS, SLOTS_CHANGED, type AuditEvent, type ObserverDelivery, type ObserverEvent, OBSERVER_EVENTS, type Effect, type Settings, type State, type Input, type Result, type RpcMethods, type HostSettings, SETTING_KEYS, type SettingKey, type SettingValues, type SettingsFormView, type SettingView } from "./contract.js";
 import { apply, inputTransportSummary, mineStatus, capacityFor, deviceList, localModelReadiness, initialState, placementSummary, portCandidates, statusSnapshot, validateSettings, settingsFor, observerRecipient, voidedRuns, diskMinBytes, REMOTE_READING_MS } from "./core/index.js";
 import { decidePresence, presenceHostContract, type Presence, type RawPresence } from "./presence.js";
 import { placeKey, DiskStore, metrics, diskFreeBytes, probePort } from "./runtime.js";
@@ -643,6 +644,21 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       return { ok: true, data: { since, until, sampling: cpuSamplingOn() ? "on" : "off", hosts } };
     } catch (error) { return invalid(String(error)); }
   }
+  /** Read outside the queue and before initialization: it needs no state, so it answers on a cold start and changes nothing. */
+  async function explainView(raw: unknown): Promise<Result<unknown>> {
+    const parsed = inputs.explain.safeParse(raw);
+    if (!parsed.success || !USE_ID.test(parsed.data.useId)) return invalid("Pass one use ID, `use-` and digits, e.g. `bb slots explain use-123`");
+    const { useId } = parsed.data, now = runtime.now();
+    let journal: Awaited<ReturnType<DiskStore["trace"]>>;
+    try { journal = await store.trace(now); }
+    catch (error) {
+      bb.log.warn(`Slots explain could not read the journal: ${String(error)}`);
+      return { ok: false, error: { code: "read-failed", message: "The Slots journal could not be read; see `bb plugin logs slots`" } };
+    }
+    const report = explainUse(journal.events, useId, { now, from: journal.from });
+    if (!report.attempts.length) return { ok: false, error: { code: "not-found", message: `No place record of ${useId} ${journal.from === undefined ? "in an empty journal" : `from ${new Date(journal.from).toISOString()} to ${new Date(now).toISOString()}`}; the journal keeps 14 days` } };
+    return { ok: true, data: report };
+  }
   /** `hosts`: the machines a thread may be on; default the saved ones, a write passes the list it is about to save. */
   async function localThread(threadId: string, hosts: readonly string[] = Object.keys(settings.hosts)) {
     const thread = await checkThread(threadId);
@@ -788,6 +804,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   const invoke: Invoke = async (method, raw, defaultHost = false, client, signal, caller) => {
     if (method === "status" && (raw as { mine?: unknown } | null | undefined)?.mine === true) return mineRequest(raw, caller);
     if (method === "cpu") return cpuView(raw);
+    if (method === "explain") return explainView(raw);
     if (method === "orphansRefresh" || method === "windowCheck") return refreshRequest(method, raw, signal, caller);
     if (method === "mirrorRecover") return mirrorRecoverRequest(raw, signal);
     const result = await serial<Result<unknown>>(async () => {
@@ -968,6 +985,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
         const { unknownProject, ...time } = placementTime(events, state.leases, since, until, now, p.projectId);
         const summary = placementSummary(events, since, until, voidedRuns(events), p.projectId);
         if (summary.project && unknownProject) Object.assign(summary.project.unknown, unknownProject);
+        if (p.summary) return { ok: true, data: placementBrief(summary, time, localHostId) };
         const carried = inputTransportSummary(await store.inputs(now), since, until, inputRecords, p.projectId, now);
         return { ok: true, data: { ...summary, time, ...(carried ? { inputTransport: carried } : {}) } };
       }
@@ -1099,12 +1117,12 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     log: "Read audit events (since, limit 1–1000). Read-only.",
     orphans: "Read the orphan-sweep report: per machine, processes left by finished slots-run uses (counters and at most 100 candidate rows). Report only; it never stops anything for you.",
     windowCheck: "Refresh and check one machine for an exclusive window. An optional leaseId excludes only your own heavy lease and its active uses. Returns blockers or a refusal; it does not stop processes.",
-    placement: "Count heavy runs per machine and placement reason in a window (since, until in ms; default the last 24 h; projectId limits it to one BB project and reports the runs with no recorded project separately). Read-only.",
+    placement: "Count heavy runs per machine and placement reason in a window (since, until in ms; default the last 24 h; projectId limits it to one BB project and reports the runs with no recorded project separately; summary: true returns only runs and slot time per machine and this Mac's avoidable share). Read-only.",
     clockRelease: "Manager only: release a machine's Docker clock hold (hostId, reason) after checking by hand that no clock step can still run there. Other agents must not call it.",
     config: "Read or change one setting: {operation:\"get\", key:\"loadMax\"} or {operation:\"set\", key:\"loadMax\", value:12}; unset resets to the machine default. Returns only that key. operation \"show\" without key lists all.",
     observer: "Show or change the manager (observer) thread and its event filter. Only the manager or owner changes it.",
   };
-  const agentMethods = (Object.keys(inputs) as (keyof RpcMethods)[]).filter(method => !["settingsRead", "settingsWrite", "devices", "clockBegin", "clockStep", "clockEnd", "clockConfirm", "localModelReadiness", "input", "runRegister", "runBind", "cpu", "mirrorRecover"].includes(method));
+  const agentMethods = (Object.keys(inputs) as (keyof RpcMethods)[]).filter(method => !["settingsRead", "settingsWrite", "devices", "clockBegin", "clockStep", "clockEnd", "clockConfirm", "localModelReadiness", "input", "runRegister", "runBind", "cpu", "mirrorRecover", "explain"].includes(method));
   for (const method of agentMethods) {
     if (method === "status") {
       // Its own adapter: a supplied threadId reaches the server unchanged, so asking for another thread is refused instead of overwritten.

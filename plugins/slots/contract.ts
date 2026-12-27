@@ -372,10 +372,39 @@ export interface StatusView extends StatusSnapshot {
   /** Latest orphan-sweep report per host: counters and at most 100 candidate rows each. */
   orphans?: OrphanReport;
 }
+/** A valid use ID; also the only form of `useId`/`retryOf` copied from the journal into a report. */
+export const USE_ID = /^use-\d{1,18}$/;
+export type ExplainIssue = "missing-start" | "no-end" | "no-outcome" | "conflict" | "missing-original";
+/** One recorded use of a run. A value that is unknown, disputed between records or outside its code set is omitted. */
+export interface ExplainAttempt {
+  useId: string; host?: string; placement?: "local" | "remote"; reason?: PlaceReason; start?: number; end?: number;
+  /** `exit:<n>`, `cancelled`, `setup-failed`, `docker-clock`, or `unknown` when none is recorded or the ending is disputed. */
+  outcome: string; setupStep?: SetupStep; setupError?: string; retryOf?: string; issues?: ExplainIssue[];
+}
+/** `bb slots explain`: the asked use, the use it replaced and the uses that replaced it, oldest first. */
+export interface ExplainReport {
+  useId: string; attempts: ExplainAttempt[];
+  /** Only when more attempts are linked than are shown. */
+  total?: number; truncated?: true;
+  /** `from` is the oldest journal day read, `to` the time of the answer. */
+  searched: { from?: number; to: number };
+}
+/** `bb slots placement --summary`: runs and measured slot time per machine, and this Mac's avoidable share of runs. */
+export interface PlacementBrief {
+  since: number; until: number; project?: string; localHostId: string; total: number;
+  hosts: Record<string, { runs: number; slotMs: number; avoidableSlotMs: number }>;
+  /** `avoidable` of this Mac's `runs`; `share` is null when `why` says it cannot be computed. */
+  local: { avoidable?: number; runs: number; share: number | null; why?: "not-measured" | "no-local-runs" };
+  measuredIntervals: number; unmeasuredStarts: number;
+  /** Only with a project filter: what has no recorded project, not counted above. */
+  unknownProject?: { runs: number; slotMs: number; unmeasuredStarts: number };
+}
 export interface SlotsError {
   code: "invalid-input" | "not-found" | "forbidden" | "capacity" | "gate-closed" | "port-in-use" | "transferred" | "in-use"
     /** `bb slots mirror recover` only: the machine runs an older Slots, did not answer in time, or could not be reached. */
-    | "unknown_method" | "timeout" | "unreachable";
+    | "unknown_method" | "timeout" | "unreachable"
+    /** `bb slots explain` only: the journal exists but could not be read. */
+    | "read-failed";
   message: string; readings?: GateReadings;
 }
 export type Result<T> = { ok: true; data: T; warning?: string } | { ok: false; error: SlotsError };
@@ -485,7 +514,9 @@ export interface RpcMethods {
   setCapacity: { input: SetCapacityParams; output: Result<{ capacity: number }> };
   log: { input: LogParams; output: Result<{ events: AuditEvent[] }> };
   devices: { input: DevicesParams; output: Result<{ devices: DeviceInfo[] }> };
-  placement: { input: { since?: number; until?: number; projectId?: string }; output: Result<PlacementSummary> };
+  placement: { input: { since?: number; until?: number; projectId?: string; summary?: boolean }; output: Result<PlacementSummary | PlacementBrief> };
+  /** Read-only and CLI only (`bb slots explain`), not an agent tool. */
+  explain: { input: { useId: string }; output: Result<ExplainReport> };
   clockBegin: { input: { threadId: string; useId: string }; output: Result<ClockBeginOutcome> };
   clockStep: { input: { threadId: string; useId: string; profile: string; machineId: string }; output: Result<{ kind: "stepping" } | { kind: "refused"; reason: string }> };
   clockEnd: { input: ClockEndParams; output: Result<null> };

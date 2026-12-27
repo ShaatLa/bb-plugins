@@ -107,12 +107,17 @@ export class DiskStore {
   }
   async prune(now: number): Promise<string[]> {
     await mkdir(this.dir, { recursive: true });
-    const files: string[] = [];
+    const { kept, expired } = await this.days(now);
+    for (const name of expired) await unlink(join(this.dir, name));
+    return kept;
+  }
+  /** The day files, oldest first, split by the retention rule. */
+  private async days(now: number): Promise<{ kept: string[]; expired: string[] }> {
+    const kept: string[] = [], expired: string[] = [];
     for (const name of (await readdir(this.dir)).filter(n => /^\d{4}-\d\d-\d\d\.jsonl$/.test(n)).sort()) {
-      if (Date.parse(name.slice(0, 10)) + 86400000 < now - 14 * 86400000) await unlink(join(this.dir, name));
-      else files.push(name);
+      (Date.parse(name.slice(0, 10)) + 86400000 < now - 14 * 86400000 ? expired : kept).push(name);
     }
-    return files;
+    return { kept, expired };
   }
   async logs(since: number, limit: number, now: number, hostId?: string): Promise<AuditEvent[]> {
     const result: AuditEvent[] = [];
@@ -124,13 +129,26 @@ export class DiskStore {
     return result;
   }
   /** Placement records oldest first; copies replayed after a crash are read once. */
-  async places(now: number, withEnds = false): Promise<AuditEvent[]> {
+  async places(now: number, withEnds = false, keyOf: (event: AuditEvent) => string = placeKey, files?: string[]): Promise<AuditEvent[]> {
     const result: AuditEvent[] = [], seen = new Set<string>();
-    for await (const event of this.events(now, withEnds ? '"type":"place' : '"type":"place"')) {
-      const key = placeKey(event);
+    for await (const event of this.events(now, withEnds ? '"type":"place' : '"type":"place"', files)) {
+      const key = keyOf(event);
       if ((event.type === "place" || (withEnds && event.type === "place-end")) && !seen.has(key)) { seen.add(key); result.push(event); }
     }
     return result;
+  }
+  /**
+   * The `place` and `place-end` records for `bb slots explain`, a read that changes nothing: expired day files are skipped,
+   * not removed. Only records equal in every field are one, so two that disagree both reach the reader. `from` is the oldest day read.
+   */
+  async trace(now: number): Promise<{ from?: number; events: AuditEvent[] }> {
+    const { kept } = await this.days(now).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { kept: [] as string[] };
+      throw error;
+    });
+    // A replay from the state outbox may write the same record with its fields in another order.
+    const events = await this.places(now, true, event => JSON.stringify(Object.entries(event).sort(([a], [b]) => a.localeCompare(b))), kept);
+    return { ...(kept.length ? { from: Date.parse(kept[0].slice(0, 10)) } : {}), events };
   }
   /** Every retained `input` event, oldest first. */
   async inputs(now: number): Promise<AuditEvent[]> {
@@ -150,8 +168,8 @@ export class DiskStore {
     for await (const event of this.events(now, '"type":"clock-resync"')) if (event.type === "clock-resync") result.push(event);
     return result;
   }
-  private async *events(now: number, contains?: string): AsyncGenerator<AuditEvent> {
-    for (const name of await this.prune(now)) {
+  private async *events(now: number, contains?: string, files?: string[]): AsyncGenerator<AuditEvent> {
+    for (const name of files ?? await this.prune(now)) {
       const lines = createInterface({ input: createReadStream(join(this.dir, name)), crlfDelay: Infinity });
       for await (const line of lines) if (line && (!contains || line.includes(contains))) yield JSON.parse(line) as AuditEvent;
     }
