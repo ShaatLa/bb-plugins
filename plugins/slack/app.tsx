@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { definePluginApp, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -56,27 +56,61 @@ function Picker({
 }
 const hint = "text-xs leading-relaxed text-muted-foreground";
 const box = "rounded-lg border border-border bg-background px-4";
-type Edit = { add: boolean; channel: string; project: string };
-type Save = (input: { key: string; projectId: string; value: boolean | string; team?: string }) => Promise<unknown>;
 type Project = Page["projects"][number];
-const row =
-  "grid grid-cols-1 items-center gap-x-4 gap-y-1.5 border-t border-border py-3 @xl:grid-cols-[minmax(0,1fr)_240px]";
-const nested = "border-l-2 border-border pl-3";
+type Link = Page["links"][number];
+type Use = Pick<Link, "purpose" | "delay">;
+type Edit = Use & { add: boolean; channel: string; project: string };
+type Save = (
+  input: { key: string; projectId: string; value: boolean | string; team?: string } & Partial<Use>,
+) => Promise<unknown>;
+const frame = "mb-3.5 rounded-lg border border-border bg-muted/40 px-3.5 pb-3";
+const cap = "mb-1 flex items-center gap-2.5 border-b border-border py-2";
+const nested = "my-1 ml-5 border-l-2 border-border pl-3.5";
 const answerers = [
   { id: "session", name: "Separate session" },
   { id: "manager", name: "Project manager" },
 ];
+const purposes = [
+  { id: "discussion", name: "Discussion" },
+  { id: "alerts", name: "Alerts" },
+];
+const delays = [
+  { id: "5", name: "After 5 minutes" },
+  { id: "0", name: "Right away" },
+];
+const purposeHint = {
+  discussion: "Every message of a person goes to whoever answers.",
+  alerts:
+    "Messages of every bot in the channel are read as plain text. Each one gets an answer in its thread or is skipped.",
+};
+const delayHint = {
+  0: "The message is read as soon as it arrives.",
+  5: "The message is read as it is after 5 minutes. An alert resolved by then needs no reply.",
+};
+
+function Setting({ title, text, children }: { title: string; text?: string; children: ReactNode }) {
+  return (
+    <div className="grid grid-cols-1 items-center gap-x-4 gap-y-1 py-1.5 @xl:grid-cols-[minmax(0,1fr)_226px]">
+      <div className="min-w-0">
+        <h5 className="text-[13px] font-medium">{title}</h5>
+        {text && <p className={hint}>{text}</p>}
+      </div>
+      {children}
+    </div>
+  );
+}
 
 function Status({ project, loading }: { project: Project; loading: boolean }) {
   const navigate = useBbNavigate();
   const noRoles = !loading && !project.roles.length && !project.rolesProblem;
   const failed = !loading && !project.session && !!(project.rolesProblem || noRoles || project.problem);
+  const unchosen = !loading && !project.session && !failed && !project.sessionRole;
   return (
-    <div className={"flex items-baseline gap-2 border-t border-border py-2.5 " + hint}>
+    <div className={"flex items-baseline gap-2 py-2 " + hint}>
       <span
         className={
           "size-2 shrink-0 rounded-full bg-current " +
-          (failed ? "text-destructive" : project.session ? "text-success" : "")
+          (failed || unchosen ? "text-destructive" : project.session ? "text-success" : "")
         }
       />
       {loading ? (
@@ -102,6 +136,10 @@ function Status({ project, loading }: { project: Project; loading: boolean }) {
           <span className="text-destructive">Could not start: {project.rolesProblem || project.problem}</span> The
           project manager answers until a session starts.
         </div>
+      ) : unchosen ? (
+        <div>
+          <span className="text-destructive">No role is chosen.</span> Until then the project manager answers.
+        </div>
       ) : (
         <div>No session now. The next message starts one.</div>
       )}
@@ -111,30 +149,36 @@ function Status({ project, loading }: { project: Project; loading: boolean }) {
 
 function Answerer({
   project,
+  alerts,
   disabled,
   change,
   loading,
 }: {
   project: Project;
+  alerts: boolean;
   disabled: boolean;
   change: (key: string, value: string) => void;
   loading: boolean;
 }) {
-  const label = project.name + " · " + project.prefix;
   const session = project.answerer === "session";
   const names = (list: string[], chosen: string) =>
     [...new Set([...list, ...(chosen ? [chosen] : [])])].map((id) => ({ id, name: id }));
   return (
-    <>
-      <div className={row}>
-        <div className="min-w-0">
-          <h4 className="font-medium">{label}</h4>
-          <p className={hint}>
-            {session
-              ? "A separate session in this project does not wait for the manager."
-              : "The project manager answers in threads."}
-          </p>
-        </div>
+    <div role="group" aria-label={"Who answers for " + project.name} className={frame}>
+      <div className={cap}>
+        <h4 className="flex min-w-0 items-center gap-1.5 font-medium">
+          <Icon name="Folder" className="size-4 shrink-0 text-muted-foreground" />
+          <span className="truncate">{project.name + " · " + project.prefix}</span>
+        </h4>
+      </div>
+      <Setting
+        title="Answered by"
+        text={
+          session
+            ? "A separate session does not wait for the manager."
+            : "The project manager answers in threads." + (alerts ? " Every alert wakes it." : "")
+        }
+      >
         <Picker
           name={"Who answers for " + project.name}
           options={answerers}
@@ -142,16 +186,15 @@ function Answerer({
           disabled={disabled}
           change={(value) => change("answerer", value)}
         />
-      </div>
+      </Setting>
       {session && (
-        <>
-          <div className={row}>
-            <div className={nested}>
-              <h4 className="font-medium">Role</h4>
-              <p className={hint}>
-                Roles that {project.name} lets Slack start without a card. The role says what may be shared.
-              </p>
-            </div>
+        <div className={nested}>
+          <Setting
+            title="Role"
+            text={
+              "Roles that " + project.name + " lets Slack start without a card. The role says what may be shared."
+            }
+          >
             <Picker
               name={"Role for " + project.name}
               options={names(project.roles, project.sessionRole)}
@@ -159,12 +202,8 @@ function Answerer({
               disabled={disabled}
               change={(value) => change("sessionRole", value)}
             />
-          </div>
-          <div className={row}>
-            <div className={nested}>
-              <h4 className="font-medium">Model</h4>
-              <p className={hint}>A model tier from {project.name}'s Spawn Gate settings.</p>
-            </div>
+          </Setting>
+          <Setting title="Model" text={"A model tier from " + project.name + "'s Spawn Gate settings."}>
             <Picker
               name={"Model for " + project.name}
               options={names(project.tiers, project.sessionTier)}
@@ -172,11 +211,11 @@ function Answerer({
               disabled={disabled}
               change={(value) => change("sessionTier", value)}
             />
-          </div>
+          </Setting>
           <Status project={project} loading={loading} />
-        </>
+        </div>
       )}
-    </>
+    </div>
   );
 }
 export function SlackSettings({ page, refresh, save, loadingRoles = [] }: {
@@ -211,11 +250,11 @@ export function SlackSettings({ page, refresh, save, loadingRoles = [] }: {
     setError("");
     open(value);
   }
-  async function change(channel: string, projectId: string, value: boolean) {
+  async function change(channel: string, projectId: string, value: boolean, use?: Partial<Use>) {
     setBusy(true);
     setError("");
     try {
-      await save({ key: channel, projectId, value, team: page.team });
+      await save({ key: channel, projectId, value, team: page.team, ...use });
       open(undefined);
       refresh();
     } catch {
@@ -270,67 +309,86 @@ export function SlackSettings({ page, refresh, save, loadingRoles = [] }: {
         <div className="flex flex-wrap items-center justify-between gap-3 py-4">
           <div className="min-w-0 flex-1 basis-60">
             <h3 className="font-medium">Channel links</h3>
-            <p className={hint}>Questions are answered in threads. Only work requests create tasks.</p>
+            <p className={hint}>Questions and alerts are answered in threads. Only work requests create tasks.</p>
           </div>
           <Button
             size="sm"
             disabled={busy || !page.connected || !channels.length || !projects.length}
-            onClick={() => edit({ add: true, channel: channels[0].id, project: projects[0].id })}
+            onClick={() =>
+              edit({ add: true, channel: channels[0].id, project: projects[0].id, purpose: "discussion", delay: 5 })
+            }
           >
             <Icon name="Plus" />
             Link channel
           </Button>
         </div>
-        {page.links.length > 0 && (
-          <div className="hidden grid-cols-[1fr_1rem_32%_2rem] gap-3 border-t border-border pt-3 text-xs text-muted-foreground @xl:grid">
-            <span>Slack channel</span>
-            <span />
-            <span>Work Board project</span>
-          </div>
-        )}
         {page.links.map((l) => {
           const c = page.channels.find((a) => a.id === l.channel);
           const p = page.projects.find((a) => a.id === l.project);
+          const name = c?.name || l.channel;
           return (
-            <div
-              key={l.channel}
-              className="grid grid-cols-[minmax(0,1fr)_2rem] items-center gap-2 border-t border-border py-3 @xl:grid-cols-[minmax(0,1fr)_1rem_32%_2rem] @xl:gap-3"
-            >
-              <div className="min-w-0">
-                <div className="flex items-center gap-1.5 font-medium">
-                  <Icon name={c?.is_private ? "Lock" : "slack/channel"} className="size-4 text-muted-foreground" />
-                  <span className="truncate">{c?.name || l.channel}</span>
-                </div>
-                <div className={hint + " pl-5"}>
-                  {!c
-                    ? "Bot not in channel"
-                    : !p
-                      ? "Project unavailable"
-                      : p.name + (p.result ? " · Tasks require a result" : "")}
-                </div>
+            <div key={l.channel} role="group" aria-label={"Settings of " + name} className={frame}>
+              <div className={cap}>
+                <h4 className="flex min-w-0 items-center gap-1.5 font-medium">
+                  <Icon
+                    name={c?.is_private ? "Lock" : "slack/channel"}
+                    className="size-4 shrink-0 text-muted-foreground"
+                  />
+                  <span className="truncate">{name}</span>
+                </h4>
+                <span title="Unlink channel" className="ml-auto inline-flex">
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    className="size-8 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                    aria-label={"Unlink " + name}
+                    disabled={busy}
+                    onClick={() => edit({ ...l, add: false })}
+                  >
+                    <Icon name="Trash2" className="size-4" />
+                  </Button>
+                </span>
               </div>
-              <Icon name="ArrowRight" className="hidden size-4 text-muted-foreground @xl:block" />
-              <div className="col-span-2 row-start-2 min-w-0 @xl:col-span-1 @xl:row-start-auto">
+              <Setting
+                title="Work Board project"
+                text={
+                  !c ? "Bot not in channel" : !p ? "Project unavailable" : p.result ? "Tasks require a result." : ""
+                }
+              >
                 <Picker
-                  name={"Project for " + (c?.name || l.channel)}
+                  name={"Project for " + name}
                   options={projects}
                   value={l.project}
                   disabled={busy || !c}
                   change={(id) => void change(l.channel, id, true)}
                 />
-              </div>
-              <span title="Unlink channel" className="inline-flex">
-                <Button
-                  size="icon"
-                  variant="ghost"
-                  className="size-8 text-destructive hover:bg-destructive/10 hover:text-destructive"
-                  aria-label={"Unlink " + (c?.name || l.channel)}
-                  disabled={busy}
-                  onClick={() => edit({ add: false, channel: l.channel, project: l.project })}
-                >
-                  <Icon name="Trash2" className="size-4" />
-                </Button>
-              </span>
+              </Setting>
+              <Setting title="Used for" text={purposeHint[l.purpose]}>
+                <Picker
+                  name={"Used for " + name}
+                  options={purposes}
+                  value={l.purpose}
+                  disabled={busy || !c}
+                  change={(purpose) =>
+                    void change(l.channel, l.project, true, { purpose: purpose as Use["purpose"] })
+                  }
+                />
+              </Setting>
+              {l.purpose === "alerts" && (
+                <div className={nested}>
+                  <Setting title="Read alerts" text={delayHint[l.delay]}>
+                    <Picker
+                      name={"Read alerts in " + name}
+                      options={delays}
+                      value={String(l.delay)}
+                      disabled={busy || !c}
+                      change={(delay) =>
+                        void change(l.channel, l.project, true, { delay: Number(delay) as Use["delay"] })
+                      }
+                    />
+                  </Setting>
+                </div>
+              )}
             </div>
           );
         })}
@@ -358,12 +416,13 @@ export function SlackSettings({ page, refresh, save, loadingRoles = [] }: {
         <section className={box}>
           <div className="py-3.5">
             <h3 className="font-medium">Who answers</h3>
-            <p className={hint}>For every channel linked to the project.</p>
+            <p className={hint}>Set once per project, for every channel linked to it.</p>
           </div>
           {linked.map((p) => (
             <Answerer
               key={p.id}
               project={p}
+              alerts={page.links.some((l) => l.project === p.id && l.purpose === "alerts")}
               loading={loadingRoles.includes(p.id)}
               disabled={busy || !page.connected}
               change={(key, value) => void answer(p.id, key, value)}
@@ -423,12 +482,38 @@ export function SlackSettings({ page, refresh, save, loadingRoles = [] }: {
                     disabled={busy}
                     change={(project) => open({ ...dialog, project })}
                   />
-                  <p className={hint}>
-                    {selected?.result
-                      ? "The bot asks the author for the expected result before creating a task."
-                      : "Clear requests create tasks immediately."}
-                  </p>
+                  {dialog.purpose === "discussion" && (
+                    <p className={hint}>
+                      {selected?.result
+                        ? "The bot asks the author for the expected result before creating a task."
+                        : "Clear requests create tasks immediately."}
+                    </p>
+                  )}
                 </div>
+                <div className="space-y-1">
+                  <div className="text-sm font-medium">Used for</div>
+                  <Picker
+                    name="Used for"
+                    options={purposes}
+                    value={dialog.purpose}
+                    disabled={busy}
+                    change={(purpose) => open({ ...dialog, purpose: purpose as Use["purpose"] })}
+                  />
+                  <p className={hint}>{purposeHint[dialog.purpose]}</p>
+                </div>
+                {dialog.purpose === "alerts" && (
+                  <div className="space-y-1 border-l-2 border-border pl-3.5">
+                    <div className="text-sm font-medium">Read alerts</div>
+                    <Picker
+                      name="Read alerts"
+                      options={delays}
+                      value={String(dialog.delay)}
+                      disabled={busy}
+                      change={(delay) => open({ ...dialog, delay: Number(delay) as Use["delay"] })}
+                    />
+                    <p className={hint}>{delayHint[dialog.delay]}</p>
+                  </div>
+                )}
               </>
             )}
             {error && (
@@ -443,7 +528,14 @@ export function SlackSettings({ page, refresh, save, loadingRoles = [] }: {
               <Button
                 variant={dialog.add ? "default" : "destructive"}
                 disabled={busy}
-                onClick={() => void change(dialog.channel, dialog.project, dialog.add)}
+                onClick={() =>
+                  void change(
+                    dialog.channel,
+                    dialog.project,
+                    dialog.add,
+                    dialog.add ? { purpose: dialog.purpose, delay: dialog.delay } : undefined,
+                  )
+                }
               >
                 {dialog.add ? "Link channel" : "Unlink"}
               </Button>
@@ -489,30 +581,37 @@ function Settings() {
   if (!page) return <p>Loading Slack…</p>;
   const save: Save = async (input) => {
     const isAnswerer = input.key === "answerer" || input.key === "sessionRole" || input.key === "sessionTier";
-    if (!isAnswerer) return rpc.call("config.set", input);
+    const link = page.links.find((l) => l.channel === input.key);
+    // Linking and unlinking a channel wait for the server; a change of a shown setting does not.
+    if (!isAnswerer && !(link && input.value === true)) return rpc.call("config.set", input);
     const previous = page.projects.find((p) => p.id === input.projectId);
     saving.current = true;
     ++order.current;
-    if (input.key === "answerer" && input.value === "session" && previous?.answerer !== "session") {
-      setLoadingRoles((ids) => [...ids, input.projectId]);
-    }
-    setPage((p) => p && {
-      ...p,
-      projects: p.projects.map((project) =>
-        project.id === input.projectId ? { ...project, [input.key]: input.value } : project),
-    });
+    const startsSession = input.key === "answerer" && input.value === "session" && previous?.answerer !== "session";
+    if (startsSession) setLoadingRoles((ids) => [...ids, input.projectId]);
+    const show = (values: object) =>
+      setPage(
+        (p) =>
+          p &&
+          (isAnswerer
+            ? { ...p, projects: p.projects.map((x) => (x.id === input.projectId ? { ...x, ...values } : x)) }
+            : { ...p, links: p.links.map((x) => (x.channel === input.key ? { ...x, ...values } : x)) }),
+      );
+    show(
+      isAnswerer
+        ? { [input.key]: input.value }
+        : {
+            project: input.projectId,
+            ...(input.purpose ? { purpose: input.purpose } : {}),
+            ...(input.delay !== undefined ? { delay: input.delay } : {}),
+          },
+    );
     try {
       return await rpc.call("config.set", input);
     } catch (error) {
-      if (previous) setPage((p) => p && {
-        ...p,
-        projects: p.projects.map((project) => project.id === input.projectId
-          ? { ...project, [input.key]: previous[input.key as "answerer" | "sessionRole" | "sessionTier"] }
-          : project),
-      });
-      if (input.key === "answerer" && input.value === "session" && previous?.answerer !== "session") {
-        setLoadingRoles((ids) => ids.filter((id) => id !== input.projectId));
-      }
+      if (link) show(link);
+      else if (previous) show({ [input.key]: previous[input.key as "answerer" | "sessionRole" | "sessionTier"] });
+      if (startsSession) setLoadingRoles((ids) => ids.filter((id) => id !== input.projectId));
       throw error;
     } finally {
       saving.current = false;

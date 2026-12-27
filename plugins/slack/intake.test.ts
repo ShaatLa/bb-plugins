@@ -8,9 +8,9 @@ import type { Row } from "./store";
 it("sends all human text to the manager without assigning meaning in the plugin", async () => {
   const f = fixture();
   const texts = ["Спасибо!", "Где отчёт?", "Проверь выгрузку", "Sam, please review this", "👍", "Can you help"];
-  texts.forEach((text, i) => f.store.ingest(f.link, message(text, "11.00" + i), identity.bot));
+  texts.forEach((text, i) => f.store.ingest(f.link, message(text, "11.00" + i), identity));
   for (const text of ["token=example", "password: secret", "xapp-123456789012345"])
-    f.store.ingest(f.link, message(text, "12.0001"), identity.bot);
+    f.store.ingest(f.link, message(text, "12.0001"), identity);
   await f.drain();
   await f.dispatch();
   expect(f.send).toHaveBeenCalledOnce();
@@ -79,13 +79,13 @@ it("discovers an old thread on a later page, retries an interrupted gap, and ded
     { messages: [old, reply] },
   ];
   f.call.mockResolvedValueOnce(responses[0]).mockRejectedValueOnce(new Error());
-  await expect(recover(f.api, f.store, f.link, identity.bot, 12)).rejects.toThrow();
+  await expect(recover(f.api, f.store, f.link, identity, 12)).rejects.toThrow();
   expect(f.store.current(f.link.id)?.covered).toBe(10);
   for (const body of responses) f.call.mockResolvedValueOnce(body);
-  await recover(f.api, f.store, f.link, identity.bot, 12);
+  await recover(f.api, f.store, f.link, identity, 12);
   expect(f.call.mock.calls[2][1]).not.toHaveProperty("oldest");
   expect(f.store.all("SELECT * FROM inbox")).toHaveLength(1);
-  f.store.ingest(f.link, reply, identity.bot);
+  f.store.ingest(f.link, reply, identity);
   await f.selectTask();
   await f.drain();
   expect(f.store.card(f.link.id, old.ts)).toBeDefined();
@@ -96,7 +96,7 @@ it("requires the author, channel, thread and pending result before creating once
   const f = fixture();
   f.state.dod = "on";
   const m = message("Было бы хорошо добавить PDF");
-  f.store.ingest(f.link, m, identity.bot);
+  f.store.ingest(f.link, m, identity);
   await f.drain();
   await f.dispatch();
   const row = f.store.all<Row>("SELECT * FROM inbox")[0];
@@ -105,7 +105,7 @@ it("requires the author, channel, thread and pending result before creating once
   await f.drain();
   expect(f.store.card(f.link.id, m.ts)).toBeUndefined();
   const base = { team: { id: identity.team }, user: { id: "UONE" } };
-  const act = (body: object) => interact(f.api, f.store, identity.team, body, f.error);
+  const act = (body: object) => interact(f.api, f.store, identity, body, f.error);
   const button = {
     ...base,
     type: "block_actions",
@@ -140,7 +140,7 @@ it("requires the author, channel, thread and pending result before creating once
 });
 it("never delivers a job after changing its target", async () => {
   const f = fixture();
-  f.store.ingest(f.link, message("Fix this"), identity.bot);
+  f.store.ingest(f.link, message("Fix this"), identity);
   await f.selectTask();
   f.call.mockImplementationOnce(async () => {
     f.store.bind(identity.team, "CONE", "other");
@@ -152,7 +152,7 @@ it("never delivers a job after changing its target", async () => {
 
 it("resolves the default completion role and respects disabled and missing roles", async () => {
   const f = fixture();
-  f.store.ingest(f.link, message("Fix the export"), identity.bot);
+  f.store.ingest(f.link, message("Fix the export"), identity);
   await f.selectTask();
   await f.drain();
   f.task.status = "done";
@@ -171,7 +171,7 @@ it("creates at most one task when authors accept two offers in the same discussi
   const f = fixture();
   const first = await f.question("Improve the report");
   const second = { ...message("Include totals", "12.001"), user: "UTWO", thread_ts: first.root };
-  f.store.ingest(f.link, second, identity.bot);
+  f.store.ingest(f.link, second, identity);
   await f.drain();
   const { untrustedMessages: items } = JSON.parse(String(await f.tool(first.id)));
   for (const { id } of items) await f.decide(id, "offer");
@@ -187,10 +187,10 @@ it("creates at most one task when authors accept two offers in the same discussi
       trigger_id: "example",
       actions: [{ action_id: "task", value: id }],
     };
-    interact(f.api, f.store, identity.team, { ...click, user: { id: "UOTHER" } }, f.error);
+    interact(f.api, f.store, identity, { ...click, user: { id: "UOTHER" } }, f.error);
     expect(f.store.row(id)?.state).toBe("offer");
-    interact(f.api, f.store, identity.team, { ...click, user: { id: author } }, f.error);
-    interact(f.api, f.store, identity.team, { ...click, user: { id: author } }, f.error);
+    interact(f.api, f.store, identity, { ...click, user: { id: author } }, f.error);
+    interact(f.api, f.store, identity, { ...click, user: { id: author } }, f.error);
   }
   await f.drain();
   expect(f.rpc.mock.calls.filter(([r]) => r.method === "createTask")).toHaveLength(1);

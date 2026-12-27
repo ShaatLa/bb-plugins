@@ -8,7 +8,7 @@ it("keeps context private, accepts an explicit answer once and promotes a later 
   const f = fixture();
   const sentinel = "unshared-context";
   f.store.bind(identity.team, "CTWO", "second", 10);
-  f.store.ingest(f.store.find(identity.team, "CTWO")!, message(sentinel), identity.bot);
+  f.store.ingest(f.store.find(identity.team, "CTWO")!, message(sentinel), identity);
   const job = await f.question();
   expect(f.send).toHaveBeenCalledWith(expect.objectContaining({ threadId: f.state.manager, mode: "queue-if-active" }));
   // One visible line, the rules for the agent only, and no Slack text in either.
@@ -40,7 +40,7 @@ it("keeps context private, accepts an explicit answer once and promotes a later 
   expect(f.store.job(job.id)?.state).toBe("answered");
   expect(f.store.all("SELECT * FROM cards")).toHaveLength(0);
   for (const ts of ["12.001", "13.001"])
-    f.store.ingest(f.link, { ...message("Заведите задачу на экспорт", ts), thread_ts: job.root }, identity.bot);
+    f.store.ingest(f.link, { ...message("Заведите задачу на экспорт", ts), thread_ts: job.root }, identity);
   await f.drain();
   expect(f.store.all("SELECT * FROM cards")).toHaveLength(0);
   await f.selectTask();
@@ -63,7 +63,7 @@ it.each(["before fetch", "before delivery"])(
     await f.drain();
     expect(f.store.job(job.id)?.state).toBe(stage === "before fetch" ? "rerouted" : "failed");
     expect(JSON.stringify(f.call.mock.calls)).not.toContain("old answer");
-    f.store.ingest(f.link, { ...message("А в PDF можно?", "12.0"), thread_ts: job.root }, identity.bot);
+    f.store.ingest(f.link, { ...message("А в PDF можно?", "12.0"), thread_ts: job.root }, identity);
     await f.drain();
     await f.dispatch();
     expect(f.send).toHaveBeenLastCalledWith(expect.objectContaining({ threadId: "thr_new" }));
@@ -99,7 +99,7 @@ it.each(["completed", "archived", "deleted", "failed", "cancelled", "timeout", "
     expect(f.store.job(job.id)?.state).toBe(outcome === "cancelled" ? "cancelled" : "failed");
     f.store.fail(job.id);
     await f.tool(job.id, "too late");
-    f.store.ingest(f.link, { ...message("Создайте задачу на экспорт", "15.0"), thread_ts: job.root }, identity.bot);
+    f.store.ingest(f.link, { ...message("Создайте задачу на экспорт", "15.0"), thread_ts: job.root }, identity);
     f.state.manager = "thr_manager";
     await f.selectTask();
     await f.drain();
@@ -115,7 +115,7 @@ it.each(["completed", "archived", "deleted", "failed", "cancelled", "timeout", "
 it("serializes unanswered questions per manager, not all work in a thread", async () => {
   const f = fixture(),
     job = await f.question();
-  f.store.ingest(f.link, { ...message("Как скачать?", "14.0"), thread_ts: job.root }, identity.bot);
+  f.store.ingest(f.link, { ...message("Как скачать?", "14.0"), thread_ts: job.root }, identity);
   await f.drain();
   await f.dispatch();
   expect(f.send).toHaveBeenCalledOnce();
@@ -158,7 +158,7 @@ it("closes a pending reply if its manager disappears before delivery", async () 
 it("batches only at first fetch, isolates threads and leaves overflow for another turn", async () => {
   const f = fixture();
   const first = await f.question("first topic");
-  for (let i = 0; i < 8; i++) f.store.ingest(f.link, message("item " + i, "12.0000" + i), identity.bot);
+  for (let i = 0; i < 8; i++) f.store.ingest(f.link, message("item " + i, "12.0000" + i), identity);
   await f.drain();
   const batch = JSON.parse(String(await f.tool(first.id))).untrustedMessages;
   expect(batch).toHaveLength(8);
@@ -187,7 +187,7 @@ it("resumes a busy manager's queue after restart and gives the delivered batch i
   f.harness.sdk.stub("threads.send", async () => ({ ok: true, delivery: "queued", queuedMessage: entry }) as never);
   const job = await f.question();
   expect(job.entry).toBe("receipt");
-  f.store.ingest(f.link, { ...message("second", "12.0"), thread_ts: job.root }, identity.bot);
+  f.store.ingest(f.link, { ...message("second", "12.0"), thread_ts: job.root }, identity);
   await f.drain();
   f.store.run("UPDATE jobs SET deadline=0");
   let reopened!: Store, dispatch!: () => Promise<void>;
@@ -229,7 +229,7 @@ function busyManager() {
 
 it.each(["dispatch", "fetch"])("keeps a thread reply across the gap between dequeue and %s", async (signal) => {
   const f = busyManager();
-  f.store.ingest(f.link, { ...message("follow-up", "12.0"), thread_ts: "11.0" }, identity.bot);
+  f.store.ingest(f.link, { ...message("follow-up", "12.0"), thread_ts: "11.0" }, identity);
   await f.drain();
   await f.dispatch();
   const { id } = f.store.one<Job>("SELECT * FROM jobs")!;
@@ -299,8 +299,8 @@ it("honors an explicit cancellation during handoff without starting a turn", asy
 it("sends one failure notice per thread in a batch even after delivery", async () => {
   const f = fixture();
   const first = await f.question("<@UBOT> Help");
-  f.store.ingest(f.link, { ...message("<@UBOT> More", "12.0"), thread_ts: first.root }, identity.bot);
-  f.store.ingest(f.link, message("<@UBOT> Another topic", "13.0"), identity.bot);
+  f.store.ingest(f.link, { ...message("<@UBOT> More", "12.0"), thread_ts: first.root }, identity);
+  f.store.ingest(f.link, message("<@UBOT> Another topic", "13.0"), identity);
   await f.drain();
   const batch = JSON.parse(String(await f.tool(first.id))).untrustedMessages;
   for (const item of batch) {
@@ -335,7 +335,7 @@ it("revokes a stale queue receipt on manager rotation and ignores late cancellat
 it("reroutes only undecided items of a partially handled batch and preserves their source", async () => {
   const f = fixture(),
     first = await f.question("first");
-  for (const i of [1, 2]) f.store.ingest(f.link, message("other " + i, "12.0" + i), identity.bot);
+  for (const i of [1, 2]) f.store.ingest(f.link, message("other " + i, "12.0" + i), identity);
   await f.drain();
   const batch = JSON.parse(String(await f.tool(first.id))).untrustedMessages;
   await f.decide(batch[1].id, "skip");

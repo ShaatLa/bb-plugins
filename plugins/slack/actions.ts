@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { Slack } from "./slack";
+import type { Identity, Slack } from "./slack";
 import type { Row, Store } from "./store";
 import { credential } from "./routing";
 
@@ -46,13 +46,16 @@ const view = base.extend({
   }),
 });
 
-export function interact(api: Slack, store: Store, team: string, payload: unknown, failed: () => void) {
+export function interact(api: Slack, store: Store, self: Identity, payload: unknown, failed: () => void) {
+  const { team } = self;
   const parsed = z.discriminatedUnion("type", [button, view]).safeParse(payload);
   if (!parsed.success) return;
   const data = parsed.data;
   const row = store.row(data.type === "block_actions" ? data.actions[0].value : data.view.private_metadata);
   const link = row && store.current(row.link);
-  if (!row || !link || row.user !== data.user.id || data.team.id !== team || link.team !== team) return;
+  if (!row || !link || data.team.id !== team || link.team !== team) return;
+  // A discussion belongs to its author. An alert's author is a bot, so any person decides.
+  if (row.alert ? data.user.id === self.bot : row.user !== data.user.id) return;
   if (data.type === "view_submission") {
     if (row.state !== "result") return;
     const value = data.view.state.values.result.text.value?.trim().replace(/\s+/g, " ");

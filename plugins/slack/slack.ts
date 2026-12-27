@@ -8,7 +8,7 @@ export class SlackError extends Error {
     super("Slack API: " + code);
   }
 }
-export type Identity = { team: string; workspace: string; bot: string };
+export type Identity = { team: string; workspace: string; bot: string; botId: string };
 const channel = z.object({ id: channelId, name: z.string(), is_private: z.boolean().default(false) });
 export type Channel = z.infer<typeof channel>;
 const page = z.object({
@@ -67,7 +67,7 @@ export class Slack {
     const data = z
       .object({ team_id: z.string(), team: z.string(), user_id: z.string(), bot_id: z.string() })
       .parse(await this.call("auth.test"));
-    return { team: data.team_id, workspace: data.team, bot: data.user_id };
+    return { team: data.team_id, workspace: data.team, bot: data.user_id, botId: data.bot_id };
   }
   async *pages(method: string, input: Record<string, unknown>) {
     let cursor = "";
@@ -102,7 +102,7 @@ export class Slack {
 }
 
 // Scan parent metadata even before the link. A new reply need not have a recent parent.
-export async function recover(api: Slack, store: Store, link: Link, self: string, end = Date.now() / 1000) {
+export async function recover(api: Slack, store: Store, link: Link, self: Identity, end = Date.now() / 1000) {
   const oldest = Math.max(link.since, link.covered);
   if (end <= oldest) return;
   const bounds = { channel: link.channel, latest: end.toFixed(6), inclusive: true };
@@ -111,11 +111,14 @@ export async function recover(api: Slack, store: Store, link: Link, self: string
     if (ts > oldest && ts <= end) store.ingest(link, raw, self);
   };
   const pageMessages = z.object({ messages: z.array(z.unknown()) });
-  for await (const p of api.pages("conversations.history", bounds)) {
+  // An Alerts link reads no replies, so it needs no older parents either.
+  const history = link.purpose === "alerts" ? { ...bounds, oldest: oldest.toFixed(6) } : bounds;
+  for await (const p of api.pages("conversations.history", history)) {
     if (!store.current(link.id)) return;
     for (const raw of pageMessages.parse(p).messages) {
       const parent = root.parse(raw);
       ingest(raw);
+      if (store.current(link.id)?.purpose === "alerts") continue;
       if (!(parent.reply_count || parent.thread_ts === parent.ts) || Number(parent.latest_reply) <= oldest) continue;
       for await (const replies of api.pages("conversations.replies", {
         ...bounds,

@@ -1,8 +1,10 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { randomUUID } from "node:crypto";
-import { credential, humanMessage } from "./routing";
+import { botMessage, credential, humanMessage } from "./routing";
+import type { Identity } from "./slack";
 
-export type Link = { id: string; team: string; channel: string; project: string; since: number; covered: number };
+export type Use = { purpose: "discussion" | "alerts"; delay: 0 | 5 };
+export type Link = Use & { id: string; team: string; channel: string; project: string; since: number; covered: number };
 export type Row = {
   id: string;
   link: string;
@@ -10,7 +12,8 @@ export type Row = {
   ts: string;
   user: string;
   text: string;
-  state: "new" | "choice" | "offer" | "question" | "task" | "ignore" | "result" | "done";
+  state: "new" | "choice" | "offer" | "question" | "task" | "ignore" | "result" | "done" | "alert" | "deleted";
+  alert: number;
   result: string | null;
   reply: string | null;
 };
@@ -31,6 +34,7 @@ export type Job = {
     | "skipped"
     | "failed"
     | "cancelled"
+    | "unconfirmed"
     | "rerouted";
   source: string | null;
   leader: string | null;
@@ -46,7 +50,15 @@ export type Job = {
   posted: number | null;
 };
 export type Card = { id: string; key: string; root: string; link: string; done: number; source: string | null };
-export type Delivery = { id: string; link: string; root: string; kind: string; body: string; job: string | null };
+export type Delivery = {
+  id: string;
+  link: string;
+  root: string;
+  kind: string;
+  body: string;
+  job: string | null;
+  tried: number;
+};
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
 export class Store {
@@ -90,6 +102,12 @@ export class Store {
     `,
       "ALTER TABLE inbox ADD COLUMN reply TEXT",
       "ALTER TABLE cards ADD COLUMN source TEXT",
+      `
+      ALTER TABLE links ADD COLUMN purpose TEXT NOT NULL DEFAULT 'discussion';
+      ALTER TABLE links ADD COLUMN delay INTEGER NOT NULL DEFAULT 5;
+      ALTER TABLE inbox ADD COLUMN alert INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE outbox ADD COLUMN tried INTEGER NOT NULL DEFAULT 0;
+    `,
     ]);
   }
   run(sql: string, ...args: unknown[]) {
@@ -120,10 +138,20 @@ export class Store {
     return this.one<Link>("SELECT * FROM links WHERE team=? AND channel=?", team, channel);
   }
 
-  bind(team: string, channel: string, project: string | null, now = Date.now() / 1000) {
+  bind(team: string, channel: string, project: string | null, now = Date.now() / 1000, use: Partial<Use> = {}) {
     this.db.transaction(() => {
       const old = this.find(team, channel);
-      if (old?.project === project) return;
+      // An omitted setting keeps the stored one, also when the channel moves to another project.
+      const purpose = use.purpose ?? old?.purpose ?? "discussion",
+        delay = use.delay ?? old?.delay ?? 5;
+      if (old && old.project === project) {
+        if (purpose !== old.purpose) {
+          if (old.purpose === "alerts") this.dropAlerts(old.id);
+          this.run("UPDATE links SET since=? WHERE id=?", now, old.id);
+        }
+        this.run("UPDATE links SET purpose=?,delay=? WHERE id=?", purpose, delay, old.id);
+        return;
+      }
       if (old) {
         this.run("DELETE FROM links WHERE id=?", old.id);
         for (const table of ["inbox", "cards", "outbox"]) this.run("DELETE FROM " + table + " WHERE link=?", old.id);
@@ -132,21 +160,51 @@ export class Store {
           old.id,
         );
       }
-      if (project) this.run("INSERT INTO links VALUES (?,?,?,?,?,?)", randomUUID(), team, channel, project, now, now);
+      if (project)
+        this.run(
+          "INSERT INTO links(id,team,channel,project,since,covered,purpose,delay) VALUES (?,?,?,?,?,?,?,?)",
+          randomUUID(),
+          team,
+          channel,
+          project,
+          now,
+          now,
+          purpose,
+          delay,
+        );
     })();
   }
-  ingest(link: Link, raw: unknown, self: string) {
-    const m = humanMessage(raw, self);
-    if (!m || Number(m.ts) <= link.since || !this.current(link.id) || credential(m.text)) return;
+  /** A channel that stops being Alerts reads, sends and posts nothing more of them, without a notice. */
+  private dropAlerts(link: string) {
+    const alerts = `link=? AND state IN ('waiting','queued','sent','read','posting')
+      AND coalesce(source,id) IN (SELECT id FROM inbox WHERE alert=1)`;
+    this.run("UPDATE inbox SET state='done' WHERE link=? AND state='alert'", link);
+    this.run(`DELETE FROM outbox WHERE job IN (SELECT id FROM jobs WHERE ${alerts})`, link);
+    this.run(`UPDATE jobs SET state='cancelled' WHERE ${alerts}`, link);
+  }
+  ingest(link: Link, raw: unknown, self: Identity) {
+    // The purpose may have changed since the caller read the link.
+    const current = this.current(link.id);
+    if (!current) return;
+    const alert = current.purpose === "alerts";
+    // An alert is redacted instead of dropped: a lost one would be invisible.
+    const m = alert ? botMessage(raw, self) : humanMessage(raw, self.bot);
+    if (!m || Number(m.ts) <= current.since || (!alert && credential(m.text))) return;
     this.run(
-      "INSERT OR IGNORE INTO inbox(id,link,root,ts,user,text,state) VALUES (?,?,?,?,?,?,'new')",
+      "INSERT OR IGNORE INTO inbox(id,link,root,ts,user,text,state,alert) VALUES (?,?,?,?,?,?,?,?)",
       randomUUID(),
-      link.id,
+      current.id,
       m.root,
       m.ts,
       m.user,
       m.text,
+      alert ? "alert" : "new",
+      +alert,
     );
+  }
+  /** Whether the job handles an alert. */
+  alert(job: { id: string; source: string | null }) {
+    return !!this.one<{ alert: number }>("SELECT alert FROM inbox WHERE id=?", job.source ?? job.id)?.alert;
   }
   row(id: string) {
     return this.one<Row>("SELECT * FROM inbox WHERE id=?", id);
@@ -182,7 +240,7 @@ export class Store {
       unfurl_media: false,
     });
     this.run(
-      "INSERT OR IGNORE INTO outbox VALUES (?,?,?,?,?,?)",
+      "INSERT OR IGNORE INTO outbox(id,link,root,kind,body,job) VALUES (?,?,?,?,?,?)",
       randomUUID(),
       item.link,
       item.root,
@@ -214,7 +272,8 @@ export class Store {
       const job = this.job(id);
       if (!job) return;
       const state = cancelled ? "cancelled" : "failed";
-      const notify = job.notify || job.state === "posting";
+      // An alert's failure is never announced in its thread.
+      const notify = !this.alert(job) && (job.notify || job.state === "posting");
       if (
         !this.run(
           "UPDATE jobs SET state=?, notify=? WHERE id=? AND state IN ('waiting','queued','sent','read','posting')",

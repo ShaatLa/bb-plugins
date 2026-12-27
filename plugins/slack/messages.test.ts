@@ -25,7 +25,7 @@ function setup() {
 it("follows a request from waiting to the answer and reports each change", async () => {
   const f = setup();
   const { id } = await f.question("Is a &lt; b?");
-  f.store.ingest(f.link, message("second", "12.000001"), identity.bot);
+  f.store.ingest(f.link, message("second", "12.000001"), identity);
   await f.drain();
   expect(await f.get(id)).toEqual({
     waiting: 1,
@@ -63,7 +63,7 @@ it("follows a request from waiting to the answer and reports each change", async
 
 it("names the card only once the offered task is created", async () => {
   const f = setup();
-  f.store.ingest(f.link, message("Add an export"), identity.bot);
+  f.store.ingest(f.link, message("Add an export"), identity);
   const job = await f.selectTask();
   expect(await f.get(job.id)).toMatchObject({ messages: [{ outcome: "offered", card: null, reply: null }] });
   await f.drain();
@@ -84,7 +84,7 @@ it("follows a rerouted message and leaves the author empty without the scope", a
 it("marks only the accepted offer of a thread as created", async () => {
   const f = setup();
   const { id, root } = await f.question("Add an export");
-  f.store.ingest(f.link, { ...message("Add an import", "12.000001"), thread_ts: root }, identity.bot);
+  f.store.ingest(f.link, { ...message("Add an import", "12.000001"), thread_ts: root }, identity);
   await f.drain();
   const [, second] = JSON.parse(String(await f.tool(id))).untrustedMessages;
   await f.decide(id, "offer");
@@ -93,7 +93,7 @@ it("marks only the accepted offer of a thread as created", async () => {
   interact(
     f.api,
     f.store,
-    identity.team,
+    identity,
     {
       type: "block_actions",
       team: { id: identity.team },
@@ -141,7 +141,7 @@ it("reads an earlier lone reply from the thread, whatever it says", async () => 
 it("leaves earlier replies empty when the thread cannot tell them apart", async () => {
   const f = setup();
   const { id, root } = await f.question("first");
-  f.store.ingest(f.link, { ...message("second", "12.000001"), thread_ts: root }, identity.bot);
+  f.store.ingest(f.link, { ...message("second", "12.000001"), thread_ts: root }, identity);
   await f.drain();
   const [, second] = JSON.parse(String(await f.tool(id))).untrustedMessages;
   await f.tool(second.id, "for the second");
@@ -158,7 +158,7 @@ it("leaves earlier replies empty when the thread cannot tell them apart", async 
 it("matches earlier replies of one thread by their delivery time", async () => {
   const f = setup();
   const { id, root } = await f.question("first");
-  f.store.ingest(f.link, { ...message("second", "12.000001"), thread_ts: root }, identity.bot);
+  f.store.ingest(f.link, { ...message("second", "12.000001"), thread_ts: root }, identity);
   await f.drain();
   const [, second] = JSON.parse(String(await f.tool(id))).untrustedMessages;
   await f.tool(id, "for the first");

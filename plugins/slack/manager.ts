@@ -15,9 +15,19 @@ const toolInput = z
   .object({
     action: z.enum(["fetch", "answer", "skip", "offer", "handover"]),
     id: z.string().uuid().describe("Batch id for fetch, individual message id for a decision."),
-    text: z.string().trim().min(1).max(3000).optional().describe("Public text, only for answer."),
+    text: z
+      .string()
+      .trim()
+      .min(1)
+      .max(3000)
+      .optional()
+      .describe("Public text: for answer, and for the assessment on an alert's offer."),
   })
   .strict();
+const alertRules =
+  "An alert item is a bot's message: answer with one short assessment, or skip it when it is resolved, " +
+  "repeated or not this project's (your role says which services are). " +
+  "If it needs work, use offer with your assessment as text.";
 // The one line people see in the queue and the chat.
 const line = (id: string) => marker(id) + " New Slack message.";
 const rules = (session: boolean) =>
@@ -78,6 +88,7 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
   }
 
   // Claim the burst at fetch time, including messages received while this turn was queued.
+  // A batch holds only alerts or only discussion messages: they are answered by different rules.
   const claimBatch = store.db.transaction((job: Job) => {
     if (job.state !== "read") {
       const deadline = job.state === "queued" ? Date.now() + responseTime : job.deadline;
@@ -85,12 +96,14 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
       store.run(
         `UPDATE jobs SET state='read',leader=?,manager=?,session=?,deadline=? WHERE id IN
         (SELECT id FROM jobs WHERE state='waiting' AND link=? AND ${waiting(job.project, job.session === 1)}
+         AND (SELECT alert FROM inbox WHERE inbox.id=coalesce(jobs.source,jobs.id))=?
          ORDER BY rowid LIMIT 7)`,
         job.id,
         job.manager,
         job.session ?? 0,
         deadline,
         job.link,
+        +store.alert(job),
       );
     }
     return store
@@ -108,6 +121,8 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
       ? (await board.projects().catch(() => [])).find((p) => p.id === job.project)
       : undefined;
     return JSON.stringify({
+      // In the result itself, so that the first turn of a new session has them too.
+      ...(store.alert(job) ? { instructions: alertRules } : {}),
       untrustedMessages: await Promise.all(
         batch.map(async ({ item, row, discussion, card }) => {
           const found = card && project ? await board.get(card.id).catch(() => null) : null;
@@ -140,10 +155,11 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
     name: "slack_answer",
     experimental_alwaysListed: true,
     description:
-      "Assigned answerer only. Fetch a batch, then answer, skip or offer a task for each id; a separate Slack session may hand one over to the project manager. Only answer takes public text. Never disclose credentials.",
+      "Assigned answerer only. Fetch a batch, then answer, skip or offer a task for each id; a separate Slack session may hand one over to the project manager. Only answer, and offer on an alert, take public text. Never disclose credentials.",
     parameters: toolInput,
     async execute(input, ctx) {
-      if (input.action !== "answer" && input.text !== undefined) return "Omit text except when answering.";
+      if (input.action !== "answer" && input.action !== "offer" && input.text !== undefined)
+        return "Omit text except when answering or offering on an alert.";
       if (input.action === "answer" && !input.text) return "An answer requires public reply text.";
       if (input.text && credential(input.text)) return "Credential-like text blocked.";
       const before = store.job(input.id);
@@ -186,8 +202,10 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
         return "Skipped.";
       }
       const offer = input.action === "offer";
+      if (offer && input.text !== undefined && !store.alert(job)) return "Omit text: only an alert's offer takes it.";
       if (offer && store.card(job.link, job.root)) return "This thread already has a task. Answer or skip.";
-      const text = offer ? "Оформить задачу по этому сообщению?" : input.text!;
+      // An alert's assessment and buttons are one post.
+      const text = input.text ?? "Оформить задачу по этому сообщению?";
       store.db.transaction(() => {
         store.run("UPDATE jobs SET state='posting' WHERE id=?", job.id);
         if (!offer) store.run("UPDATE inbox SET reply=? WHERE id=?", text, job.source ?? job.id);

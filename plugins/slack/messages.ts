@@ -33,6 +33,7 @@ const outcomes: Record<Exclude<Job["state"], "rerouted">, z.infer<typeof outcome
   skipped: "skipped",
   failed: "failed",
   cancelled: "cancelled",
+  unconfirmed: "failed",
 };
 const plain = (text: string) => text.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
 const at = (ts: string) => Math.round(Number(ts) * 1000);

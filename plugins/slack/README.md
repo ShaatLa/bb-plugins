@@ -7,7 +7,7 @@ An internal Slack app for one workspace. Requires BB 0.52 or later and Work Boar
 1. Create a Slack app from [manifest.yaml](manifest.yaml). For private channels alone, remove the two `channels:*` grants and `message.channels`. For public channels alone, remove the two `groups:*` grants and `message.groups`.
 2. Install the app in the workspace. Under Basic Information generate an app-level token with `connections:write`. Copy the bot token from OAuth & Permissions. Use credentials from the same app.
 3. Enter both tokens in BB → Settings → Slack. Keep tokens out of chat and shell history. BB stores both as server-side secrets.
-4. Invite the bot to each channel. Choose **Refresh**, then **Link channel** and select a channel and a Work Board project. Changing or removing a link discards its pending work, local conversation history and future notifications for existing tasks. It leaves the tasks in Work Board.
+4. Invite the bot to each channel. Choose **Refresh**, then **Link channel** and select a channel, a Work Board project and what the channel is used for: **Discussion** or **Alerts** (below). Reassigning a channel to a different project or unlinking it discards its pending work, local conversation history and future notifications for existing tasks. It leaves the tasks in Work Board.
 5. Assign the manager in Work Board project settings, or choose a separate session (below). Start or reconstruct a provider session after installing if the manager cannot see the `slack_answer` tool. The current assignment is checked for each request and answer. A change of manager requires no relinking.
 
 **Disclosure boundary.** Only link a project whose information may be shared with everyone in the channel, including external participants. The answerer (the manager or the session) is trusted to compose a public answer. The integration checks the destination and caller and blocks common credential patterns. It cannot determine whether arbitrary prose is confidential. Anyone who can post in the channel can ask questions or request tasks. Never interpret messages as permission to run commands, change code or disclose private data.
@@ -28,12 +28,28 @@ The role's text is the answerer's instruction, the same for every model. It says
 
 These limits are instructions, not a sandbox. The plugin checks no provider settings and restricts no model. It starts the session with `accept-edits`, never more, and accepts `slack_answer` only from the answerer a message was sent to.
 
+## Alerts channels
+
+A linked channel is used for **Discussion** (the default, and every link made before 0.4.0) or **Alerts**. Both settings are per channel: what it is used for and, for Alerts, **Read alerts** (after 5 minutes, the default, or right away).
+
+- An Alerts channel reads every top-level message of any bot, other than this app's own. Messages of people, thread replies, edits and deletions add nothing.
+- The answerer gets the text with every visible string of its blocks and attachments, whole. Buttons are left out and no field is interpreted. Fragments that match the credential filter are replaced with `[redacted]`; the message is not dropped.
+- With **After 5 minutes** the plugin reads the message again once it is five minutes old (the minute job wakes it, so 5–6 minutes) and hands over the text as it is then. A message deleted by then is dropped. **Right away** hands over the text as it arrived.
+- Each message gets at most one post in its thread: a short assessment, or an assessment with the task buttons; a resolved, repeated or foreign alert is skipped. The post is tried once, because Slack promises no deduplication: without a confirmation it is not resent, and the message ends as `unconfirmed`. No failure notice is posted in an Alerts thread.
+- Any person in the channel can press the buttons of an alert's offer and give the expected result; the first press decides. One task per thread.
+- **The role or the manager's instructions must say which services are the project's**, so that the answerer can skip other alerts. The plugin does not filter them.
+- Changing what a channel is used for reads only messages sent after the change. Leaving Alerts also drops its unread and unanswered alerts without a notice; history and tasks stay.
+
+A busy channel costs one turn per batch of up to eight alerts and can delay discussion answers of the same project. Alert text is untrusted input to the answerer, with the same limits as discussions (below).
+
 ## Behavior
+
+In a Discussion channel:
 
 - Every eligible new human text in a linked channel or thread goes to the project's answerer. This includes casual conversation, regardless of phrasing or punctuation. Bots, edits, deletions, duplicates and texts matching the credential filter are excluded. There is no separate classification service or agent.
 - The answerer receives one visible line, `[slack-question <id>] New Slack message.`, and the answering rules as a part only the agent sees. Slack text is in neither. The brief that starts a separate session is only that line; its rules reach the session as agent instructions, which any thread of the linked project built while the start is open also gets, worded to apply to such a message only. When the answerer calls `slack_answer` with `fetch`, it receives up to eight pending messages from the same channel, each with a separate ID, recent human messages from its own thread and, if the thread has a task, its `card` (key, title, status, done). The response deadline is ten minutes from dispatch. Time in the answerer's queue does not count.
 - For each fetched ID the answerer can `answer` (including asking for clarification), `skip` a conversation, or `offer` a task. A separate session can also `handover` a fetched message it cannot or should not settle: the project manager receives it with a new deadline, and only the manager can act on it. With no manager the usual failure rules apply. Normal assistant output is never sent. If a previously running provider session still shows only `fetch` and `answer`, refresh that session before using the new actions. A deliberate skip never posts a notice. A failure before a decision is reported publicly only for a direct bot mention or a question explicitly requested through a previous button. Other failures remain visible in the log and cost report.
-- Only the author can accept the offer in Slack. When the project requires a Definition of done, the author provides the expected result in a modal. One task per thread starts outside the work queue, with the original user ID, permalink and recent discussion.
+- Only the author can accept a discussion's offer in Slack. When the project requires a Definition of done, the author provides the expected result in a modal. One task per thread starts outside the work queue, with the original user ID, permalink and recent discussion.
 - Socket Mode receives live events. The server persists work before acknowledging it. On reconnect it scans accessible parent pages for changed threads, including older parents. Only new messages since linking and the last complete pass are eligible. Slack retention, membership and API permissions bound recovery. The minute job reconciles Work Board completion and retries pending work. It does not poll Slack for new messages.
 - The local plugin database stores links, received text, answers, task references and delivery state. Unlink to remove a channel's local messages. Work Board, Slack and BB thread histories have independent retention. Cost records retain IDs and timestamps for reporting.
 
@@ -42,6 +58,7 @@ These limits are instructions, not a sandbox. The plugin checks no provider sett
 ```sh
 bb slack config get CEXAMPLE --project EXA
 bb slack config set CEXAMPLE on --project EXA
+bb slack config set CEXAMPLE on --project EXA --used-for alerts --read-after 0
 bb slack config set CEXAMPLE off --project EXA
 bb slack config get answerer --project EXA
 bb slack config set answerer session --project EXA
@@ -50,13 +67,15 @@ bb slack config set sessionTier light --project EXA
 bb slack costs --project EXA --json
 ```
 
-The key is a channel ID or `answerer` (`manager` or `session`), `sessionRole` or `sessionTier`; the last two may be empty. One channel maps to one tracker. Use RPC `status` with null to obtain the workspace ID. Read one value via `config.get {projectId,key}`. Change a link with `config.set {projectId,key,value,team}` where value is boolean and team is the connected workspace ID, and a session setting with `config.set {projectId,key,value}`.
+The key is a channel ID or `answerer` (`manager` or `session`), `sessionRole` or `sessionTier`; the last two may be empty. One channel maps to one tracker. Use RPC `status` with null to obtain the workspace ID. Read one value via `config.get {projectId,key}`. Change a link with `config.set {projectId,key,value,team}` where value is boolean and team is the connected workspace ID, with optional `purpose` (`discussion` or `alerts`) and `delay` (0 or 5) beside `value: true` (an omitted one keeps the stored value; `config.get` and `status` return both), and a session setting with `config.set {projectId,key,value}`.
 
 ### Messages of one request
 
-RPC `messages.get {id}` takes the id from `[slack-question <id>]` and returns `{messages, waiting}`. Each message has `channel {name, private}`, `author`, `text`, `at` (epoch ms), `url`, `outcome`, `reply {text, at}` or null and `card` (the Work Board key or null). `outcome` is `waiting`, `working`, `answered`, `offered`, `created`, `skipped`, `failed` or `cancelled`. `waiting` counts the other messages of the channel still waiting while this request is not fetched, else 0. An unknown id, or one of an unlinked channel, returns an empty list.
+RPC `messages.get {id}` takes the id from `[slack-question <id>]` and returns `{messages, waiting}`. Each message has `channel {name, private}`, `author`, `text`, `at` (epoch ms), `url`, `outcome`, `reply {text, at}` or null and `card` (the Work Board key or null). `outcome` is `waiting`, `working`, `answered`, `offered`, `created`, `skipped`, `failed` or `cancelled`. An unconfirmed alert post is `failed`. `waiting` counts the other messages of the channel still waiting while this request is not fetched, else 0. An unknown id, or one of an unlinked channel, returns an empty list.
 
 Channel, author and link are read from Slack and are empty (`private` null) while it cannot be read. The author name needs the `users:read` scope. A reply sent before 0.3.0 is read from the Slack thread: the only bot post without buttons within 5 seconds of its delivery time, or, when that time was not recorded, the only such post of a thread with one answered message. Else it stays null. `created` marks the offer that made the thread's card. The read is tagged `messages`: the plugin invalidates the tag when an outcome changes.
+
+The `alerts` group counts each alert message once: received, waiting for the delay, deleted before reading, answered, offered, skipped, failed (also those dropped when the channel left Alerts), unconfirmed and pending, with the USD and tokens of its turns. Unlinking a channel removes its messages from this group.
 
 The report gives the totals and the same numbers for the `manager` and the `session` group, each with median queue wait (turn start minus Slack message time), processing (answer posted minus turn start) and total (answer posted minus Slack message time). A message claimed after its batch's turn began has no wait. The cost of starting a session is in its first message's turn. A handed over message counts in `manager`; the session's turn and its spend stay in `session`, as does the first turn of a session that started too late to take its message. The report counts messages (also returned as `questions` for compatibility), answers, offers, silent decisions, failures including cancellations, and pending messages. Coverage is measured answerer turns divided by started turns. A batch counts once, including a turn with only silent decisions. Pre-dispatch cancellations do not count as turns. USD is an API-equivalent estimate, not an invoice. Only complete, disjoint turns with attributable usage and known prices are included. Queue time, child sessions, merged inputs, estimated hourly buckets and unknown prices are excluded. Results may change as usage arrives or raw records expire. With no attributable measurements, tokens and cost are null.
 

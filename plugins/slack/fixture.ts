@@ -7,7 +7,7 @@ import { registerManager } from "./manager";
 import { Slack } from "./slack";
 import { Store, type Job } from "./store";
 
-export const identity = { team: "TEXAMPLE", workspace: "Example", bot: "UBOT" };
+export const identity = { team: "TEXAMPLE", workspace: "Example", bot: "UBOT", botId: "BSLACK" };
 export const project = {
   id: "tracker",
   name: "Example",
@@ -59,7 +59,7 @@ export function fixture() {
   const error = vi.fn();
   const drain = () => intake.drain(error);
   const question = async (text = "Где скачать отчёт?") => {
-    store.ingest(link, message(text), identity.bot);
+    store.ingest(link, message(text), identity);
     await drain();
     await dispatch();
     return store.all<Job>("SELECT * FROM jobs")[0];
@@ -85,7 +85,7 @@ export function fixture() {
     interact(
       api,
       store,
-      identity.team,
+      identity,
       {
         type: "block_actions",
         team: { id: identity.team },

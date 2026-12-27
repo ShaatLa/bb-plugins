@@ -13,10 +13,8 @@ const event = z.object({
 });
 
 export function receive(session: Session, store: Store, raw: unknown, failed: () => void) {
-  const {
-    identity: { team, bot },
-    api,
-  } = session;
+  const { identity, api } = session;
+  const { team, bot } = identity;
   const data = envelope.parse(raw);
   let payload: unknown;
   if (data.type === "events_api") {
@@ -27,9 +25,9 @@ export function receive(session: Session, store: Store, raw: unknown, failed: ()
       (!body.data.authorizations || body.data.authorizations.some((a) => a.user_id === bot))
     ) {
       const link = store.find(team, body.data.event.channel);
-      if (link) store.ingest(link, body.data.event, bot);
+      if (link) store.ingest(link, body.data.event, identity);
     }
-  } else if (data.type === "interactive") payload = interact(api, store, team, data.payload, failed);
+  } else if (data.type === "interactive") payload = interact(api, store, identity, data.payload, failed);
   return JSON.stringify({ envelope_id: data.envelope_id, payload });
 }
 
@@ -45,7 +43,7 @@ async function listen(session: Session, store: Store, hooks: Hooks) {
     const end = Date.now() / 1000;
     for (const link of store.links(identity.team)) {
       try {
-        await recover(api, store, link, identity.bot, end);
+        await recover(api, store, link, identity, end);
       } catch {
         if (!api.signal.aborted) hooks.problem("Recovery incomplete. Check channel access and history permissions.");
       }

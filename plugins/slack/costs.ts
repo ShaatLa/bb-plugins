@@ -144,7 +144,7 @@ export async function costs(bb: BbPluginApi, store: Store, project?: string) {
       skipped = count("skipped"),
       offered = count("offered"),
       cancelled = count("cancelled");
-    const failed = count("failed") + cancelled;
+    const failed = count("failed") + cancelled + count("unconfirmed");
     const measured = turns.filter((j) => spend.has(j.id));
     const combined = turns.filter((j) => mixed.has(j.id)).length;
     const total = (key: "usd" | "tokens") => measured.reduce((sum, j) => sum + spend.get(j.id)![key], 0);
@@ -182,8 +182,43 @@ export async function costs(bb: BbPluginApi, store: Store, project?: string) {
       totalMs: median(times.map((t) => t.posted - t.sent)),
     };
   };
+  // One entry per message, whatever happened to its job. A batch's spend counts once, by its leader.
+  const alerts = () => {
+    const list = store
+      .all<{ id: string; state: string; project: string }>(
+        "SELECT i.id,i.state,l.project FROM inbox i JOIN links l ON l.id=i.link WHERE i.alert=1",
+      )
+      .filter((a) => !project || a.project === project);
+    const ids = new Set(list.map((a) => a.id));
+    const jobs = new Map(items.map((j) => [j.source ?? j.id, j.state]));
+    const counts = {
+      received: list.length,
+      waiting: 0,
+      deleted: 0,
+      answered: 0,
+      offered: 0,
+      skipped: 0,
+      failed: 0,
+      unconfirmed: 0,
+      pending: 0,
+    };
+    for (const { id, state } of list) {
+      const job = jobs.get(id);
+      if (state === "alert") counts.waiting++;
+      else if (state === "deleted") counts.deleted++;
+      // Without a job it was closed when the channel stopped being Alerts.
+      else if (!job || job === "failed" || job === "cancelled") counts.failed++;
+      else if (job === "answered" || job === "offered" || job === "skipped" || job === "unconfirmed") counts[job]++;
+      else counts.pending++;
+    }
+    const measured = rows.filter((j) => ids.has(j.source ?? j.id) && spend.has(j.id));
+    const total = (key: "usd" | "tokens") =>
+      measured.length ? measured.reduce((sum, j) => sum + spend.get(j.id)![key], 0) : null;
+    return { ...counts, usd: total("usd"), tokens: total("tokens") };
+  };
   return {
     ...summary(() => true),
+    alerts: alerts(),
     questions: items.length,
     tokenomosUnavailable: !available,
     manager: group((j) => j.session !== 1),

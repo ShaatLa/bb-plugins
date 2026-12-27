@@ -74,7 +74,25 @@ it("binds only member channels in the authenticated workspace and disposes the s
   await expect(h.callRpc("config.set", { ...entry, team: "TOTHER" })).rejects.toThrow();
   await expect(h.callRpc("config.set", { ...entry, key: "CUNKNOWN" })).rejects.toThrow();
   await h.callRpc("config.set", entry);
-  expect(await h.callRpc("config.get", { projectId: project.id, key: "CONE" })).toMatchObject({ value: true });
+  const channel = { projectId: project.id, key: "CONE" };
+  expect(await h.callRpc("config.get", channel)).toEqual({ ...channel, value: true, purpose: "discussion", delay: 5 });
+  await h.callRpc("config.set", { ...entry, purpose: "alerts" });
+  await h.callRpc("config.set", { ...entry, delay: 0 });
+  // An omitted setting keeps the stored one.
+  await h.callRpc("config.set", entry);
+  const stored = { ...channel, value: true, purpose: "alerts", delay: 0 };
+  expect(await h.callRpc("config.get", channel)).toEqual(stored);
+  expect(await h.callRpc("status", null)).toMatchObject({ links: [{ purpose: "alerts", delay: 0 }] });
+  await expect(h.callRpc("config.set", { ...entry, delay: 3 })).rejects.toThrow();
+  const cli = (...args: string[]) => h.runCli(["config", "set", "CONE", ...args, "--project", "EXA"]);
+  expect(JSON.parse((await cli("on", "--used-for", "discussion", "--read-after", "5")).stdout!)).toMatchObject({
+    purpose: "discussion",
+    delay: 5,
+  });
+  expect(JSON.parse((await cli("on", "--used-for", "alerts")).stdout!)).toMatchObject({ purpose: "alerts", delay: 5 });
+  expect((await cli("on", "--used-for", "other")).exitCode).not.toBe(0);
+  expect((await cli("on", "--read-after", "")).exitCode).not.toBe(0);
+  expect((await cli("off", "--used-for", "alerts")).exitCode).not.toBe(0);
   const answerer = { projectId: project.id, key: "answerer" };
   expect(await h.callRpc("config.get", answerer)).toMatchObject({ value: "manager" });
   expect(await h.callRpc("status", null)).toMatchObject({
@@ -113,6 +131,7 @@ it("binds only member channels in the authenticated workspace and disposes the s
   });
   const report = await h.runCli(["costs"]);
   expect(report.stdout).toContain("Session: answered 0");
+  expect(report.stdout).toContain("Alerts: received 0");
   await h.callRpc("config.set", { ...entry, value: false });
   expect(await h.callRpc("status", null)).toMatchObject({ links: [] });
   await h.setSettings({ botToken: null });

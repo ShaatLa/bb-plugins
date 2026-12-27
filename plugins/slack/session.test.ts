@@ -58,7 +58,7 @@ function setup() {
   let ts = 20;
   const ask = async (text = "Где отчёт?", thread?: string) => {
     const at = ++ts + ".000001";
-    f.store.ingest(f.link, { ...message(text, at), ...(thread ? { thread_ts: thread } : {}) }, identity.bot);
+    f.store.ingest(f.link, { ...message(text, at), ...(thread ? { thread_ts: thread } : {}) }, identity);
     await f.drain();
     await f.dispatch();
     await settled();
@@ -231,8 +231,8 @@ it.each([
 ])("gives the message to the manager after %s", async (_, arrange, reason) => {
   const f = setup();
   arrange(f);
-  f.store.ingest(f.link, message("first", "12.0"), identity.bot);
-  f.store.ingest(f.link, message("second", "13.0"), identity.bot);
+  f.store.ingest(f.link, message("first", "12.0"), identity);
+  f.store.ingest(f.link, message("second", "13.0"), identity);
   await f.drain();
   await f.dispatch();
   await settled();

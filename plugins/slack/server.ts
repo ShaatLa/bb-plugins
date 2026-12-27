@@ -8,11 +8,19 @@ import { registerManager } from "./manager";
 import { settingValues, type Setting } from "./session";
 import { channelId } from "./routing";
 import { connect, type Session } from "./socket";
-import { Store } from "./store";
+import { Store, type Use } from "./store";
 
 const setting = z.enum(["answerer", "sessionRole", "sessionTier"]);
 const target = z.object({ projectId: z.string().min(1), key: z.union([setting, channelId]) });
-const field = target.extend({ value: z.union([z.boolean(), z.string()]) }).strict();
+const use = { purpose: z.enum(["discussion", "alerts"]), delay: z.union([z.literal(0), z.literal(5)]) };
+const readAfters = { "0": 0, "5": 5 } as const;
+const field = target
+  .extend({
+    value: z.union([z.boolean(), z.string()]),
+    purpose: use.purpose.optional(),
+    delay: use.delay.optional(),
+  })
+  .strict();
 const page = z.object({
   connected: z.boolean(),
   workspace: z.string(),
@@ -35,7 +43,7 @@ const page = z.object({
       rolesProblem: z.string(),
     }),
   ),
-  links: z.array(z.object({ channel: z.string(), project: z.string() })),
+  links: z.array(z.object({ channel: z.string(), project: z.string(), ...use })),
 });
 export type Page = z.infer<typeof page>;
 export const rpcContract = defineRpcContract({
@@ -89,7 +97,7 @@ export default function plugin(bb: BbPluginApi) {
           dirty = false;
           const session: Session = current;
           const intake = new Intake(store, board, session.api, session.identity);
-          await intake.drain(failed);
+          if (await intake.drain(failed)) dirty = true;
           if (current === session && !stopped) await dispatch();
         }
       } catch {
@@ -160,7 +168,10 @@ export default function plugin(bb: BbPluginApi) {
     if (!current || current.api.signal.aborted) throw new Error("Slack is not connected.");
     return current;
   };
-  async function config(input: z.infer<typeof target>, change?: { team?: string; value: boolean | string }) {
+  async function config(
+    input: z.infer<typeof target>,
+    change?: Partial<Use> & { team?: string; value: boolean | string },
+  ) {
     const isSetting = setting.safeParse(input.key).success;
     if (isSetting) {
       const key = input.key as Setting,
@@ -185,10 +196,13 @@ export default function plugin(bb: BbPluginApi) {
       if (session() !== s) throw new Error("Slack connection changed. Try again.");
       if (!change.value && store.find(team, input.key)?.project !== projectId)
         throw new Error("Link changed. Refresh settings.");
-      store.bind(team, input.key, change.value ? projectId : null);
+      const { purpose, delay } = change;
+      store.bind(team, input.key, change.value ? projectId : null, undefined, { purpose, delay });
       changed();
     }
-    return { projectId, key: input.key, value: store.find(team, input.key)?.project === projectId };
+    const link = store.find(team, input.key);
+    if (link?.project !== projectId) return { projectId, key: input.key, value: false };
+    return { projectId, key: input.key, value: true, purpose: link.purpose, delay: link.delay };
   }
   bb.rpc.register(rpcContract, {
     "config.get": (input) => config(input),
@@ -231,7 +245,7 @@ export default function plugin(bb: BbPluginApi) {
           channels,
           projects,
           problem,
-          links: links.map(({ channel, project }) => ({ channel, project })),
+          links: links.map(({ channel, project, purpose, delay }) => ({ channel, project, purpose, delay })),
         };
       } catch {
         throw new Error("Cannot load channel links. Check Slack permissions and Work Board.");
@@ -246,7 +260,11 @@ export default function plugin(bb: BbPluginApi) {
       commands: {
         config: cliCommand({
           summary: "Read or change a channel link or who answers",
-          options: { project: { ...project, required: true } },
+          options: {
+            project: { ...project, required: true },
+            "used-for": { type: "string", description: "Channel link: discussion or alerts" },
+            "read-after": { type: "string", description: "Alerts channel: read after 0 or 5 minutes" },
+          },
           positionals: [
             { name: "action", description: "get or set", required: true },
             { name: "key", description: "Channel ID, answerer, sessionRole or sessionTier", required: true },
@@ -257,9 +275,21 @@ export default function plugin(bb: BbPluginApi) {
             if (action === "get" && value === undefined)
               return { exitCode: 0, stdout: JSON.stringify(await config(input)) };
             const channel = !setting.safeParse(input.key).success;
+            const usedFor = options["used-for"],
+              readAfter = options["read-after"];
+            const linking = channel && value === "on";
             if (action !== "set" || value === undefined || (channel && value !== "on" && value !== "off"))
               throw new Error("Use config get KEY, config set CHANNEL on|off or config set SETTING VALUE");
-            const change = channel ? { team: session().identity.team, value: value === "on" } : { value };
+            if (!linking && (usedFor !== undefined || readAfter !== undefined))
+              throw new Error("--used-for and --read-after go with config set CHANNEL on");
+            const change = channel
+              ? {
+                  team: session().identity.team,
+                  value: value === "on",
+                  purpose: use.purpose.optional().parse(usedFor),
+                  delay: readAfter === undefined ? undefined : readAfters[z.enum(["0", "5"]).parse(readAfter)],
+                }
+              : { value };
             return { exitCode: 0, stdout: JSON.stringify(await config(input, change)) };
           },
         }),
@@ -278,6 +308,12 @@ export default function plugin(bb: BbPluginApi) {
               `${label}: answered ${g.answered} · offered ${g.offered} · skipped ${g.skipped} · failed ${g.failed} · ` +
               `pending ${g.pending} · ${g.usd === null ? "no attributable usage" : `$${g.usd.toFixed(4)} · ${g.tokens} tokens`} · ` +
               `median wait ${seconds(g.queueWaitMs)}, processing ${seconds(g.processingMs)}, total ${seconds(g.totalMs)}`;
+            const a = r.alerts;
+            const spent = a.usd === null ? "no attributable usage" : `$${a.usd.toFixed(4)} · ${a.tokens} tokens`;
+            const alerts =
+              `Alerts: received ${a.received} · waiting for the delay ${a.waiting} · deleted before reading ${a.deleted} · ` +
+              `answered ${a.answered} · offered ${a.offered} · skipped ${a.skipped} · failed ${a.failed} · ` +
+              `unconfirmed ${a.unconfirmed} · pending ${a.pending} · ${spent}`;
             return {
               exitCode: 0,
               stdout: options.json
@@ -291,6 +327,7 @@ export default function plugin(bb: BbPluginApi) {
                       : `Measured windows: $${r.usd.toFixed(4)} API equivalent · ${r.tokens} tokens`,
                     group("Manager", r.manager),
                     group("Session", r.session),
+                    alerts,
                     ...(r.tokenomosUnavailable ? ["Tokenomos unavailable."] : []),
                   ].join("\n"),
             };
