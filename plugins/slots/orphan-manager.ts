@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { randomInt } from "node:crypto";
 import type { AuditEvent, State } from "./contract.js";
 import {
-  CLOCK_BOUND_MS, WINDOW_TOL_MS, GRACE_MS, PROOF_MISSING_MAX, REPORT_ROWS, RUN_MAX, RUN_TTL_MS, decide, emptyRegistry, evaluate, nextDelay, prune, reclaim, useActive, useLive,
+  CLOCK_BOUND_MS, CWD_CAP, WINDOW_TOL_MS, GRACE_MS, PROOF_MISSING_MAX, REPORT_ROWS, RUN_MAX, RUN_TTL_MS, decide, emptyRegistry, evaluate, nextDelay, prune, reclaim, useActive, useLive,
   parseStart, type FreshObservation, type LastRefresh, type GroupView, type HostReport, type OrphanMode, type OrphanReport, type ProcSnapshot, type Registry, type ReportRow, type RunEntry, type ThreadStatus, type Verdict,
 } from "./orphans.js";
 
@@ -83,10 +83,15 @@ const token = (n: number) => Array.from({ length: n }, () => ALPHABET[randomInt(
 const PROBE_DEADLINE_MS = 8000, CONCURRENCY = 3;
 /** The host contract's limits for one snapshot request. */
 const ASK_REG_IDS = 8, ASK_PEERS = 56, ASK_PGIDS = 64;
-/** How long before the probe cutoff a refresh prepares its publish-timeout answer; only from then on is it rebuilt after every check. */
-const FALLBACK_LEAD_MS = 1000;
 const askedPgids = (entry: RunEntry) => entry.groups.map(g => g.pgid).slice(0, ASK_PGIDS);
 const chunks = <T>(list: T[], size: number) => Array.from({ length: Math.ceil(list.length / size) }, (_, i) => list.slice(i * size, (i + 1) * size));
+/** A shared answer as one run's own request shows it: working directories only for the first CWD_CAP processes of its groups. */
+function ownCwds(snap: ProcSnapshot, entry: RunEntry): ProcSnapshot {
+  const proof = snap.proofs.find(p => p.regId === entry.regId);
+  const groups = new Set([...askedPgids(entry), ...(proof ? [proof.pgid, ...(proof.survivors ?? []).map(s => s.pgid)] : [])]);
+  let left = CWD_CAP;
+  return { ...snap, rows: snap.rows.map(row => { if (groups.has(row.pgid) && left-- > 0) return row; const { cwd: _, ...rest } = row; return rest; }) };
+}
 
 function within<T>(run: (signal: AbortSignal) => Promise<T>, ms: number, parent?: AbortSignal): Promise<T> {
   const controller = new AbortController();
@@ -481,7 +486,7 @@ export function createOrphanManager(deps: ManagerDeps) {
           const goodStamp = { at: stamp.t1, probeMs: stamp.probeMs, clock: stamp.clock };
           savedStamp = goodStamp;
           refreshOrder = stamp.order;
-          good = true; prepareLate();
+          good = true;
         } catch (error) {
           const code = (error as { code?: string }).code;
           reason = code === "unknown_method" ? "old-host" : code === "timeout" ? "probe-timeout" : error instanceof Error ? error.message : "probe-failed";
@@ -492,7 +497,6 @@ export function createOrphanManager(deps: ManagerDeps) {
         const fail = (regId: string, error: unknown) => {
           if (!open) return;
           unchecked.add(regId); uncheckedReasons[regId] = (error as { code?: string }).code === "timeout" ? "probe-timeout" : error instanceof Error ? error.message : "probe-failed";
-          prepareLate();
         };
         /** One row against the snapshot its request returned; `peers` are the live registrations as they were when it was sent. */
         const judge = async (entry: RunEntry, snap: ProcSnapshot, peers: RunEntry[]) => {
@@ -527,7 +531,6 @@ export function createOrphanManager(deps: ManagerDeps) {
             const plan = decide(entry, evaluation, { threadStatus: status, useActive: active, now: deps.now() });
             checkBudget();
             observations.set(entry.regId, { regId: entry.regId, proofState, ...(proofRejected ? { proofRejected } : {}), threadId: entry.threadId, useId: entry.useId, leaseId: entry.leaseId, entry, at: deps.now(), state: evaluation.kind, ...(evaluation.kind === "unknown" ? { reason: evaluation.reason } : evidenceReason ? { reason: evidenceReason, evidence: "cached-proof" as const } : {}), groups: evaluation.kind === "present" ? evaluation.groups.filter(g => !g.conflict).length : 0, members: evaluation.kind === "present" ? confirmedGroupsOnly ?? evaluation.groups.filter(g => !g.conflict).reduce((n, g) => n + g.members.length, 0) : 0, groupViews: evaluation.kind === "present" ? evaluation.groups : [], unconfirmed: evaluation.kind === "present" ? unconfirmedGroupsOnly ?? evaluation.groups.filter(g => g.conflict === "unconfirmed-member").reduce((n, g) => n + g.members.length, 0) : 0, verdict: plan.verdict, verdictReason: plan.reason, launcherGone: evaluation.kind === "present" && evaluation.launcherGone });
-              prepareLate();
           } catch (error) { fail(entry.regId, error); }
         };
         /** One host request for up to eight registrations: one process table and one read of the proofs for all of them. */
@@ -554,7 +557,7 @@ export function createOrphanManager(deps: ManagerDeps) {
             } else for (const entry of entries) fail(entry.regId, error);
             return;
           }
-          for (const group of chunks(entries, CONCURRENCY)) await Promise.all(group.map(entry => judge(entry, snap, peers)));
+          for (const group of chunks(entries, CONCURRENCY)) await Promise.all(group.map(entry => judge(entry, entries.length > 1 ? ownCwds(snap, entry) : snap, peers)));
         };
         for (let pass = 0; pass < 3 && open && !controller.signal.aborted && monotonic() < probeDeadline; pass++) {
           collect();
@@ -600,13 +603,12 @@ export function createOrphanManager(deps: ManagerDeps) {
       let timerPublish: ReturnType<typeof setTimeout> | undefined;
       // Keep the prepared answer current as serial writers change the registry before the probe cutoff.
       const updateFallback = () => { if (outcome === "pending" && !controller.signal.aborted && monotonic() < probeDeadline) timeoutResult = prepareTimeout(); };
-      // Preparing it copies the whole history, so checks alone do not: it is built once they are done, or shortly before the cutoff.
-      const prepareLate = () => { if (monotonic() >= probeDeadline - FALLBACK_LEAD_MS) updateFallback(); };
       refreshFallbacks.set(hostId, updateFallback);
-      const timerPrepare = setTimeout(updateFallback, Math.max(0, probeDeadline - FALLBACK_LEAD_MS - monotonic()));
       await Promise.race([work(), aborted, new Promise<void>(resolve => { timer = setTimeout(resolve, Math.max(0, probeDeadline - monotonic())); })]);
       clearTimeout(timer); open = false;
-      updateFallback();
+      // Preparing the answer copies the whole history, so no check does it: it takes their results here, once, when they are done or cut off.
+      // A cutoff delivered past the publish deadline prepares nothing more.
+      if (!controller.signal.aborted && monotonic() < publishDeadline) timeoutResult = prepareTimeout();
       const publication = controller.signal.aborted ? Promise.resolve(false) : publish(() => {
         if (outcome !== "pending" || controller.signal.aborted || monotonic() >= publishDeadline || generations.get(hostId) !== generation) return;
         reconcile();
@@ -635,7 +637,7 @@ export function createOrphanManager(deps: ManagerDeps) {
         return Object.freeze({ ...timeoutResult, lastRefresh: status, ...(preparedReport ? { preparedReport } : {}) });
       } finally {
         if (outcome === "pending") outcome = "timed-out";
-        clearTimeout(timerPrepare); clearTimeout(timerPublish);
+        clearTimeout(timerPublish);
         if (refreshFallbacks.get(hostId) === updateFallback) refreshFallbacks.delete(hostId);
       }
       } finally { release(); }

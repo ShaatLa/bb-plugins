@@ -129,13 +129,15 @@ describe("process table", () => {
 });
 
 describe("several runs in one request", () => {
-  it("caps the working directories per run asked about, not per request", async () => {
-    const rows: R[] = Array.from({ length: 70 }, (_, i): R => [100 + i, i ? 100 : 50, 100, L(10)]);
-    const lsof = rows.map(r => `p${r[0]}\nfcwd\nn/work`).join("\n");
-    const h = await host([...base.filter(r => r[2] !== 100), ...rows], [{}], "darwin", lsof);
-    const known = async (regIds: string[]) => (await snapshot(h.deps, ask({ regIds }))).rows.filter(r => r.cwd).length;
-    expect(await known([REG])).toBe(64);
-    expect(await known([REG, OTHER])).toBe(70);
+  it("caps the working directories per group, so an earlier large group leaves a later one its share", async () => {
+    const large: R[] = Array.from({ length: 130 }, (_, i): R => [100 + i, i ? 100 : 50, 100, L(10)]);
+    const small: R[] = [[400, 50, 400, L(20)], [401, 400, 400, L(21)]];
+    const rows = [...base.filter(r => r[2] !== 100 && r[0] !== 300), ...large, ...small];
+    const h = await host(rows, [{}, { regId: OTHER, leaderPid: 400, pgid: 400, leaderStart: L(20) }], "darwin", rows.map(r => `p${r[0]}\nfcwd\nn/work`).join("\n"));
+    const known = async (regIds: string[]) => { const snap = await snapshot(h.deps, ask({ regIds })); return [100, 400].map(pgid => snap.rows.filter(r => r.pgid === pgid && r.cwd).length); };
+    expect(await known([REG])).toEqual([64, 0]);
+    expect(await known([OTHER])).toEqual([0, 2]);
+    expect(await known([REG, OTHER])).toEqual([64, 2]);
   });
 });
 

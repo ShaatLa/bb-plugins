@@ -7,9 +7,10 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { parseLsofCwd } from "./watch-collector.js";
 import { proofSchema } from "./host-contract.js";
-import { REG_ID, parseStart, type ProcRow, type ProcSnapshot, type Proof, type ProofState } from "./orphans.js";
+import { CWD_CAP, REG_ID, parseStart, type ProcRow, type ProcSnapshot, type Proof, type ProofState } from "./orphans.js";
 
-export const ROW_CAP = 3000, PROOF_CAP = 64, CWD_CAP = 64, PROOF_KEEP_MS = 8 * 86_400_000, CWD_MAX = 1024;
+export { CWD_CAP };
+export const ROW_CAP = 3000, PROOF_CAP = 64, PROOF_KEEP_MS = 8 * 86_400_000, CWD_MAX = 1024;
 export interface HostDeps {
   exec: (file: string, args: string[]) => Promise<string>;
   now: () => number; uid: number; selfPid: number; platform: NodeJS.Platform;
@@ -89,8 +90,11 @@ export async function snapshot(d: HostDeps, input: { regIds: string[]; peerRegId
   let cwdKnown = false;
   if (ok) {
     const groups = new Set<number>([...wanted.map(p => p.pgid), ...input.pgids, ...survivors.map(s => s.pgid)]);
-    // The cap is per run asked about: a request for several runs shows as much of each as one request for one.
-    const target = rows.filter(r => groups.has(r.pgid)).slice(0, CWD_CAP * Math.max(1, input.regIds.length));
+    // One run: the first CWD_CAP processes of its groups. Several: that many of every group, so no group takes another's share; the server cuts each run's own selection from them.
+    const taken = new Map<number, number>();
+    const target = input.regIds.length > 1
+      ? rows.filter(r => { if (!groups.has(r.pgid)) return false; const n = (taken.get(r.pgid) ?? 0) + 1; taken.set(r.pgid, n); return n <= CWD_CAP; })
+      : rows.filter(r => groups.has(r.pgid)).slice(0, CWD_CAP);
     try {
       if (target.length && d.platform === "darwin") {
         const map = parseLsofCwd(await d.exec("lsof", ["-n", "-P", "-b", "-w", "-a", "-d", "cwd", "-Fpn", "-p", target.map(r => r.pid).join(",")]));

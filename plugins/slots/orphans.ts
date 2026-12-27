@@ -13,6 +13,8 @@ export const BACKOFF_MS = [60_000, 120_000, 240_000, 480_000, 960_000, 1_920_000
 export const nextDelay = (checks: number) => BACKOFF_MS[Math.min(Math.max(checks, 0), BACKOFF_MS.length - 1)];
 export const REG_ID = /^reg-[a-z0-9]{24}$/;
 export const MAX_GROUPS = 8;
+/** How many processes of one run's groups have their working directory read. */
+export const CWD_CAP = 64;
 /** Slack allowed between a time on the host and a time of Slots (a `ps` start has one-second resolution); a host clock off by more than CLOCK_BOUND_MS is not trusted. */
 export const WINDOW_TOL_MS = 5000;
 export const CLOCK_BOUND_MS = 3000;

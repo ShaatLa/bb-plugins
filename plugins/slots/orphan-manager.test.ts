@@ -1606,7 +1606,7 @@ describe("unchanged registry", () => {
 });
 
 /** Answers with the real host code over the fake machine's process table and proof files, counting `ps` and proof reads. */
-function realHost(host: ReturnType<typeof fakeHost>) {
+function realHost(host: ReturnType<typeof fakeHost>, platform: NodeJS.Platform = "aix") {
   const counts = { ps: 0, reads: 0 }, broken = new Set<string>();
   const readProof = async (path: string) => {
     counts.reads++; const regId = basename(path, ".json");
@@ -1617,8 +1617,11 @@ function realHost(host: ReturnType<typeof fakeHost>) {
     return JSON.stringify(proof);
   };
   const deps: HostDeps = {
-    exec: async () => { counts.ps++; return host.rows.map(r => `${r.pid} ${r.ppid} ${r.pgid} ${r.sess} ${r.start}`).join("\n"); },
-    now: () => host.now(), uid: 501, selfPid: 9000, platform: "aix", proofDir: "/runs", fs: { readFile: readProof as unknown as typeof readFile },
+    exec: async (file, args) => {
+      if (file === "lsof") return args.at(-1)!.split(",").map(pid => `p${pid}\nfcwd\nn/work/${pid}`).join("\n");
+      counts.ps++; return host.rows.map(r => `${r.pid} ${r.ppid} ${r.pgid} ${r.sess} ${r.start}`).join("\n");
+    },
+    now: () => host.now(), uid: 501, selfPid: 9000, platform, proofDir: "/runs", fs: { readFile: readProof as unknown as typeof readFile },
   };
   const ask: HostApi["snapshot"] = async (_id, input) => { host.requests.push(input); return snapshot(deps, input); };
   host.api.snapshot = ask;
@@ -1671,6 +1674,17 @@ describe("manual refresh requests", () => {
     expect(of(7)).toMatchObject({ state: "present", verdict: "wait-launcher", members: 2 });
     expect(shared.window.clean).toBe(false);
   });
+  it("shows each run the working directories its own request would, whatever the size of its neighbors", async () => {
+    const { runs, host, refresh } = await fleet(3); const real = realHost(host, "darwin");
+    for (let i = 0; i < 128; i++) host.rows.push(row(10_000 + i, 100, 100, T0 + 2000));
+    for (let i = 0; i < 70; i++) host.rows.push(row(20_000 + i, 120, 120, T0 + 2000));
+    const cwds = async () => { const { observations } = await refresh(); return runs.map(run => observations.get(run.regId)!.groupViews!.flatMap(g => g.members.flatMap(m => m.cwd ? [`${m.pid} ${m.cwd}`] : []))); };
+    const shared = await cwds();
+    expect(host.requests.map(r => r.regIds.length)).toEqual([0, 3]);
+    host.api.snapshot = async (id, input, signal) => { if (input.regIds.length > 1) throw new Error("response-too-large"); return real.ask(id, input, signal); };
+    expect(await cwds()).toEqual(shared);
+    expect(shared.map(list => list.length)).toEqual([64, 2, 64]);
+  });
   it("asks one run at a time when the shared answer is over the row limit", async () => {
     const { runs, host, refresh } = await fleet(2); realHost(host);
     for (const [n, run] of runs.entries()) for (let i = 0; i < 1600; i++) host.rows.push(row(10_000 * (n + 1) + i, 100 + n * 10, 100 + n * 10, T0 + 2000));
@@ -1710,16 +1724,18 @@ describe("manual refresh requests", () => {
     expect(asked).toBe(1);
     expect(h.manager.report(["host_a"]).hosts.host_a.lastRefresh).toBeUndefined();
   });
-  it("copies the history as often for sixteen checks as for four, and no finished run with the neighbors", async () => {
+  it.each([["at once", 100], ["in the last second before the cutoff", 24_500]] as const)("copies the history as often for sixteen checks as for four, and no finished run with the neighbors, when they answer %s", async (_when, answeredAt) => {
     const copies = async (count: number) => {
-      const { h, runs, refresh } = await fleet(count);
+      const { h, runs, host } = await fleet(count); h.t.mono = 0;
+      const answer = host.api.snapshot;
+      host.api.snapshot = async (id, input, signal) => { const snap = await answer(id, input, signal); if (input.regIds.length) h.t.mono = answeredAt; return snap; };
       const finished = await h.start({ pgid: 900, launcher: 3000 }); finished.entry().phase = "clean";
       const original = globalThis.structuredClone; let full = 0, clean = 0;
       const spy = vi.spyOn(globalThis, "structuredClone").mockImplementation(((value: unknown) => {
         if (Array.isArray(value) && value[0]?.phase) { if (value.length === count + 1) full++; clean += value.filter(e => e.phase === "clean").length; }
         return original(value);
       }) as typeof structuredClone);
-      try { expect((await refresh()).observations.size).toBe(runs.length); } finally { spy.mockRestore(); }
+      try { const result = await h.manager.refresh("host_a", 0, async publish => publish()); expect(result).toMatchObject({ good: true }); expect(result.observations.size).toBe(runs.length); } finally { spy.mockRestore(); }
       return { full, clean };
     };
     const four = await copies(4);
@@ -1736,7 +1752,7 @@ describe("manual refresh requests", () => {
     try {
       const refreshing = h.manager.refresh("host_a", 0, async publish => { await published.wait; publish(); });
       await to(0); expect(asked).toBe(1);
-      // A row checked long before the cutoff reaches the answer through the timer; one checked just before it, on its own.
+      // The answer is prepared at the cutoff, so it holds the rows checked long before it and just before it alike.
       h.t.mono = checkedAt; first.open(); await vi.advanceTimersByTimeAsync(0);
       if (checkedAt < 24_000) { await to(8000); await to(24_000); }
       await to(25_000); await to(28_000);
