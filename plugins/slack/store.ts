@@ -37,6 +37,7 @@ export type Job = {
   started: number;
   deadline: number;
   entry: string | null;
+  missingSince: number | null;
   start: number | null;
   end: number | null;
   mixed: number;
@@ -71,6 +72,7 @@ export class Store {
       CREATE INDEX batch ON jobs(leader);
       CREATE INDEX pending ON jobs(state,link);
     `,
+      "ALTER TABLE jobs ADD COLUMN missingSince INTEGER",
     ]);
   }
   run(sql: string, ...args: unknown[]) {
@@ -182,26 +184,41 @@ export class Store {
   fail(id: string, cancelled = false) {
     this.db.transaction(() => {
       const job = this.job(id);
+      if (!job) return;
       const state = cancelled ? "cancelled" : "failed";
+      const notify = job.notify || job.state === "posting";
       if (
-        !job ||
         !this.run(
-          "UPDATE jobs SET state=? WHERE id=? AND state IN ('waiting','queued','sent','read','posting')",
+          "UPDATE jobs SET state=?, notify=? WHERE id=? AND state IN ('waiting','queued','sent','read','posting')",
           state,
+          +notify,
           id,
         )
       )
         return;
       this.run("DELETE FROM outbox WHERE job=?", id);
       this.bb.log.warn("Slack message " + id + " " + state + " during " + job.state);
-      if (job.notify || job.state === "posting")
-        this.post(
-          job,
-          "failed-" + id,
-          cancelled
-            ? "Не успел ответить до отмены запроса. Если вопрос ещё актуален, задай его снова."
-            : "Сейчас не могу ответить. Попробуй ещё раз чуть позже.",
-        );
+      if (!notify) return;
+      // Another item in this batch may already have sent the thread's notice.
+      const batch = job.leader ?? id;
+      if (
+        this.one(
+          `SELECT 1 FROM jobs WHERE (id=? OR leader=?) AND root=? AND id<>?
+           AND state IN ('failed','cancelled') AND notify=1`,
+          batch,
+          batch,
+          job.root,
+          id,
+        )
+      )
+        return;
+      this.post(
+        job,
+        "failed-" + batch,
+        cancelled
+          ? "Не успел ответить до отмены запроса. Если вопрос ещё актуален, задай его снова."
+          : "Сейчас не могу ответить. Попробуй ещё раз чуть позже.",
+      );
     })();
   }
 }

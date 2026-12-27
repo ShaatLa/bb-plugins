@@ -209,6 +209,99 @@ it("resumes a busy manager's queue after restart and gives the delivered batch i
   expect(f.call).not.toHaveBeenCalled();
 });
 
+function busyManager() {
+  const f = fixture();
+  const entry = { id: "receipt", threadId: f.state.manager, originPluginId: "slack", content: [] };
+  const queue = vi.fn(async () => [] as (typeof entry)[]);
+  f.harness.sdk.stub("threads.send", async () => ({ ok: true, delivery: "queued", queuedMessage: entry }) as never);
+  f.harness.sdk.stub("threads.queuedMessages.list", async () => (await queue()) as never);
+  return { ...f, entry, queue };
+}
+
+it.each(["dispatch", "fetch"])("keeps a thread reply across the gap between dequeue and %s", async (signal) => {
+  const f = busyManager();
+  f.store.ingest(f.link, { ...message("follow-up", "12.0"), thread_ts: "11.0" }, identity.bot);
+  await f.drain();
+  await f.dispatch();
+  const { id } = f.store.one<Job>("SELECT * FROM jobs")!;
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 90_000);
+  onTestFinished(() => {
+    clock.mockRestore();
+  });
+  await f.harness.emitThreadEvent("experimental_thread.settled", {
+    outcome: "completed",
+    thread: f.thread(),
+    lastAssistantText: "previous turn",
+  });
+  await f.dispatch();
+  await f.dispatch();
+  expect(f.queue).toHaveBeenCalledOnce();
+  expect(f.store.job(id)).toMatchObject({ state: "queued", started: 0 });
+  if (signal === "dispatch") await f.harness.emitThreadEvent("message.dispatched", { entry: f.entry } as never);
+  expect(await f.tool(id)).toContain("follow-up");
+  expect(f.store.job(id)).toMatchObject({ state: "read", started: 1, deadline: Date.now() + 600_000 });
+  await f.decide(id, "offer");
+  await f.drain();
+  expect(f.store.job(id)?.state).toBe("offered");
+  expect(f.call).toHaveBeenCalledOnce();
+  expect(f.call).toHaveBeenCalledWith("chat.postMessage", expect.objectContaining({ thread_ts: "11.0" }));
+});
+
+it("resets the missing receipt timeout on reappearance and allows ten minutes for handoff", async () => {
+  const f = busyManager();
+  const { id } = await f.question("ordinary message");
+  const start = Date.now();
+  const clock = vi.spyOn(Date, "now");
+  onTestFinished(() => {
+    clock.mockRestore();
+  });
+  const checkAt = async (minutes: number) => {
+    clock.mockReturnValue(start + minutes * 60_000);
+    await f.dispatch();
+  };
+  await checkAt(2);
+  f.queue.mockResolvedValueOnce([f.entry]);
+  await checkAt(3);
+  await checkAt(4);
+  await checkAt(13);
+  expect(f.store.job(id)).toMatchObject({ state: "queued", started: 0 });
+  await checkAt(14);
+  expect(f.store.job(id)).toMatchObject({ state: "failed", started: 0 });
+  await f.drain();
+  expect(f.call).not.toHaveBeenCalled();
+});
+
+it("honors an explicit cancellation during handoff without starting a turn", async () => {
+  const f = busyManager();
+  const { id } = await f.question("<@UBOT> Help");
+  f.store.run("UPDATE jobs SET deadline=0");
+  await f.dispatch();
+  await f.harness.emitThreadEvent("experimental_thread.settled", {
+    outcome: "cancelled",
+    thread: f.thread(),
+    entry: f.entry as never,
+  });
+  await f.drain();
+  expect(f.store.job(id)).toMatchObject({ state: "cancelled", started: 0 });
+  expect(f.call).toHaveBeenCalledOnce();
+  expect(f.call.mock.calls[0][1]?.text).toContain("до отмены запроса");
+});
+
+it("sends one failure notice per thread in a batch even after delivery", async () => {
+  const f = fixture();
+  const first = await f.question("<@UBOT> Help");
+  f.store.ingest(f.link, { ...message("<@UBOT> More", "12.0"), thread_ts: first.root }, identity.bot);
+  f.store.ingest(f.link, message("<@UBOT> Another topic", "13.0"), identity.bot);
+  await f.drain();
+  const batch = JSON.parse(String(await f.tool(first.id))).untrustedMessages;
+  for (const item of batch) {
+    f.store.fail(item.id);
+    await f.drain();
+  }
+  expect(f.call.mock.calls.map(([, body]) => body?.thread_ts)).toEqual([first.root, "13.0"]);
+  expect(f.store.all("SELECT 1 FROM jobs WHERE state='failed'")).toHaveLength(3);
+});
+
 it("revokes a stale queue receipt on manager rotation and ignores late cancellation", async () => {
   const f = fixture();
   const remove = vi.fn(async () => ({}) as never);
