@@ -176,6 +176,24 @@ it.each(["decision", "ui"] as const)("offers a card's own %s Oracle one tool and
   } finally { await harness.dispose(); }
 });
 
+it.each([["", "Oracle"], ["ui_", "UI Oracle"]])("offers a starting card Oracle its one tool before any history row: %ssession_type", async (prefix, name) => {
+  const { harness, catalog, db, trackerId } = await fixture();
+  try {
+    const full = await catalog("thr_oracle", "proj_oracle");
+    db.prepare(`INSERT INTO oracle_settings (tracker_id, ${prefix}session_type, ${prefix}card_project_id) VALUES (?, 'card', ?)`).run(trackerId, "proj_oracle");
+    const offered = async (title: string, project = "proj_oracle") => {
+      const ctx = makePluginAgentConfigurationContext();
+      ctx.thread.id = "thr_oracle";
+      ctx.thread.title = title;
+      ctx.project.id = project;
+      return (await harness.resolveAgentConfiguration(ctx)).tools.map(t => t.name);
+    };
+    expect(await offered(`${name} · EXA-1`)).toEqual(["work_board_answer_oracle_question"]);
+    expect(await offered("Notes on EXA-1")).toHaveLength(full.length);
+    expect(await offered(`${name} · EXA-1`, "proj_other")).toHaveLength(full.length);
+  } finally { await harness.dispose(); }
+});
+
 it.each(["", "ui_"])("keeps the full set for a former card Oracle that the settings name in %sthread_id", async prefix => {
   const { harness, catalog, db, taskId, trackerId } = await fixture();
   try {

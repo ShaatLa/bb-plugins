@@ -13,6 +13,7 @@ import { parameters as changeSetting } from "./config/manager-settings-tool";
 import { isOracleSession } from "./db/oracle-routes";
 import { PLAN_EXEMPTION_AUTHORIZE_TOOL } from "./plan-exemption/service";
 import { REVIEW_TOOL } from "./review/tool";
+import { ORACLE_NAMES } from "./shared/oracle";
 import { ORACLE_ANSWER_TOOL } from "./structured/oracle";
 import { isActiveRole, sessionRoleCatalog } from "./session-roles/catalog";
 import { CARD_SESSION_ROLE_TOOL } from "./session-roles/card-tool";
@@ -90,11 +91,16 @@ function profileFor(db: Database, project: string, thread: string): Profile {
 
 /**
  * A card's own Oracle answers one tool call and starts with that tool alone. A session the settings name as a permanent Oracle keeps the
- * full set, also when it once was a card's Oracle. No history row yet means the full set too.
+ * full set, also when it once was a card's Oracle. It answers in its first turn, before it has a history row: until then its project and
+ * title name it.
  */
-function isCardOracle(db: Database, thread: string): boolean {
-  return isOracleSession(db, thread)
-    && !db.prepare<[string, string], { one: number }>("SELECT 1 AS one FROM oracle_settings WHERE thread_id=? OR ui_thread_id=?").get(thread, thread);
+function isCardOracle(db: Database, project: string, thread: { id: string; title: string | null }): boolean {
+  const starting = () => db.prepare<[string, string | null, string, string, string | null, string], { one: number }>(
+    `SELECT 1 AS one FROM oracle_settings WHERE (session_type='card' AND card_project_id=? AND instr(?, ?)=1)
+       OR (ui_session_type='card' AND ui_card_project_id=? AND instr(?, ?)=1)`,
+  ).get(project, thread.title, `${ORACLE_NAMES.decision} · `, project, thread.title, `${ORACLE_NAMES.ui} · `);
+  return (isOracleSession(db, thread.id) || Boolean(starting()))
+    && !db.prepare<[string, string], { one: number }>("SELECT 1 AS one FROM oracle_settings WHERE thread_id=? OR ui_thread_id=?").get(thread.id, thread.id);
 }
 
 export function configureAgents(bb: BbPluginApi) {
@@ -102,7 +108,7 @@ export function configureAgents(bb: BbPluginApi) {
   bb.agents.configure(({ project, thread }) => {
     let profile: Profile = "full";
     try {
-      if (isCardOracle(db, thread.id)) return { tools: [ORACLE_ANSWER_TOOL], skills: ["work-board-oracle"] };
+      if (isCardOracle(db, project.id, thread)) return { tools: [ORACLE_ANSWER_TOOL], skills: ["work-board-oracle"] };
       profile = profileFor(db, project.id, thread.id);
     }
     catch { bb.log.warn("Could not read agent roles. Retaining full Work Board tool guidance."); }

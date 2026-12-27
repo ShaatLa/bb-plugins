@@ -387,9 +387,14 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
     if (((current.kind ?? "decision") !== "decision" && audience !== "ui") || current.spec) throw new OracleRefusal("This kind of question is answered by the owner.");
     if (current.withdrawnAt || current.supersededBy) throw new OracleRefusal("This question was withdrawn or replaced.");
     const settings = db.prepare<[string, string], { mode: string; thread_id: string | null; bb_project_id: string | null; generation: number }>(`SELECT mode, thread_id, bb_project_id, generation FROM ${ORACLE_BINDINGS} WHERE task_id=? AND audience=?`).get(task.id, audience);
+    const ref = { questionId: current.id, revision: current.revision, generation: settings?.generation ?? 0 };
+    // The revision in the brief of a session that is not bound yet: the only refusal worth repeating the call after.
+    if (settings?.mode === "autonomous" && !settings.thread_id && settings.bb_project_id === oracle.projectId && input.revision === current.revision && isQuestionOpen(current)) {
+      const route = liveRoute(db, ref, ["pending"]);
+      if (route?.delivery === "in_flight" && !route.thread_id) throw new OracleRefusal("Work Board has not registered this session yet. Nothing changed: make the same call again in a few seconds.");
+    }
     if (!settings || settings.mode !== "autonomous" || settings.thread_id !== oracle.threadId || settings.bb_project_id !== oracle.projectId)
       throw new OracleRefusal("This session is not authorized to answer this question.");
-    const ref = { questionId: current.id, revision: current.revision, generation: settings.generation };
     if (input.revision !== current.revision) throw new OracleRefusal("The revision is stale. Read the current question from the latest message and do not retry an old revision.");
     if (isQuestionOpen(current)) {
       const route = liveRoute(db, ref);

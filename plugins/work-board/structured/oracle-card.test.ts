@@ -3,7 +3,7 @@ import { writeOracleBinding, writeOracleCardSetting, writeOracleMode } from "../
 import { closureFixture, gate } from "../closure/fixture";
 import { getTaskCostSpans } from "../costs";
 import { deliveryHistory } from "../delivery";
-import { onThreadGone } from "./oracle";
+import { onThreadGone, rebuildSnapshot, recoverOracle } from "./oracle";
 import { registerOracleAnswerTool } from "./oracle-tool";
 
 const ORACLE_PROJECT = "proj_oracle";
@@ -22,7 +22,7 @@ async function setup(options: { mode?: "test" | "autonomous"; project?: string |
   const db = f.bb.storage.database();
   const starts: StartInput[] = [];
   /** How each start ends: held back by `hold`, refused or thrown; `status` is what the host then says of the new thread. */
-  const start = { hold: null as Promise<void> | null, outcome: "success" as "success" | "refused" | "thrown", status: "idle" as "idle" | "active" };
+  const start = { hold: null as Promise<void> | null, outcome: "success" as "success" | "refused" | "thrown", status: "idle" as "idle" | "active" | "error" };
   f.world.spawnGate = async (method, input) => {
     expect(method).toBe("tiers.start.v1");
     starts.push(input as StartInput);
@@ -68,7 +68,15 @@ async function setup(options: { mode?: "test" | "autonomous"; project?: string |
       .cards.find((entry) => entry.key === f.store.tasks.getTask(task.id)!.key)!;
     return { sessions: card.sessions, gaps: card.gaps.filter((gap) => gap === "session_times_incomplete" || gap === "role_unknown") };
   };
-  return { ...f, db, starts, start, structured, ask, route, sent, delivered, sessions, answer, answeredBy, logged, archived, history, times, archiveEvent, listed, cost, reported };
+  /** The question's block, wherever a session got it: the brief it was started with, or a message. */
+  const block = (questionId: string, revision = 1) => `"questionId":"${questionId}","revision":${revision},`;
+  const given = (questionId: string, revision = 1) => [...starts.map((entry) => entry.brief), ...f.world.sent.map((message) => message.text)].filter((text) => text.includes(block(questionId, revision))).length;
+  /** The session holds the question in its brief and no message carries it. */
+  const briefed = (session: number, questionId: string) => vi.waitFor(() => {
+    expect(starts[session - 1]!.brief).toContain(block(questionId));
+    expect(sessions()).toContain(`thr_oracle_${session}`);
+  });
+  return { ...f, db, starts, start, structured, block, given, briefed, ask, route, sent, delivered, sessions, answer, answeredBy, logged, archived, history, times, archiveEvent, listed, cost, reported };
 }
 
 describe("one Oracle session per card", () => {
@@ -85,9 +93,8 @@ describe("one Oracle session per card", () => {
     await f.delivered(first.id);
     await f.delivered(second.id);
     expect(f.starts).toEqual([{ projectId: ORACLE_PROJECT, tierProjectId: "proj_example", tier: "top", reasoningLevel: "high", permissionMode: "auto", title: "Oracle · EXA-1",
-      brief: "You are the Oracle of card EXA-1. Its decision questions will come to you as Work Board messages; wait for them." }]);
-    expect(f.sent("thr_oracle_1").join("\n")).toContain("First question?");
-    expect(f.sent("thr_oracle_1").join("\n")).toContain("Second question?");
+      brief: expect.stringMatching(/^You are the Oracle of card EXA-1\. The first decision question of this card is below: answer it now\. .*make the same call again in a few seconds.*\n\n\[bb message from plugin:work-board\]\n\n\[work-board:oracle-question:v1\]\n\{.*"prompt":"First question\?".*\}$/) }]);
+    expect(f.sent("thr_oracle_1")).toEqual([expect.stringContaining("Second question?")]);
     f.start.hold = null;
     const third = await f.ask(card, "Third question?");
     await f.delivered(third.id);
@@ -264,6 +271,8 @@ describe("the per-card Oracle's listing, cost and time", () => {
     f.world.failGet = true;
     const card = f.card();
     await f.ask(card);
+    // Sent after the binding, so its failed read is logged.
+    await f.ask(card, "Second question?");
     const asked = new Date().toISOString();
     await new Promise((resolve) => setTimeout(resolve, 5));
     held.open();
@@ -294,7 +303,8 @@ describe("the per-card Oracle's modes and archive", () => {
     const f = await setup({ mode: "test" });
     const card = f.card();
     const question = await f.ask(card);
-    await vi.waitFor(() => expect(f.sent("thr_oracle_1")).toHaveLength(1));
+    await f.briefed(1, question.id);
+    expect(f.sent("thr_oracle_1")).toEqual([]);
     expect(f.route(question.id)).toBeUndefined();
     expect(await f.answer("thr_oracle_1", card, question)).toMatchObject({ isError: true });
     expect(f.answeredBy(card, question.id)).toBeNull();
@@ -393,7 +403,7 @@ describe("the per-card Oracle's modes and archive", () => {
     await f.archived("thr_oracle_1");
     expect(f.sent("thr_oracle_1")).toEqual([]);
     expect(f.route(first.id)).toMatchObject({ state: "released" });
-    expect(f.sent("thr_oracle_2").join("\n")).toContain("After reopening?");
+    expect(f.starts[1]!.brief).toContain("After reopening?");
     expect(f.sessions()).toEqual(["thr_oracle_2"]);
   });
 
@@ -446,14 +456,12 @@ describe("the per-card Oracle's authority and failures", () => {
   it.each(["autonomous", "test"] as const)("forgets a session that delivery finds archived, in %s mode, and starts another for the next question", async (mode) => {
     const f = await setup({ mode });
     const card = f.card();
-    await f.ask(card);
-    await vi.waitFor(() => expect(f.sent("thr_oracle_1")).toHaveLength(1));
+    await f.briefed(1, (await f.ask(card)).id);
     goneUnseen(f);
     const second = await f.ask(card, "Second question?");
     await vi.waitFor(() => expect(f.sessions()).toEqual([]));
     if (mode === "autonomous") expect(f.route(second.id)).toMatchObject({ state: "released", reason: "thread_archived" });
-    await f.ask(card, "Third question?");
-    await vi.waitFor(() => expect(f.sent("thr_oracle_2")).toHaveLength(1));
+    await f.briefed(2, (await f.ask(card, "Third question?")).id);
     expect(f.sessions()).toEqual(["thr_oracle_2"]);
   });
 
@@ -472,6 +480,8 @@ describe("the per-card Oracle's authority and failures", () => {
     const f = await setup();
     const first = f.card("First");
     const second = f.card("Second");
+    await f.delivered((await f.ask(first, "Start A?")).id);
+    await f.delivered((await f.ask(second, "Start B?")).id);
     const sending = gate();
     f.harness.sdk.stub("threads.send", async () => { await sending.promise; return { delivery: "sent" }; });
     const a = await f.ask(first, "Card A?");
@@ -515,14 +525,34 @@ describe("the per-card Oracle's authority and failures", () => {
     expect(f.starts).toHaveLength(failure === "no project" ? 0 : 1);
   });
 
-  it("returns a question to the owner when a restart interrupted its start", async () => {
+  it("returns the brief's question to the owner when the first turn failed before the binding", async () => {
     const f = await setup();
+    f.start.status = "error";
+    const question = await f.ask(f.card());
+    await vi.waitFor(() => expect(f.route(question.id)).toMatchObject({ state: "released", reason: "thread_failed" }));
+  });
+
+  it("starts another session after a restart interrupted a start, and takes one answer", async () => {
+    const f = await setup();
+    // Never opened: the plugin that waits for it is gone.
     f.start.hold = gate().promise;
     const card = f.card();
-    const question = await f.ask(card);
-    await f.structured.recoverOracleRoutes();
-    expect(f.route(question.id)).toMatchObject({ state: "released", reason: "start_interrupted" });
-    expect(f.starts).toHaveLength(1);
+    const first = await f.ask(card, "First?");
+    const second = await f.ask(card, "Second?");
+    f.start.hold = null;
+    // A restart: the records stay, the start in memory does not.
+    await recoverOracle(Object.create(f.bb) as typeof f.bb, (id) => rebuildSnapshot(f.db, f.structured.listQuestions(card.id).find((question) => question.id === id)!));
+    await f.delivered(first.id);
+    await f.delivered(second.id);
+    expect(f.starts).toHaveLength(2);
+    expect(f.sessions()).toEqual(["thr_oracle_2"]);
+    // The interrupted brief held one of the two; the new session gets each of them once.
+    expect(f.given(first.id) + f.given(second.id)).toBe(3);
+    expect(f.sent("thr_oracle_1")).toEqual([]);
+    expect(await f.answer("thr_oracle_1", card, first)).toMatchObject({ isError: true });
+    expect(f.answeredBy(card, first.id)).toBeNull();
+    expect((await f.answer("thr_oracle_2", card, first)).isError).toBeUndefined();
+    expect(f.answeredBy(card, first.id)).toBe("Oracle");
   });
 
   it("refuses the linked project and keeps a permanent Oracle's question through a per-card project change", async () => {
@@ -536,5 +566,73 @@ describe("the per-card Oracle's authority and failures", () => {
     writeOracleCardSetting(f.bb, f.project.id, "cardProject", OTHER_PROJECT);
     expect(f.route(question.id)).toMatchObject({ state: "assigned", thread_id: "thr_permanent" });
     expect(f.starts).toEqual([]);
+  });
+});
+
+describe("the question a card's Oracle is started for", () => {
+  const RETRY = "Work Board has not registered this session yet. Nothing changed: make the same call again in a few seconds.";
+  const said = (result: { content: Array<{ text: string }> }) => result.content[0]!.text;
+  const held = async (mode: "autonomous" | "test" = "autonomous") => {
+    const f = await setup({ mode });
+    const hold = gate();
+    f.start.hold = hold.promise;
+    const card = f.card();
+    const question = await f.ask(card, "First?");
+    const reissue = async () => (await f.structured.handlers.updateQuestion({ questionId: question.id, revision: question.revision, prompt: "First, reworded?", steps: [], mode: "single", options: question.options, authorName: "You" } as never)).question;
+    return { ...f, hold, card, question, reissue };
+  };
+
+  it("is in the brief and no message, and the session answers it", async () => {
+    const f = await setup();
+    const card = f.card();
+    const question = await f.ask(card);
+    await f.delivered(question.id);
+    expect(f.starts[0]!.brief).toContain(f.block(question.id));
+    expect(f.world.sent).toEqual([]);
+    expect((await f.answer("thr_oracle_1", card, question)).isError).toBeUndefined();
+    expect(f.answeredBy(card, question.id)).toBe("Oracle");
+  });
+
+  it.each(["autonomous", "test"] as const)("is not sent again with the questions that came during the start, in %s mode", async (mode) => {
+    const f = await held(mode);
+    const second = await f.ask(f.card, "Second?");
+    const reworded = await f.reissue();
+    f.hold.open();
+    await vi.waitFor(() => expect(f.sent("thr_oracle_1")).toHaveLength(2));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(f.sent("thr_oracle_1")).toHaveLength(2);
+    expect([f.given(f.question.id), f.given(second.id), f.given(f.question.id, reworded.revision)]).toEqual([1, 1, 1]);
+  });
+
+  it("is answered only once the session is registered: until then the answer says to call again", async () => {
+    const f = await held();
+    for (const extra of [{}, { selectedOptionIds: undefined, cannotDecide: true }]) {
+      const early = await f.answer("thr_oracle_1", f.card, f.question, extra);
+      expect(early).toMatchObject({ isError: true });
+      expect(said(early)).toBe(RETRY);
+    }
+    expect(f.route(f.question.id)).toMatchObject({ state: "pending", delivery: "in_flight", thread_id: "" });
+    f.hold.open();
+    await f.delivered(f.question.id);
+    expect((await f.answer("thr_oracle_1", f.card, f.question)).isError).toBeUndefined();
+    expect(f.answeredBy(f.card, f.question.id)).toBe("Oracle");
+  });
+
+  it.each(["reissued", "withdrawn", "answered by the owner"] as const)("is refused for good once it was %s during the start", async (how) => {
+    const f = await held();
+    const { question } = f;
+    const current = how === "reissued" ? await f.reissue() : question;
+    if (how === "withdrawn") await f.structured.handlers.withdrawQuestion({ taskId: f.card.id, questionId: question.id, revision: 1, reason: "No longer needed", authorName: "You" } as never);
+    if (how === "answered by the owner") await f.structured.handlers.answerQuestion({ questionId: question.id, revision: 1, selectedOptionIds: [question.options[1]!.id], authorName: "You" } as never);
+    const early = await f.answer("thr_oracle_1", f.card, question);
+    expect(early).toMatchObject({ isError: true });
+    expect(said(early)).not.toBe(RETRY);
+    f.hold.open();
+    if (how !== "reissued") return;
+    await f.delivered(question.id);
+    expect(f.sent("thr_oracle_1")).toEqual([expect.stringContaining(f.block(question.id, current.revision))]);
+    expect(await f.answer("thr_oracle_1", f.card, question)).toMatchObject({ isError: true });
+    expect(f.answeredBy(f.card, question.id)).toBeNull();
+    expect((await f.answer("thr_oracle_1", f.card, current)).isError).toBeUndefined();
   });
 });

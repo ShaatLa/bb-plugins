@@ -331,7 +331,9 @@ describe("one UI Oracle session per card", () => {
       ["UI Oracle · EXA-1", "You are the UI Oracle of card EXA-1, not the decision Oracle"],
     ]);
     expect(f.starts[1]!.brief).toContain("instructions/ui/role.md");
-    expect(f.uiBlocks("thr_card_oracle_2")).toHaveLength(1);
+    expect(f.starts[1]!.brief).toContain(`${UI_ORACLE_PREFIX}{`);
+    expect(f.starts[1]!.brief).toContain(`"questionId":"${ui.id}"`);
+    expect(f.sent("thr_card_oracle_2")).toEqual([]);
     const view = await f.structured.handlers.listQuestions({ taskId: f.card.id });
     expect(view).toMatchObject({ oracleThreadId: "thr_card_oracle_1", uiOracleThreadId: "thr_card_oracle_2" });
 
@@ -344,6 +346,18 @@ describe("one UI Oracle session per card", () => {
 
     await f.close(f.card);
     await vi.waitFor(() => expect([...f.world.archived].sort()).toEqual(["thr_card_oracle_1", "thr_card_oracle_2"]));
+  });
+});
+
+describe("the question a card's UI Oracle is started for", () => {
+  it("is in the brief and no message, and the session answers it", async () => {
+    const f = await setup({ perCard: true });
+    const question = await f.check({ ui: true, mockup: f.attach() });
+    await f.delivered(question.id);
+    expect(f.starts[0]!.brief).toContain(`"questionId":"${question.id}"`);
+    expect(f.world.sent).toEqual([]);
+    expect((await f.answer("thr_card_oracle_1", question, 0)).isError).toBeUndefined();
+    expect(f.saved(question.id)).toMatchObject({ answeredBy: "UI Oracle" });
   });
 });
 
@@ -369,7 +383,7 @@ describe("asking and settings", () => {
     const f = await setup({ perCard: true });
     const added = await f.harness.runCli(["question", "add", "EXA-1", "--kind", "check", "--ui", "--mockup", f.attach(), "--prompt", "Is it right?"]);
     expect(added.exitCode, added.stderr).toBe(0);
-    await vi.waitFor(() => expect(f.uiBlocks("thr_card_oracle_1")).toHaveLength(1));
+    await vi.waitFor(() => expect(f.starts[0]?.brief).toContain(UI_ORACLE_PREFIX));
     await vi.waitFor(async () => expect((await f.harness.runCli(["threads", "EXA-1"])).stdout).toContain("UI Oracle · EXA-1"));
   });
 

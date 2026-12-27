@@ -275,8 +275,8 @@ type Start = { joined: OracleSnapshot[]; done: Promise<string | undefined> };
 const starts = new WeakMap<BbPluginApi, Map<string, Start>>();
 
 /**
- * The card's own session: the bound one gets the question; otherwise the question joins the start in flight, or begins one. The session is
- * bound before it is asked anything, so it never sees a question it may not answer yet.
+ * The card's own session: the bound one gets the question; otherwise the question joins the start in flight, or begins one. The question that
+ * begins it goes in the session's brief; a joined one is sent once the session is bound.
  */
 async function dispatchCard(bb: BbPluginApi, snapshot: OracleSnapshot): Promise<void> {
   try {
@@ -289,13 +289,17 @@ async function dispatchCard(bb: BbPluginApi, snapshot: OracleSnapshot): Promise<
       const key = [taskId, trackerId, binding.audience, binding.generation, binding.mode === "autonomous" ? closed : ""].join("\u0000");
       let running = starts.get(bb);
       if (!running) starts.set(bb, running = new Map());
-      let start = running.get(key);
-      if (start) start.joined.push(snapshot);
-      else {
+      const start = running.get(key);
+      if (!start) {
+        // Claimed before the start, so nothing else sends the question that goes in the brief.
+        if (snapshot.route && !claimInFlight(bb, snapshot.route, "")) return;
         const joined = [snapshot];
         const begun: Start = { joined, done: startSession(bb, snapshot, closed, joined).finally(() => { if (running.get(key) === begun) running.delete(key); }) };
-        running.set(key, start = begun);
+        running.set(key, begun);
+        await begun.done;
+        return;
       }
+      start.joined.push(snapshot);
       threadId = await start.done;
     }
     if (threadId) deliver(bb, { ...snapshot, binding: { ...binding, thread_id: threadId } });
@@ -310,6 +314,17 @@ function startFailed(bb: BbPluginApi, joined: readonly OracleSnapshot[], reason:
     bb.log.warn(`oracle_start_failed tracker=${snapshot.trackerId} question=${snapshot.questionId} reason=${reason}`);
     if (snapshot.route) returnToOwner(bb, snapshot.route, "start_failed");
   }
+}
+
+/**
+ * The session's brief: its role and the question it is started for. It can answer before Work Board has bound it, so the brief says what to
+ * do then. The UI Oracle's project starts sessions as the decision Oracle, so its brief names its own role file.
+ */
+function briefOf(audience: OracleAudience, key: string, question: string): string {
+  const role = audience === "ui"
+    ? `You are the UI Oracle of card ${key}, not the decision Oracle. Read instructions/ui/role.md and follow it. The first question of this card is below: answer it now. Later mockup checks and interface decisions will come to you as Work Board messages.`
+    : `You are the Oracle of card ${key}. The first decision question of this card is below: answer it now. Later ones will come to you as Work Board messages.`;
+  return `${role} If the answer tool says this session is not registered yet, make the same call again in a few seconds; this overrides the instruction to stop on a rejection.\n\n${question}`;
 }
 
 /** Starts the session and binds it. The joined list still grows while this runs: the result touches only those questions. */
@@ -330,10 +345,7 @@ async function startSession(bb: BbPluginApi, first: OracleSnapshot, closedBefore
     const result = await callTierStart(bb, {
       projectId, tierProjectId: card.linked, tier: binding.card_tier, reasoningLevel: binding.card_reasoning, permissionMode: "auto",
       title: `${ORACLE_NAMES[binding.audience]} · ${card.key}`,
-      // The UI Oracle's project starts sessions as the decision Oracle, so its brief names its own role file.
-      brief: binding.audience === "ui"
-        ? `You are the UI Oracle of card ${card.key}, not the decision Oracle. Read instructions/ui/role.md and follow it. Mockup checks and interface decisions of this card will come to you as Work Board messages; wait for them.`
-        : `You are the Oracle of card ${card.key}. Its decision questions will come to you as Work Board messages; wait for them.`,
+      brief: briefOf(binding.audience, card.key, first.text),
     });
     if (result.outcome === "refused") { startFailed(bb, joined, result.reasonCode); return; }
     threadId = result.threadId;
@@ -358,8 +370,14 @@ async function startSession(bb: BbPluginApi, first: OracleSnapshot, closedBefore
     return "bound";
   })();
   bb.realtime.publish("threads:changed", { taskId });
-  void readOracleHistory(bb, threadId);
+  const read = readOracleHistory(bb, threadId);
   if (accepted === "bound") {
+    const { route } = first;
+    if (route) {
+      settleAccepted(bb, route);
+      // A first turn that failed before the binding found no route of its own.
+      void read.then(thread => { if (thread?.status === "error") returnToOwner(bb, route, "thread_failed"); });
+    }
     bb.realtime.publish("tasks:changed", { taskId, projectId: trackerId });
     return threadId;
   }
@@ -380,11 +398,15 @@ function noteOracleHistory(bb: BbPluginApi, threadId: string, host: OracleHostTi
   if (taskId) bb.realtime.publish("threads:changed", { taskId });
 }
 
-/** One host read for a session's history; a failed read changes nothing, a session unknown to the host has ended. */
-async function readOracleHistory(bb: BbPluginApi, threadId: string): Promise<void> {
+/** One host read for a session's history; a failed read changes nothing, a session unknown to the host has ended. Returns the thread it read. */
+async function readOracleHistory(bb: BbPluginApi, threadId: string) {
   try {
     const read = await readThread(bb, threadId);
-    if ("thread" in read) { if (read.thread?.id === threadId) noteOracleHistory(bb, threadId, read.thread, false); return; }
+    if ("thread" in read) {
+      if (read.thread?.id !== threadId) return;
+      noteOracleHistory(bb, threadId, read.thread, false);
+      return read.thread;
+    }
     if (typeof read.error === "object" && read.error !== null && "code" in read.error && read.error.code === "thread_not_found") noteOracleHistory(bb, threadId, {}, true);
   } catch { bb.log.warn(`oracle_history_read_failed thread=${threadId}`); }
 }
@@ -422,8 +444,13 @@ export async function recoverOracle(bb: BbPluginApi, snapshotOf: (questionId: st
   await Promise.all([...history, ...rows.map(async row => {
     const ref = refOf(row);
     if (!liveRoute(db, ref)) return;
-    // A restart during the start of the card's session: it returns to the owner and is never started twice.
-    if (!row.thread_id) { returnToOwner(bb, ref, "start_interrupted"); return; }
+    // A restart during the start of the card's session: that session is never bound, so a new one starts with the question.
+    if (!row.thread_id) {
+      db.prepare("UPDATE oracle_routes SET delivery='queued', updated_at=? WHERE question_id=? AND revision=? AND generation=? AND state='pending' AND thread_id=''").run(nowIso(), ref.questionId, ref.revision, ref.generation);
+      const snapshot = snapshotOf(row.question_id);
+      if (snapshot?.route) await dispatchCard(bb, snapshot);
+      return;
+    }
     if (row.state === "pending" && row.delivery === "queued") {
       const snapshot = snapshotOf(row.question_id);
       if (snapshot?.route && snapshot.route.revision === row.revision && snapshot.route.generation === row.generation) await dispatchAutonomous(bb, snapshot);
