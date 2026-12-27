@@ -1026,7 +1026,7 @@ function start(bb: BbPluginApi, migrationError: string | null) {
     });
   }
   bb.agents.contributeInstructions(() => INSTRUCTIONS);
-  registerCli(bb,{config,list,markRead,db,migrationStatus:()=>migrationStatus(bb,db,migrationError),status:(threadId?:string)=>{
+  registerCli(bb,{config,list,markRead,db,migrationError,migrationStatus:()=>migrationStatus(bb,db,migrationError),status:(threadId?:string)=>{
     if (threadId) {const row=db.prepare('SELECT last_seq AS lastSeq,last_error AS lastError FROM threads_state WHERE thread_id=?').get(threadId) as {lastSeq:number;lastError:string|null}|undefined; return {threadId,tracked:!!row,archived:!!db.prepare('SELECT 1 FROM archived_threads WHERE thread_id=?').get(threadId),...row,items:(db.prepare('SELECT count(*) AS n FROM items WHERE thread_id=?').get(threadId) as {n:number}).n};}
     const n=(sql:string)=>(db.prepare(sql).get() as {n:number}).n, archived=n('SELECT count(*) AS n FROM threads_state WHERE thread_id IN (SELECT thread_id FROM archived_threads)');
     // Errors are capped so the output stays small; --thread shows one in full.

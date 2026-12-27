@@ -1,6 +1,6 @@
 import type { createConfig } from './config';
 import { cliCommand, defineCli, type BbPluginApi } from '@get-bb/plugin-sdk';
-import { ACTIVE_THREAD_SQL, OWNER_ITEM_SQL } from './ingest';
+import { ACTIVE_THREAD_SQL, OPEN_ITEM_SQL, OWNER_ITEM_SQL } from './ingest';
 import { inputs, viewSchema, type ListInput, type ListResult } from './contract';
 import type { z } from 'zod';
 import type Database from 'better-sqlite3';
@@ -10,6 +10,7 @@ type Api = {
   markRead(input: z.infer<typeof inputs.markRead>): {ok:true;count?:number};
   status(threadId?: string): unknown;
   migrationStatus(): unknown;
+  migrationError: string | null;
   db: Database.Database;
 };
 export function registerCli(bb: BbPluginApi, api: Api) {
@@ -29,6 +30,21 @@ export function registerCli(bb: BbPluginApi, api: Api) {
       const result=await api.list(inputs.list.parse({view:i.options.view ?? 'unread',threadId:i.options.thread,projectId:i.options.project,query:i.options.query,cursor:i.options.cursor,limit}));
       const lines=result.items.map(r=>`${r.id} ${r.status} ${r.threadTitle ?? r.threadId} ${r.question.replace(/\s+/g,' ').slice(0,160)}`).join('\n') || 'No items.';
       return {exitCode:0,stdout:i.options.json ? JSON.stringify(result) : lines+(result.nextCursor ? `\nMore: --cursor ${result.nextCursor}` : '')};
+    }}),
+    attention:cliCommand({summary:'What waits for the owner in one project: counts as JSON, without texts',options:{project:{type:'string',description:'Project id (proj_…)'},ids:{type:'boolean',description:'Also list threadId, id, status and failed'}},run(i){
+      const project=i.options.project ?? '';
+      if (!/^proj_[A-Za-z0-9_-]+$/.test(project)) throw new Error('Use attention --project proj_… [--ids]');
+      // A failed import leaves earlier rows out of the store, so a total could be short.
+      if (api.migrationError) throw new Error(`Data migration failed, totals are unknown: ${api.migrationError}`);
+      // One read of the stored rows: no pages, sync or SDK calls, so the answer is never partial.
+      const rows=api.db.prepare(`SELECT thread_id AS threadId,id,status,failed_at AS failedAt FROM items INDEXED BY items_open WHERE ${OPEN_ITEM_SQL} AND project_id=? AND ((kind='mine' AND status IN ('waiting','deferred')) OR (kind='for_me' AND status='open' AND declined_at IS NULL)) AND ${ACTIVE_THREAD_SQL} AND ${OWNER_ITEM_SQL} ORDER BY created_at DESC,id DESC`).all(project) as {threadId:string;id:string;status:'waiting'|'deferred'|'open';failedAt:number|null}[];
+      const counts={waiting:0,deferred:0,open:0,failedAmongPending:0};
+      const items=rows.map(r=>{
+        const failed=r.status!=='open' && r.failedAt!==null;
+        counts[r.status]++; if (failed) counts.failedAmongPending++;
+        return [r.threadId,r.id,r.status,failed];
+      });
+      return {exitCode:0,stdout:JSON.stringify({project,counts,...(i.options.ids ? {columns:['threadId','id','status','failed'],items} : {})})};
     }}),
     get:cliCommand({summary:'Show one item in full',positionals:[{name:'id',description:'Item id',required:true}],options:{json:{type:'boolean',description:'Return JSON'}},run(i){
       const r=api.db.prepare('SELECT id,kind,status,thread_id AS threadId,project_id AS projectId,question,answer,note,created_at AS createdAt,answered_at AS answeredAt FROM items WHERE id=?').get(i.positionals.id) as {id:string;kind:string;status:string;threadId:string;question:string;answer:string|null;note:string|null}|undefined;

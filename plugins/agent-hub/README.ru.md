@@ -49,6 +49,7 @@ bb agent-hub get ID [--json]
 bb agent-hub read <ids...> | --all [--thread ID]
 bb agent-hub status [--thread ID]
 bb agent-hub digest [--since 24h|7d|ISO-дата] [--json]
+bb agent-hub attention --project ID [--ids]   # JSON: сколько ждёт вас в одном проекте; --ids перечисляет записи без текстов
 bb plugin install git:https://github.com/ShaatLa/bb-plugins.git@0.x --plugin agent-hub --tag-prefix agent-hub/
 ```
 

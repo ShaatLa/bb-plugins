@@ -54,6 +54,7 @@ CLI:
 - `bb agent-hub status [--thread ID]`
 - Read in small portions: `list` returns 20 items per page (`--limit`, `--cursor` from `More:`), `get ID` shows one item in full.
 - `bb agent-hub digest [--since 24h|7d|ISO-date] [--json]`
+- `bb agent-hub attention --project ID [--ids]`: JSON counts of what waits for the owner in one project (`waiting`, `deferred`, `open`, `failedAmongPending`); `--ids` adds `threadId`, `id`, `status`, `failed` without texts. A non-zero exit means the totals are unknown, not zero.
 
 Statuses: `mine` items are `waiting`, `deferred`, or `answered`; `for_me` items are `open` or `replied`; `update` items (the final message of a top-level turn that answered nothing of the user's: a child finished, another thread or a plugin wrote) are `answered`; saved items have status `saved`. Consecutive `update` items collapse into one "N background updates" group in the conversation, carry no unread state and are never pushed. Only an update from a turn that called `agent_hub_report` (or a plugin's notice) has `asks: true` and stays a separate, unread, pushed message; without that call the owner sees no mark.
 
