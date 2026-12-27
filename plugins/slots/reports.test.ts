@@ -193,7 +193,7 @@ it("tells a share of 25 % from a true 0 %, a missing map and no local runs", () 
 it("sums runs and slot time per machine to the millisecond of the full report, with and without a project", async () => {
   const since = NOW - 3_600_000;
   const shared = { leaseId: "lease-shared", hostId: "host_other", placement: "remote" as const };
-  const inputs = vi.fn(), places = vi.fn();
+  const reads = vi.fn();
   const h = await setup([
     // Starts before the window and ends inside it.
     place(since - 10_000, "use-101", { projectId: "proj_a" }), end(since + 7_001, "use-101"),
@@ -208,9 +208,8 @@ it("sums runs and slot time per machine to the millisecond of the full report, w
     place(since + 50_000, "use-108", { timed: undefined, projectId: "proj_a" }),
     place(NOW - 1000, "use-109", { projectId: "proj_a" }), end(NOW - 500, "use-109"),
   ], { store: dir => {
-    const store = new DiskStore(dir), readPlaces = store.places.bind(store), readInputs = store.inputs.bind(store);
-    store.places = (...args) => { places(); return readPlaces(...args); };
-    store.inputs = (...args) => { inputs(); return readInputs(...args); };
+    const store = new DiskStore(dir), read = store.read.bind(store);
+    store.read = (...args) => { reads(args[1]); return read(...args); };
     return store;
   } });
   // A live lease: measured up to now.
@@ -220,9 +219,9 @@ it("sums runs and slot time per machine to the millisecond of the full report, w
   for (const project of [undefined, "proj_a", "proj_b", "proj_idle"]) {
     const window = { since, ...(project ? { projectId: project } : {}) };
     const full = await h.invoke("placement", window) as Result<PlacementSummary>;
-    places.mockClear(); inputs.mockClear();
+    reads.mockClear();
     const short = await h.invoke("placement", { ...window, summary: true }) as Result<PlacementBrief>;
-    expect([places.mock.calls.length, inputs.mock.calls.length]).toEqual([1, 0]);
+    expect(reads.mock.calls).toEqual([[["place", "place-end"]]]);
     if (!full.ok || !short.ok) throw new Error("placement failed");
     const { data: f } = full, { data: s } = short;
     expect(s).toMatchObject({ since: f.since, total: f.total, localHostId: "local", measuredIntervals: f.time!.measuredIntervals, unmeasuredStarts: f.time!.unmeasuredStarts });

@@ -55,12 +55,11 @@ async function open() {
   for (const event of journal()) await appendFile(join(dir, `${new Date(event.at).toISOString().slice(0, 10)}.jsonl`), JSON.stringify(event) + "\n");
   let journalBytes = 0;
   const store = new DiskStore(dir);
-  // Every journal read scans the retained day files whole.
-  const scanned = async () => { for (const name of await readdir(dir)) if (name.endsWith(".jsonl")) journalBytes += (await stat(join(dir, name))).size; };
-  for (const method of ["logs", "places", "inputs"] as const) {
-    const read = store[method].bind(store) as (...args: unknown[]) => Promise<unknown>;
-    store[method] = (async (...args: unknown[]) => { await scanned(); return read(...args); }) as never;
-  }
+  // Every journal read scans whole the retained files of the days from its `since` on.
+  const scanned = async (since = 0) => { for (const name of await readdir(dir)) if (name.endsWith(".jsonl") && Date.parse(name.slice(0, 10)) + DAY > since) journalBytes += (await stat(join(dir, name))).size; };
+  const logs = store.logs.bind(store), read = store.read.bind(store);
+  store.logs = async (...args) => { await scanned(args[0]); return logs(...args); };
+  store.read = async (...args) => { await scanned(args[2]?.since); return read(...args); };
   const host = createFakePluginHost({ pluginId: "slots", agentSkillIds: ["slots"], sdk: {
     system: { config: async () => ({ primaryHostId: "local" }) },
     hosts: { get: async () => ({ ...makeHostResponse({ id: "local", name: "Work laptop" }), connectMachineId: null, threadStorageRootPath: null }) },

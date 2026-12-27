@@ -125,19 +125,27 @@ export class DiskStore {
   }
   async logs(since: number, limit: number, now: number, hostId?: string): Promise<AuditEvent[]> {
     const result: AuditEvent[] = [];
-    for await (const event of this.events(now)) {
+    for await (const event of this.events(now, since)) {
       if (event.at >= since && (!hostId || event.hostId === hostId)) {
         result.push(event); if (result.length > limit) result.shift();
       }
     }
     return result;
   }
-  /** Placement records oldest first; copies replayed after a crash are read once. */
-  async places(now: number, withEnds = false, keyOf: (event: AuditEvent) => string = placeKey, files?: string[]): Promise<AuditEvent[]> {
+  /**
+   * The retained events of `types`, oldest first, from one pass over the files of the days from `since` on (or over `files`,
+   * which then are not pruned); placement records with the same `keyOf` are read once, so a copy replayed after a crash counts once.
+   */
+  async read(now: number, types: AuditEvent["type"][], { since = 0, keyOf = placeKey, files }: { since?: number; keyOf?: (event: AuditEvent) => string; files?: string[] } = {}): Promise<AuditEvent[]> {
     const result: AuditEvent[] = [], seen = new Set<string>();
-    for await (const event of this.events(now, withEnds ? '"type":"place' : '"type":"place"', files)) {
-      const key = keyOf(event);
-      if ((event.type === "place" || (withEnds && event.type === "place-end")) && !seen.has(key)) { seen.add(key); result.push(event); }
+    for await (const event of this.events(now, since, types.map(type => `"type":"${type}"`), files)) {
+      if (!types.includes(event.type)) continue;
+      if (event.type === "place" || event.type === "place-end") {
+        const key = keyOf(event);
+        if (seen.has(key)) continue;
+        seen.add(key);
+      }
+      result.push(event);
     }
     return result;
   }
@@ -151,31 +159,15 @@ export class DiskStore {
       throw error;
     });
     // A replay from the state outbox may write the same record with its fields in another order.
-    const events = await this.places(now, true, event => JSON.stringify(Object.entries(event).sort(([a], [b]) => a.localeCompare(b))), kept);
+    const events = await this.read(now, ["place", "place-end"], { keyOf: event => JSON.stringify(Object.entries(event).sort(([a], [b]) => a.localeCompare(b))), files: kept });
     return { ...(kept.length ? { from: Date.parse(kept[0].slice(0, 10)) } : {}), events };
   }
-  /** Every retained `input` event, oldest first. */
-  async inputs(now: number): Promise<AuditEvent[]> {
-    const result: AuditEvent[] = [];
-    for await (const event of this.events(now, '"type":"input"')) if (event.type === "input") result.push(event);
-    return result;
-  }
-  /** The last 50 `observer-delivery` records, newest first. */
-  async deliveries(now: number): Promise<AuditEvent[]> {
-    const result: AuditEvent[] = [];
-    for await (const event of this.events(now, '"type":"observer-delivery"')) if (event.type === "observer-delivery") result.push(event);
-    return result.slice(-50).reverse();
-  }
-  /** Every retained `clock-resync` event, oldest first. */
-  async clocks(now: number): Promise<AuditEvent[]> {
-    const result: AuditEvent[] = [];
-    for await (const event of this.events(now, '"type":"clock-resync"')) if (event.type === "clock-resync") result.push(event);
-    return result;
-  }
-  private async *events(now: number, contains?: string, files?: string[]): AsyncGenerator<AuditEvent> {
+  /** `contains`: a line holding none of these is not parsed. A file holds one UTC day, so a day that ended before `since` is not opened. */
+  private async *events(now: number, since: number, contains?: string[], files?: string[]): AsyncGenerator<AuditEvent> {
     for (const name of files ?? await this.prune(now)) {
+      if (Date.parse(name.slice(0, 10)) + 86400000 <= since) continue;
       const lines = createInterface({ input: createReadStream(join(this.dir, name)), crlfDelay: Infinity });
-      for await (const line of lines) if (line && (!contains || line.includes(contains))) yield JSON.parse(line) as AuditEvent;
+      for await (const line of lines) if (line && (!contains || contains.some(text => line.includes(text)))) yield JSON.parse(line) as AuditEvent;
     }
   }
 }

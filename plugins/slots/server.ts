@@ -296,15 +296,12 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   let markReady!: () => void;
   const readiness = new Promise<void>(resolve => { markReady = resolve; });
   const DAY = 86_400_000;
-  /** `place` events of the last 24 h for status, and every retained retryOf target; rebuilt from disk at start. */
-  let placeEvents: AuditEvent[] = [];
-  const voided = new Set<string>();
-  /** Keys of place events the audit files hold, and of those already counted in memory. */
-  const persisted = new Set<string>(), remembered = new Set<string>();
-  const remember = (event: AuditEvent) => {
-    if (remembered.has(placeKey(event))) return;
-    remembered.add(placeKey(event)); placeEvents.push(event); if (event.retryOf) voided.add(event.retryOf);
-  };
+  /** `place` events of the last 24 h for status, keyed so a replayed copy counts once; rebuilt from disk at start. */
+  const dayPlaces = new Map<string, AuditEvent>();
+  const remember = (event: AuditEvent) => { dayPlaces.set(placeKey(event), event); };
+  const dropOldPlaces = (now: number) => { for (const [key, event] of dayPlaces) if (event.at < now - DAY) dayPlaces.delete(key); };
+  /** Keys of outbox events the audit files already hold, so writing the outbox does not repeat them. */
+  const persisted = new Set<string>();
   let disposed = false;
   const titles = new Map<string, { until: number; value: Promise<string> }>();
   // In memory only: the uses whose run waits for its work mirror. The wrapper repeats the report, so one that stops expires.
@@ -532,6 +529,8 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       if (event.type === "place" && event.hostId && event.hostId !== localHostId) remoteHosts.add(event.hostId);
     }
     state = { ...state, placeOutbox: [] };
+    persisted.clear();
+    dropOldPlaces(runtime.now());
     const serialized = JSON.stringify(state);
     await store.save(serialized);
     // A run granted on another machine checks that machine's spent cleanups before its command starts.
@@ -591,12 +590,15 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     const savedInputs = await store.loadInputs(), seenInputs = new Set<string>();
     inputRecords = savedInputs.flatMap(raw => { const parsed = inputRecordSchema.safeParse(raw); if (!parsed.success || seenInputs.has(parsed.data.useId)) return []; seenInputs.add(parsed.data.useId); return [parsed.data as InputRecord]; });
     if (inputRecords.length !== savedInputs.length) bb.log.warn(`Slots: ignored ${savedInputs.length - inputRecords.length} unreadable input record(s)`);
-    for (const event of await store.places(runtime.now(), true)) {
-      persisted.add(placeKey(event));
-      if (event.type === "place" && (event.at >= runtime.now() - DAY || event.retryOf)) remember(event);
+    const outbox = new Set((state.placeOutbox ?? []).map(placeKey));
+    const journal = await store.read(runtime.now(), ["place", "place-end", "observer-delivery"]);
+    for (const event of journal) {
+      if (event.type === "observer-delivery") continue;
+      if (outbox.has(placeKey(event))) persisted.add(placeKey(event));
+      if (event.type === "place" && event.at >= runtime.now() - DAY) remember(event);
     }
     await orphans.load();
-    deliveries = await store.deliveries(runtime.now());
+    deliveries = journal.filter(event => event.type === "observer-delivery").slice(-50).reverse();
     // Phase 1 only reads: no core transition runs and no notice leaves before every recipient is known to be alive.
     // Owners before holders, whatever the recipients are: a dead holder must never return a lease to a dead owner.
     const ids = new Set([...state.requests.map(r => r.threadId), ...state.leases.map(l => l.ownerThreadId), ...state.leases.map(l => l.holderThreadId), ...(settings.observerThreadId ? [settings.observerThreadId] : []), ...Object.values(settings.observerEventThreads ?? {})]);
@@ -982,7 +984,8 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
           pool.presence = { away: reading.away, idleMinutes: reading.idleMinutes, ...(reading.media.length ? { media: reading.media } : {}), extra, reason: reading.reason };
         }
         const now = runtime.now();
-        placeEvents = placeEvents.filter(event => event.at >= now - DAY);
+        dropOldPlaces(now);
+        const day = [...dayPlaces.values()];
         // A machine that left remoteHosts drops out at once, before the docker-health cycle clears its state.
         if (snapshot.disk) snapshot.disk = Object.fromEntries(Object.entries(snapshot.disk).filter(([id]) => id === localHostId || Object.hasOwn(settings.hosts, id)));
         if (snapshot.dockerHealth) snapshot.dockerHealth = Object.fromEntries(Object.entries(snapshot.dockerHealth).filter(([id]) => id === localHostId || Object.hasOwn(settings.hosts, id)));
@@ -991,7 +994,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
           .map(id => dockerHostView(id, id !== localHostId, dockerTargetList.find(target => target.hostId === id)?.requested ?? "off", state.hosts[id]?.dockerHealth, now));
         const spentInputs = inputRecords.filter(r => r.status !== "staged");
         for (const [useId, wait] of mirrorWaits) if (wait.until <= now) mirrorWaits.delete(useId);
-        return { ok: true, data: { ...snapshot, ...(mirrorWaits.size ? { mirrorWaits: Object.fromEntries([...mirrorWaits].map(([useId, wait]) => [useId, wait.since])) } : {}), ...(spentInputs.length ? { inputStaging: structuredClone(spentInputs) } : {}), ...(deliveries.length ? { deliveries: structuredClone(deliveries) } : {}), dockerHosts, hostSettings, localHostId, deviceHosts: settings.deviceHosts, modelHoldMinutes: settings.modelHoldMinutes, settingsWarnings, watcher: watcher.diagnostics(), orphans: orphans.report([localHostId, ...Object.keys(settings.hosts)]), placementDay: placementSummary(placeEvents, now - DAY, now + 1, voided) } };
+        return { ok: true, data: { ...snapshot, ...(mirrorWaits.size ? { mirrorWaits: Object.fromEntries([...mirrorWaits].map(([useId, wait]) => [useId, wait.since])) } : {}), ...(spentInputs.length ? { inputStaging: structuredClone(spentInputs) } : {}), ...(deliveries.length ? { deliveries: structuredClone(deliveries) } : {}), dockerHosts, hostSettings, localHostId, deviceHosts: settings.deviceHosts, modelHoldMinutes: settings.modelHoldMinutes, settingsWarnings, watcher: watcher.diagnostics(), orphans: orphans.report([localHostId, ...Object.keys(settings.hosts)]), placementDay: placementSummary(day, now - DAY, now + 1, voidedRuns(day)) } };
       }
       if (method === "runBind") return { ok: true, data: await orphans.bind({ threadId: p.threadId, useId: p.useId, regId: p.regId, pid: p.pid, launcherPid: p.launcherPid, why: p.why }) };
       if (method === "runRegister") return { ok: true, data: await orphans.register(p.threadId, p.useId, p.hostId) };
@@ -999,14 +1002,15 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       // Device registration belongs to local-models; it is an RPC only, not an agent tool or CLI command.
       if (method === "devices") return p.devices ? transition({ type: "devices", hostId: localHostId, devices: p.devices }) : { ok: true, data: { devices: deviceList(state, localHostId) } };
       if (method === "placement") {
-        const now = runtime.now(), events = await store.places(now, true);
-        const since = p.since ?? now - DAY, until = p.until ?? now + 1;
         if (p.projectId !== undefined && !(await bb.sdk.projects.list()).some(project => project.id === p.projectId)) return invalid(`Unknown project ${p.projectId}; pass a BB project ID`);
+        // The short view returns before input transport is counted, so it asks for no input records.
+        const now = runtime.now(), events = await store.read(now, p.summary ? ["place", "place-end"] : ["place", "place-end", "input"]);
+        const since = p.since ?? now - DAY, until = p.until ?? now + 1;
         const { unknownProject, ...time } = placementTime(events, state.leases, since, until, now, p.projectId);
         const summary = placementSummary(events, since, until, voidedRuns(events), p.projectId);
         if (summary.project && unknownProject) Object.assign(summary.project.unknown, unknownProject);
         if (p.summary) return { ok: true, data: placementBrief(summary, time, localHostId) };
-        const carried = inputTransportSummary(await store.inputs(now), since, until, inputRecords, p.projectId, now);
+        const carried = inputTransportSummary(events, since, until, inputRecords, p.projectId, now);
         return { ok: true, data: { ...summary, time, ...(carried ? { inputTransport: carried } : {}) } };
       }
       if (method === "input") {
@@ -1521,7 +1525,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
           // The digest covers everything since the last one, read from the audit files (14 days kept), even after a long pause.
           if (state.lastDigestAt === undefined || now - state.lastDigestAt >= DAY) {
             const since = state.lastDigestAt ?? now;
-            const events = state.lastDigestAt === undefined ? [] : [...await store.places(now), ...await store.clocks(now)].filter(event => event.at >= since);
+            const events = state.lastDigestAt === undefined ? [] : (await store.read(now, ["place", "clock-resync"], { since })).filter(event => event.at >= since);
             await transition({ type: "digest", hostId: localHostId, events });
           }
           await store.prune(now);
