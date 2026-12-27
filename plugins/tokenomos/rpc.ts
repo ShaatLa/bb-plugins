@@ -144,8 +144,9 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
     return saved?.length ? saved : REFERENCE_MODELS.map(model => ({ model, label: model, provider: null }));
   };
   // A room query asks for a score now: stale or just-reset numbers get one bounded chance to be replaced before it
-  // is answered. The whole path, route read included, has this long; what is still unproven is unknown.
-  const ROOM_BUDGET_MS = 2_000, READ_TIMEOUT_MS = 8_000;
+  // is answered. The whole path, route read included, has this long; what is still unproven is unknown. The forecast
+  // blocks no start, so it waits longer, long enough for a collection that takes 5-8 s; the rest of its 9 s answers.
+  const ROOM_BUDGET_MS = 2_000, FORECAST_BUDGET_MS = 8_500, READ_TIMEOUT_MS = 8_000;
   const until = async <T>(p: Promise<T>, ms: number) => {
     let timer: unknown;
     try { return await Promise.race([p, new Promise<undefined>(resolve => { timer = setTimeout(resolve, Math.max(0, ms)); })]); } finally { clearTimeout(timer as number); }
@@ -171,8 +172,8 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
    * The cache for a room question, after one bounded chance to replace readings that are only stale or just reset.
    * `read` fetches the route evidence once; `needsOf` says what a newer observation would settle, at a given moment.
    */
-  const roomSnapshot = async <P>(start: number, read: (timeoutMs: number) => Promise<P>, needsOf: (pool: P, now: number, accounts: LimitAccount[]) => { account: LimitAccount; need: Need; source?: Source }[]) => {
-    const deadline = start + ROOM_BUDGET_MS;
+  const roomSnapshot = async <P>(start: number, read: (timeoutMs: number) => Promise<P>, needsOf: (pool: P, now: number, accounts: LimitAccount[]) => { account: LimitAccount; need: Need; source?: Source }[], budget = ROOM_BUDGET_MS) => {
+    const deadline = start + budget;
     await until(machinesKnown ??= refreshMachines(), deadline - Date.now());
     // As for any reader, a snapshot a minute old starts the ordinary collection; it is not started more often.
     // With no snapshot at all there is nothing to judge, so the first collection is awaited, within the budget.
@@ -382,7 +383,7 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
       // By source scope, not `host`: an account that several other machines report has no host and is still not here.
       const member = (a: LimitAccount) => !!a.sourceScopes?.some(({ scope }) => scope?.kind === 'shared' || scope?.kind === 'host' && scope.hostId === hostId);
       const here = (all: LimitAccount[]) => all.filter(member);
-      const room = await roomSnapshot(start, async () => null, (_, now, accounts) => forecastNeeds(here(accounts), now));
+      const room = await roomSnapshot(start, async () => null, (_, now, accounts) => forecastNeeds(here(accounts), now), FORECAST_BUDGET_MS);
       const who = { version: 1 as const, hostId, now: room.now };
       if (failed === 'all' || failed.size) return { ...who, state: 'unknown' as const, reasonCode: 'collection_failed' as const, accounts: here(room.all).filter(a => lost(a.source)).map(accountRef) };
       // No collection finished within the budget: nothing is known yet, which is not the same as no subscriptions.

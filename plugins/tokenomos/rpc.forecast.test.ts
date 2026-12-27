@@ -25,14 +25,14 @@ const source = (plugin: string, providerId: string, reading: Reading, rest: Part
 const claude = (windows: Win[] = [weekly(20)], rest: Partial<Res> = {}) => source('provider-claude-code', 'claude-code', { observedAt: AT, windows }, { plan: { id: 'max', multiplier: 20 }, ...rest });
 const codex = (windows: Win[] = [weekly(30, 0.75)], rest: Partial<Res> = {}) => source('provider-codex', 'codex', { observedAt: AT, windows }, { plan: { id: 'pro' }, ...rest });
 
-type State = { discoveryFails: boolean; discoveryDelay: number; listFails: Set<string>; listDelay: number; configDelay: number };
+type State = { discoveryFails: boolean; discoveryDelay: number; listFails: Set<string>; listDelay: number; configDelay: number; settingsDelay: number };
 type Forecast = z.infer<typeof forecastSchema>;
 let close: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const c of close) await c(); close = []; });
 
 async function world(resources: Res[], o: { sizes?: string; pool?: unknown[]; state?: Partial<State>; outside?: boolean } = {}) {
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] }); vi.setSystemTime(NOW);
-  const state: State = { discoveryFails: false, discoveryDelay: 0, listFails: new Set(), listDelay: 0, configDelay: 0, ...o.state };
+  const state: State = { discoveryFails: false, discoveryDelay: 0, listFails: new Set(), listDelay: 0, configDelay: 0, settingsDelay: 0, ...o.state };
   const forced: string[] = [];
   const sleep = (ms: number | undefined) => ms ? new Promise(resolve => setTimeout(resolve, ms)) : undefined;
   const rpc = async ({ pluginId, method, input }: { pluginId: string; method: string; input: { resourceId?: string; refresh?: boolean } }) => {
@@ -62,6 +62,8 @@ async function world(resources: Res[], o: { sizes?: string; pool?: unknown[]; st
     }, callRpc: rpc } } as never });
   const db = bb.storage.database(); bb.storage.migrate(db, MIGRATIONS);
   const settings = bb.settings.define({ rawRetentionDays: { type: 'number', default: 30, label: 'Raw' }, referenceModel: { type: 'string', default: 'claude-sonnet-5-5', label: 'Reference' }, includeOutsideBb: { type: 'boolean', default: o.outside ?? false, label: 'Outside' }, priceOverrides: { type: 'string', default: '{}', label: 'Overrides' }, planMultipliers: { type: 'string', default: o.sizes ?? 'pro=5', label: 'Sizes' } });
+  const get = settings.get.bind(settings);
+  settings.get = async () => { await sleep(state.settingsDelay); return get(); };
   registerRpc(bb, db, settings);
   close.push(async () => { await harness.lifecycle.dispose(); vi.useRealTimers(); });
   /** Starts a call and lets the fake time of the targeted reads' budget pass. */
@@ -247,6 +249,72 @@ describe('limits.forecast.v1', () => {
     expect(await t.usual()).toEqual(unknown('no_spend'));
     t.db.prepare("DELETE FROM cursor WHERE name='backfill-progress'").run();
     expect(await t.usual()).toEqual(unknown('backfill_running'));
+  });
+});
+
+describe('waiting for a collection already running', () => {
+  /** Two subscriptions, the second left stale by a failed read, whose next collection is a minute due. */
+  async function stale() {
+    const second = source('provider-antigravity', 'antigravity', { observedAt: AT, windows: [weekly(30)] });
+    const t = await world([claude(), second], { sizes: 'pro=5, antigravity=1' });
+    known(await t.forecast());
+    second.fails = true;
+    at(NOW + 61 * S);
+    await t.forecast();
+    expect(await t.forecast()).toMatchObject({ reasonCode: 'not_fresh' });
+    second.fails = false;
+    at(NOW + 130 * S);
+    return { ...t, second };
+  }
+  /** The answer of a call and the fake time it took. */
+  async function timed<T>(call: () => Promise<unknown>) {
+    const begun = Date.now();
+    const done = call().then(value => ({ value: value as T, ms: Date.now() - begun }));
+    await vi.advanceTimersByTimeAsync(10_000);
+    return done;
+  }
+  const call = (t: Awaited<ReturnType<typeof world>>, method: string, input: object) => () => t.harness.behavior.callRpc(method, input, asPlugin);
+  const antigravity = { providerId: 'antigravity', modelId: 'gemini-4-neon', familyKey: 'neon' };
+
+  it('answers the forecast once a read of 7 s replaces the stale reading', async () => {
+    const t = await stale();
+    t.second.collectDelay = 7 * S;
+    const { value, ms } = await timed<Forecast>(call(t, 'limits.forecast.v1', {}));
+    expect(known(value).subscriptions).toHaveLength(2);
+    expect(ms).toBe(7 * S);
+  });
+
+  it.each([['fails', true, 5 * S, 5_100], ['takes longer than the budget', false, 12 * S, 9 * S]])(
+    'is not_fresh, naming the subscription, when the read %s', async (_, fails, collectDelay, latest) => {
+      const t = await stale();
+      Object.assign(t.second, { fails, collectDelay });
+      t.state.settingsDelay = 100; // the work after the wait counts too
+      const { value, ms } = await timed<Forecast>(call(t, 'limits.forecast.v1', {}));
+      expect(value).toMatchObject({ state: 'unknown', reasonCode: 'not_fresh', accounts: [{ accountId: 'antigravity\0acct-antigravity', label: 'antigravity' }] });
+      expect(ms).toBeLessThanOrEqual(latest);
+    });
+
+  it('answers the forecast at once while fresh readings are collected again', async () => {
+    const res = claude();
+    const t = await world([res]);
+    known(await t.forecast());
+    res.collectDelay = 7 * S;
+    at(NOW + 61 * S);
+    const { value, ms } = await timed<Forecast>(() => t.harness.behavior.callRpc('limits.forecast.v1', {}, asPlugin));
+    known(value);
+    expect(ms).toBe(0);
+  });
+
+  it.each([
+    ['limits.room.v2', { hostId, candidates: [antigravity] }],
+    ['limits.preferred.v1', {}],
+    ['limits.get', { hostId, roomFor: [{ ...antigravity, route: 'direct' }] }],
+  ] as const)('keeps the 2 s budget of %s', async (method, input) => {
+    const old = { observedAt: NOW - 31 * M, windows: [win('7d · Gemini Models', 'custom', 30, AT + L / 2, 'gemini models')] };
+    const t = await world([source('provider-antigravity', 'antigravity', old, { forcedDelay: 7 * S })], { sizes: 'antigravity=1' });
+    await t.harness.behavior.callRpc('limits.get', {}, asPlugin); // a first collection, with nothing to wait for
+    expect((await timed(call(t, method, input))).ms).toBe(2 * S);
+    expect(t.forced).toEqual(['res-antigravity']);
   });
 });
 
