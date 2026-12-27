@@ -7,6 +7,7 @@ import { AgentHubSettings } from './settings-section';
 import { usePreferences } from './use-preferences';
 import { registerChatCommands } from './chat-commands';
 import './touch.css';
+import { watchAgentHubStyles } from './style-scope';
 import { MessageCopy, messageLink } from './message-copy';
 import { useThreadCommands, commandMention } from './thread-commands';
 import { AgentHubContacts } from './contacts';
@@ -35,6 +36,8 @@ import { deliveryError } from './delivery';
 import { useStoredState } from './lib/stored-state';
 import { parseInlineComments } from './inline-comments';
 import { ComposerThread } from './rich-editor';
+
+if (typeof document !== 'undefined') watchAgentHubStyles(document);
 
 const emptyCopy: Record<View, [IconName, string, string]> = {
   unread: ['MailOpen', 'All caught up', 'New answers will show up here.'],
