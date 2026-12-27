@@ -467,6 +467,15 @@ it("lets any person confirm an alert's offer, once per thread, and never the bot
   const second = await f.next();
   await f.fetch(second.id);
   expect(await f.act("offer", second.id)).toContain("already has a task");
+  f.task.status = "in_progress";
+  await f.intake.react(await f.intake.complete());
+  f.task.status = project.workflowPolicy.doneStatus;
+  await f.intake.react(await f.intake.complete());
+  expect(f.of("reactions.add")).toEqual([
+    { channel: "CONE", timestamp: "11.0", name: "workingonit" },
+    { channel: "CONE", timestamp: "11.0", name: "white_check_mark" },
+  ]);
+  expect(f.of("reactions.remove")).toEqual([{ channel: "CONE", timestamp: "11.0", name: "workingonit" }]);
 });
 
 it("reports alerts apart, charging a batch's turn once", async () => {

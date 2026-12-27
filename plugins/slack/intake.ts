@@ -1,5 +1,5 @@
 import { askResult } from "./actions";
-import { doneStatus, type Board } from "./board";
+import { taskState, type Board } from "./board";
 import { z } from "zod";
 import { SlackError, type Slack, type Identity } from "./slack";
 import { botMessage } from "./routing";
@@ -9,6 +9,8 @@ const alertDelay = 5 * 60_000;
 // Delayed reads per link and pass, so that due work still reaches dispatch.
 const readLimit = 8;
 const history = z.object({ messages: z.array(z.unknown()) });
+const marks = { working: "workingonit", done: "white_check_mark" };
+type Change = { link: Link; card: Card; mark: string };
 
 export class Intake {
   constructor(
@@ -81,7 +83,7 @@ export class Intake {
     s.db.transaction(() => {
       if (!task) s.post(row, "refused" + row.id, "Не удалось создать задачу. Проверьте текст заявки.");
       else {
-        s.run(
+        const inserted = s.run(
           "INSERT OR IGNORE INTO cards(id,key,link,root,source) VALUES(?,?,?,?,?)",
           task.id,
           task.key,
@@ -89,6 +91,7 @@ export class Intake {
           row.root,
           row.id,
         );
+        if (inserted) s.reactions.set(task.id, "");
         s.post(row, "created", "Задача " + task.key + " создана. Она ждёт разбора.");
       }
       finish();
@@ -152,22 +155,55 @@ export class Intake {
   }
   async complete() {
     const s = this.store;
+    const changes: Change[] = [];
     const links = s.links(this.identity.team);
-    if (!links.length) return;
+    if (!links.length) return changes;
     const projects = await this.board.projects();
     for (const link of links) {
       const project = projects.find((p) => p.id === link.project);
       if (!project) continue;
-      const done = doneStatus(project);
-      if (!done || (project.statuses?.length && !project.statuses.some((s) => s.id === done))) continue;
-      for (const card of s.all<Card>("SELECT * FROM cards WHERE link=? AND done=0", link.id)) {
-        const task = await this.board.get(card.id);
-        if (!this.valid(link)) break;
-        if (!task || task.projectId !== link.project || task.status !== done) continue;
+      const cards = s.all<Card>("SELECT * FROM cards WHERE link=?", link.id);
+      const tasks = await this.board.rows(cards.map((c) => c.id));
+      if (!this.valid(link)) continue;
+      for (const card of cards) {
+        const task = tasks.get(card.id);
+        if (!task || task.projectId !== link.project) continue;
+        const state = taskState(project, task.status);
+        const mark = state ? marks[state] : "";
+        if (s.reactions.get(card.id) !== mark) changes.push({ link, card, mark });
+        // The notification is once per card, even when it reopens.
+        if (state !== "done" || card.done) continue;
         s.db.transaction(() => {
           s.post(card, "completed", "Задача " + task.key + " выполнена.");
           s.run("UPDATE cards SET done=1 WHERE id=?", card.id);
         })();
+      }
+    }
+    return changes;
+  }
+  /** Run only after waking the delivery queue. Failed changes are recomputed next minute. */
+  async react(changes: Change[]) {
+    const known = this.store.reactions;
+    // Leave room in the minute for the last remove and add (15s timeout each).
+    const until = Date.now() + 25_000;
+    for (const { link, card, mark } of changes) {
+      if (Date.now() < this.api.reactionRetryAt || Date.now() >= until) return;
+      if (!this.valid(link)) continue;
+      const previous = known.get(card.id);
+      if (previous === mark) continue;
+      // On a restart or an ambiguous write, clear either stale reaction owned by this bot.
+      known.delete(card.id);
+      try {
+        for (const name of previous === undefined ? Object.values(marks) : [previous]) {
+          if (name && name !== mark && this.valid(link)) await this.api.reaction(link.channel, card.root, name, false);
+        }
+        if (mark && this.valid(link)) await this.api.reaction(link.channel, card.root, mark, true);
+        if (this.valid(link)) known.set(card.id, mark);
+      } catch (e) {
+        if (!(e instanceof SlackError)) continue;
+        if (e.code === "missing_scope") return;
+        // Avoid spending every pass on a missing emoji or deleted parent. Try again on a role change or reload.
+        if (["invalid_name", "message_not_found"].includes(e.code) && this.valid(link)) known.set(card.id, mark);
       }
     }
   }

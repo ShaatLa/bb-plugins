@@ -68,6 +68,8 @@ type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
 export class Store {
   readonly db: Database;
+  // Handled reaction targets by card. Unknown after restart, empty for a newly created task.
+  readonly reactions = new Map<string, string>();
   private stale = false;
   private disposed = false;
   constructor(private readonly bb: BbPluginApi) {
@@ -159,6 +161,7 @@ export class Store {
         return;
       }
       if (old) {
+        for (const card of this.all<Card>("SELECT id FROM cards WHERE link=?", old.id)) this.reactions.delete(card.id);
         this.run("DELETE FROM links WHERE id=?", old.id);
         for (const table of ["inbox", "cards", "outbox"]) this.run("DELETE FROM " + table + " WHERE link=?", old.id);
         this.run(

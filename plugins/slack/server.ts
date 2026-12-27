@@ -112,6 +112,7 @@ export default function plugin(bb: BbPluginApi) {
     restart: AbortController | undefined;
   settings.onChange(() => {
     revision++;
+    store.reactions.clear();
     restart?.abort();
   });
   bb.onDispose(() => {
@@ -152,8 +153,9 @@ export default function plugin(bb: BbPluginApi) {
     wake();
     const intake = new Intake(store, board, current.api, current.identity);
     try {
-      await intake.complete();
+      const changes = await intake.complete();
       wake();
+      await intake.react(changes);
     } catch {
       failed();
     }

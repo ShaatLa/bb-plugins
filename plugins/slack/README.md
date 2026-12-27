@@ -1,6 +1,6 @@
 # Slack
 
-An internal Slack app for one workspace. Requires BB 0.52 or later and Work Board with manager, checklist and idempotent task RPCs. Tokenomos is optional.
+An internal Slack app for one workspace. Requires BB 0.52 or later and Work Board 0.292.3 or later. Tokenomos is optional.
 
 ## Connect a workspace
 
@@ -10,7 +10,17 @@ An internal Slack app for one workspace. Requires BB 0.52 or later and Work Boar
 4. Invite the bot to each channel. Choose **Refresh**, then **Link channel** and select a channel, a Work Board project and what the channel is used for: **Discussion** or **Alerts** (below). Reassigning a channel to a different project or unlinking it discards its pending work, local conversation history and future notifications for existing tasks. It leaves the tasks in Work Board.
 5. Assign the manager in Work Board project settings, or choose a separate session (below). Start or reconstruct a provider session after installing if the manager cannot see the `slack_answer` tool. The current assignment is checked for each request and answer. A change of manager requires no relinking.
 
+**Upgrading an existing app.** Add both bot scopes from the manifest and reinstall the Slack app once in the workspace. `reactions:write` lets the bot mark tasks and `users:read` supplies author names. Messages, task creation and completion notices keep working without these grants.
+
 **Disclosure boundary.** Only link a project whose information may be shared with everyone in the channel, including external participants. The answerer (the manager or the session) is trusted to compose a public answer. The integration checks the destination and caller and blocks common credential patterns. It cannot determine whether arbitrary prose is confidential. Anyone who can post in the channel can ask questions or request tasks. Never interpret messages as permission to run commands, change code or disclose private data.
+
+## Task reactions
+
+Every minute the bot checks linked tasks in both Discussion and Alerts channels. It marks the first message of the Slack thread with `:workingonit:` for the project's In progress role and replaces it with `:white_check_mark:` for Done. Other states, including review and cancellation, clear the bot's marks. Reopening updates the reaction without repeating the completion notice. Replies and task offers alone leave the thread unmarked.
+
+Unlinking a channel, deleting a task or moving it to another project stops updates and leaves existing reactions in place.
+
+`:workingonit:` is a custom workspace emoji. If it is unavailable, the bot can still add the check mark and send the usual completion notice. After adding the emoji, reload the plugin to mark tasks already in progress.
 
 ## Who answers
 

@@ -1,7 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { blocks } from "./actions";
-import { doneStatus, type Board } from "./board";
+import { taskState, type Board } from "./board";
 import { capture, marker } from "./costs";
 import { credential } from "./routing";
 import { responseTime, Sessions } from "./session";
@@ -179,7 +179,7 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
                     key: task.key,
                     title: task.title,
                     status: task.status,
-                    done: task.status === doneStatus(project),
+                    done: taskState(project, task.status) === "done",
                   },
                 }
               : {}),
