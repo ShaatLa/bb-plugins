@@ -598,6 +598,12 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
   const couldTake = (request: State["requests"][number], hostId: string) => request.pool === "heavy" &&
     settingsFor(ctx.settings, request.hostId).grantMode === "auto" && candidates(request).some(c => c.hostId === hostId && !held(request, hostId, c.device)) &&
     state.leases.filter(l => same(l, hostId, "heavy", undefined)).length < capacityFor(state, hostId, "heavy", ctx.settings, undefined, ctx.now, freshShortAway(hostId));
+  /** The short rule on a machine: not while a local model lowers its capacity. */
+  const shortRule = (request: State["requests"][number], hostId: string) => isShort(request, ctx.settings, hostId) &&
+    capacityFor(state, hostId, "heavy", ctx.settings, undefined, ctx.now) >= settingsFor(ctx.settings, hostId).capacities.heavy;
+  /** Short runs leave one slot to the others. */
+  const shortCapped = (request: State["requests"][number], hostId: string) => shortRule(request, hostId) &&
+    state.leases.filter(l => same(l, hostId, "heavy", undefined) && runsShort(l, ctx.now)).length >= capacityFor(state, hostId, "heavy", ctx.settings, undefined, ctx.now, freshShortAway(hostId)) - 1;
   /** An urgent long run queued ahead of this one, waiting only for the machine check: a short run does not jump it. */
   const urgentAhead = (request: State["requests"][number], hostId: string) => {
     const queue = sorted(state, ctx.settings);
@@ -606,8 +612,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
   /** The queue ranks a run by its own machine, a slot goes by the rank on the machine that has it: the two differ only between machines with and without the short rule. */
   const outranked = (request: State["requests"][number], hostId: string) => {
     const here = sorted(state, ctx.settings, hostId), queue = sorted(state, ctx.settings);
-    const shortsFull = () => state.leases.filter(l => same(l, hostId, "heavy", undefined) && runsShort(l, ctx.now)).length >= capacityFor(state, hostId, "heavy", ctx.settings, undefined, ctx.now, freshShortAway(hostId)) - 1;
-    return here.slice(0, here.indexOf(request)).some(r => queue.indexOf(r) > queue.indexOf(request) && couldTake(r, hostId) && !(isShort(r, ctx.settings, hostId) && shortsFull()));
+    return here.slice(0, here.indexOf(request)).some(r => queue.indexOf(r) > queue.indexOf(request) && couldTake(r, hostId) && !shortCapped(r, hostId));
   };
   /** `shortOnly` is the arrival attempt of a short run: it starts without the pause or not at all. */
   const grant = (requestId: string, manual: boolean, shortOnly = false): Result<Lease> | { ok: false; error: SlotsError; reason: DenyReason } => {
@@ -626,8 +631,8 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       if (!manual && pool === "heavy" && outranked(request, hostId)) { deny("capacity", "capacity", "Waiting behind a run ranked first on this machine"); continue; }
       const gate = host(hostId).gate;
       const capacity = capacityFor(state, hostId, pool, ctx.settings, device, ctx.now);
-      // The short rule: not with a manual grant, nor while a local model lowers the capacity.
-      const short = !manual && isShort(request, ctx.settings, hostId) && capacity >= settingsFor(ctx.settings, hostId).capacities.heavy;
+      // A manual grant ignores the short rule.
+      const short = !manual && shortRule(request, hostId);
       // A short start skips the pause between grants, unless that would jump an urgent long run.
       const skip = short && !urgentAhead(request, hostId);
       if (shortOnly && !skip) { deny("gate_closed", "gate-closed", "Waiting for a scheduling pass"); continue; }
@@ -635,8 +640,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       if (check === "stale") { deny("gate_closed", "gate-closed", "Selected host is waiting for a fresh machine check"); continue; }
       if (check === "closed") { deny("gate_closed", "gate-closed", "Host gate is closed", gate.latest ?? undefined); continue; }
       const leases = state.leases.filter(l => same(l, hostId, pool, device));
-      // Short runs leave one slot to the others.
-      if (short && leases.filter(l => runsShort(l, ctx.now)).length >= capacityFor(state, hostId, pool, ctx.settings, device, ctx.now, freshShortAway(hostId)) - 1) {
+      if (short && shortCapped(request, hostId)) {
         deny("capacity", "capacity", "Short runs hold all but one slot"); continue;
       }
       skipped = skip;

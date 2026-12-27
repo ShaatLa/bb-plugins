@@ -238,6 +238,21 @@ describe("short runs go first", () => {
     many.release("long-1");
     expect(many.lease("quick")?.hostId).toBe("h");
     expect(many.holders()).not.toContain("older");
+
+    // A local model lowers the capacity, so there is no cap there: the short run still goes first with a live short one.
+    const lowered = harness({ preferHost: "h", primaryHostId: "h", withModel: 2, hosts: { s: one } });
+    lowered.sample();
+    lowered.send({ type: "request", threadId: "model", hostId: "h", pool: "local-model", job: "ask", estMs: minute });
+    for (const [id, estMs] of [["active", long], ["brief", short]] as const) { run(lowered, id, "h", estMs); lowered.open(); }
+    run(lowered, "busy", "s", long);
+    run(lowered, "older", "h", long);
+    lowered.now += minute;
+    run(lowered, "quick", "s", short, true);
+    lowered.open();
+    expect(lowered.holders()).toEqual(["model", "active", "brief", "busy"]);
+    lowered.release("active");
+    expect(lowered.lease("quick")?.hostId).toBe("h");
+    expect(lowered.holders()).not.toContain("older");
   });
 
   it("records the estimate and the short mark, and counts the runs that overran", () => {
