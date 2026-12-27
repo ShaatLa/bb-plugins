@@ -53,6 +53,8 @@ export function ArchiveView() {
         ...(dateFrom ? { dateFrom } : {}),
         ...(dateTo ? { dateTo } : {}),
         sort: "newest",
+        // A row shows no description or note; the search still matches descriptions on the server.
+        omitBodies: true,
         limit: Number(limit),
         ...(cursor ? { cursor } : {}),
       }),

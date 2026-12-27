@@ -12,13 +12,18 @@ const taskReads = new Map<string, Promise<Task | null>>();
 /** Drop shared task reads so a read issued after a change never joins one issued before it. */
 export function forgetTaskReads() { taskReads.clear(); }
 
-export function getSharedTask(rpc: TasksRpc, taskId: string): Promise<Task | null> {
-  const existing = taskReads.get(taskId);
-  if (existing) return existing;
-  const read = rpc.call("getTask", { taskId }).then(({ task }) => task);
-  taskReads.set(taskId, read);
-  void read.finally(() => { if (taskReads.get(taskId) === read) taskReads.delete(taskId); }).catch(() => undefined);
-  return read;
+/** List rows of these cards, in the order asked (null: no such card): one grouped read for those no pending read covers. */
+export function getSharedTasks(rpc: TasksRpc, taskIds: readonly string[]): Promise<Array<Task | null>> {
+  const missing = taskIds.filter((taskId) => !taskReads.has(taskId));
+  if (missing.length) {
+    const batch = rpc.call("listTaskRows", { taskIds: missing }).then(({ tasks }) => new Map(tasks.map((task) => [task.id, task])));
+    for (const taskId of missing) {
+      const read = batch.then((rows) => rows.get(taskId) ?? null);
+      taskReads.set(taskId, read);
+      void read.finally(() => { if (taskReads.get(taskId) === read) taskReads.delete(taskId); }).catch(() => undefined);
+    }
+  }
+  return Promise.all(taskIds.map((taskId) => taskReads.get(taskId)!));
 }
 
 export let taskDatasetEpoch = 0;
@@ -30,39 +35,32 @@ export function invalidateTaskDatasets(force = false) {
   }
 }
 
-const fullFlightKey = (projectId: string | null) => `task-search-index-full:${projectId ?? "all"}`;
-
-/** Drop the scoped description read so a later lookup starts its own instead of joining one a cleared search abandoned. */
-export function evictFullTaskDataset(projectId: string | null) { flights.delete(fullFlightKey(projectId)); }
-
 export function taskDatasetSnapshot(projectId: string | null) {
   return { name: `task-search-index:${projectId ?? "all"}`, schema: tasksRpcContract.listTasks.output.shape.tasks };
 }
 
 // Live UI reads reconcile mutations through realtime patches; CLI cursors remain strict.
 // The board and search share one paginated read, publishing each page before metadata arrives.
-// Dataset rows carry no description/progressNote (listTasks `omitBodies`); detail reads use getTask*. Only the
-// description search passes `full` to read bodies; that read has its own flight and is never persisted.
-export function loadTaskDataset(rpc: TasksRpc, projectId: string | null, publish: Publish = () => {}, full = false): Promise<Task[]> {
+// Dataset rows carry no description/progressNote (listTasks `omitBodies`); detail reads use getTask*, and the
+// description search reads descriptions alone (`loadTaskDescriptions`).
+export function loadTaskDataset(rpc: TasksRpc, projectId: string | null, publish: Publish = () => {}): Promise<Task[]> {
   const snapshot = taskDatasetSnapshot(projectId);
-  const flightKey = full ? fullFlightKey(projectId) : snapshot.name;
+  const flightKey = snapshot.name;
   const existing = flights.get(flightKey);
   if (existing) {
     if (!existing.completed) existing.listeners.add(publish);
     if (existing.latest) publish(existing.latest);
     return existing.promise;
   }
-  const cached = full ? undefined : readQuerySnapshot(snapshot.name, snapshot.schema);
+  const cached = readQuerySnapshot(snapshot.name, snapshot.schema);
   if (cached) publish(cached);
   const flight: Flight = { listeners: new Set([publish]), latest: cached, promise: Promise.resolve([] as Task[]) };
   flight.promise = Promise.resolve().then(async () => {
     let tasks: Task[] = [];
     let cursor: string | undefined;
     do {
-      // A description read shares only at the dataset level: joining another read's in-flight page would
-      // inherit its failure after the search that started it was cleared.
-      const page = await (full && rpc.callUncached ? rpc.callUncached : rpc.call)("listTasks", {
-        archive: "active", allowStaleCursor: true, ...(full ? {} : { omitBodies: true }), ...(projectId ? { projectId } : {}), limit: TASKS_PAGE_MAX_LIMIT,
+      const page = await rpc.call("listTasks", {
+        archive: "active", allowStaleCursor: true, omitBodies: true, ...(projectId ? { projectId } : {}), limit: TASKS_PAGE_MAX_LIMIT,
         ...(cursor ? { cursor } : {}),
       });
       tasks = [...new Map([...tasks, ...page.tasks].map((task) => [task.id, task])).values()];
@@ -87,4 +85,30 @@ export function loadTaskDataset(rpc: TasksRpc, projectId: string | null, publish
   });
   flights.set(flightKey, flight);
   return flight.promise;
+}
+
+export interface TaskDescription { taskId: string; description: string }
+
+/** Descriptions of the active cards, publishing each page; never persisted and never shared between searches. */
+export async function loadTaskDescriptions(rpc: TasksRpc, projectId: string | null, publish: (rows: TaskDescription[]) => void = () => {}): Promise<TaskDescription[]> {
+  const rows: TaskDescription[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await rpc.call("listTaskDescriptions", { ...(projectId ? { projectId } : {}), ...(cursor ? { cursor } : {}) });
+    rows.push(...page.descriptions);
+    publish([...rows]);
+    cursor = page.nextCursor ?? undefined;
+    if (cursor && typeof window !== "undefined") await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+  } while (cursor);
+  return rows;
+}
+
+/** Re-read the descriptions of changed cards; null (past 25 cards) asks for a full reload. */
+export async function patchTaskDescriptions(rpc: TasksRpc, current: TaskDescription[], projectId: string | null, taskIds: readonly string[]): Promise<TaskDescription[] | null> {
+  if (!taskIds.length) return current;
+  if (taskIds.length > 25) return null;
+  const { descriptions } = await rpc.call("listTaskDescriptions", { taskIds: [...taskIds], ...(projectId ? { projectId } : {}) });
+  const changed = new Set(taskIds);
+  // A deleted, archived or moved-away card is not returned, so its old text goes.
+  return [...current.filter((row) => !changed.has(row.taskId)), ...descriptions];
 }

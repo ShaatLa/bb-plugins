@@ -48,7 +48,8 @@ it("every data-bb-plugin-root selector in components names the plugin next to it
     for (const match of source.matchAll(/data-bb-plugin-root\]?/g)) {
       const around = source.slice(match.index!, match.index! + match[0].length + 40);
       // This guard rejects links inside any plugin, not just Work Board; it never queries plugin contents.
-      if (file === "task-link-interceptor.tsx" && around.startsWith('data-bb-plugin-root]";')) continue;
+      // It names both attributes all the same: bb scans the bundle for a root attribute with no plugin attribute beside it.
+      if (file === "task-link-interceptor.tsx" && around.startsWith('data-bb-plugin-root], [data-bb-plugin]";')) continue;
       expect(around, `${file} at ${match.index}`).toMatch(/data-bb-plugin-root\]\[data-bb-plugin="/);
     }
   }

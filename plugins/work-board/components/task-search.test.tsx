@@ -123,13 +123,13 @@ describe("task search", () => {
 
   it("keeps results visible during realtime refresh and reuses recent searches while revalidating", async () => {
     const { project, child, rpc } = setup();
-    const get = rpc.getTask!;
+    const get = rpc.listTaskRows!;
     let blocked = false;
     let waiting = 0;
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
-    rpc.getTask = async (input) => {
-      if (blocked && rpcInput(input).taskId === child.id) {
+    rpc.listTaskRows = async (input) => {
+      if (blocked && (rpcInput(input).taskIds as string[]).includes(child.id)) {
         waiting++;
         await gate;
       }
@@ -155,6 +155,43 @@ describe("task search", () => {
       expect(slot.getByRole("option", { name: /EXA-8/ })).toBeDefined();
       expect(slot.queryByText("Searching tasks…")).toBeNull();
     } finally { release(); }
+  });
+
+  it("ends with the newest rows when another event arrives before the grouped read answers", async () => {
+    const { store, project, child, rpc } = setup();
+    const read = rpc.listTaskRows!;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let reads = 0;
+    rpc.listTaskRows = async (input) => {
+      const answer = await read(input);
+      if (reads++ === 0) await gate;
+      return answer;
+    };
+    const slot = renderSlot(app.navPanels[0]!, { subPath: `${project.id}?view=list` }, { rpc });
+    fireEvent.change(await slot.findByRole("combobox", { name: "Search tasks" }), { target: { value: child.key } });
+    await slot.findByRole("option", { name: /Find nested needle/ });
+    store.tasks.updateTask(child.id, { title: "First rename" });
+    await slot.behavior.emitRealtime("tasks:changed", { taskId: child.id });
+    await waitFor(() => expect(reads).toBeGreaterThan(0));
+    store.tasks.updateTask(child.id, { title: "Second rename" });
+    await slot.behavior.emitRealtime("tasks:changed", { taskId: child.id });
+    release();
+    await slot.findByRole("option", { name: /Second rename/ });
+  });
+
+  it("matches words split between key, title and description, keeps row order and follows a description edit", async () => {
+    const { store, project, child, rpc } = setup();
+    const later = store.tasks.createTask({ projectId: project.id, title: "Later nested card", description: "Acceptance notes", status: "in_review" });
+    const slot = renderSlot(app.navPanels[0]!, { subPath: `${project.id}?view=list` }, { rpc });
+    fireEvent.change(await slot.findByRole("combobox", { name: "Search tasks" }), { target: { value: "EXA NESTED ACCEPTANCE" } });
+    await waitFor(() => expect(slot.getAllByRole("option").map((option) => option.textContent)).toEqual([
+      expect.stringContaining(child.key), expect.stringContaining(later.key),
+    ]));
+    store.tasks.updateTask(later.id, { description: "Rewritten" });
+    await slot.behavior.emitRealtime("tasks:changed", { taskId: later.id, projectId: project.id });
+    await waitFor(() => expect(slot.queryByRole("option", { name: new RegExp(later.key) })).toBeNull());
+    expect(slot.getByRole("option", { name: new RegExp(child.key) })).toBeDefined();
   });
 
   it("shows only 25 matches without a server request for each search", async () => {
@@ -231,11 +268,11 @@ describe("task search", () => {
     expect(document.activeElement).toBe(input);
     expect(slot.queryByRole("option", { name: /OTH-/ })).toBeNull();
     const searchCalls = slot.rpcCalls.filter(
-      (call) => call.method === "listTasks" && rpcInput(call.input).archive === "active",
+      (call) => (call.method === "listTasks" && rpcInput(call.input).archive === "active") || call.method === "listTaskDescriptions",
     );
-    // One light read (no bodies) for the list and one lazily loaded body read for the description term.
-    expect(searchCalls).toHaveLength(2);
-    expect(searchCalls.filter((call) => rpcInput(call.input).omitBodies === true)).toHaveLength(1);
+    // One light read (no bodies) for the list and one lazily loaded description read for the term.
+    expect(searchCalls.map((call) => call.method)).toEqual(["listTasks", "listTaskDescriptions"]);
+    expect(rpcInput(searchCalls[0]!.input).omitBodies).toBe(true);
     expect(
       searchCalls.every(
         (call) =>
@@ -291,7 +328,7 @@ describe("task search", () => {
   describe("description reads", () => {
     beforeEach(() => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }); });
     const fullCalls = (slot: { rpcCalls: Array<{ method: string; input: unknown }> }) =>
-      slot.rpcCalls.filter((call) => call.method === "listTasks" && rpcInput(call.input).archive === "active" && rpcInput(call.input).omitBodies !== true);
+      slot.rpcCalls.filter((call) => call.method === "listTaskDescriptions" && !rpcInput(call.input).taskIds);
     const settle = async () => { await act(async () => { await vi.advanceTimersByTimeAsync(450); }); };
     const waitUntil = async <T,>(check: () => T, maxMs = 8_000): Promise<T> => {
       let lastError: unknown;
@@ -358,16 +395,15 @@ describe("task search", () => {
     it("keeps light rows searchable while a held second page of the body read loads", async () => {
       const { store, project, rpc } = setup();
       const keys: string[] = [];
-      store.transaction(() => { for (let index = 0; index < 520; index++) keys.push(store.tasks.createTask({ projectId: project.id, title: `Bulk ${index}`, description: index === 3 ? "Unique zebra mention" : "" }).key); });
+      store.transaction(() => { for (let index = 0; index < 520; index++) keys.push(store.tasks.createTask({ projectId: project.id, title: `Bulk ${index}`, description: index === 3 ? "Unique zebra mention" : "Filler" }).key); });
       const lastKey = keys[keys.length - 1]!;
       let release!: () => void;
       const gate = new Promise<void>((resolve) => { release = resolve; });
       let secondFullPage = 0;
-      const listTasks = rpc.listTasks!;
-      rpc.listTasks = async (input) => {
-        const parsed = rpcInput(input);
-        if (parsed.cursor && parsed.omitBodies !== true) { secondFullPage++; await gate; }
-        return listTasks(input);
+      const readDescriptions = rpc.listTaskDescriptions!;
+      rpc.listTaskDescriptions = async (input) => {
+        if (rpcInput(input).cursor) { secondFullPage++; await gate; }
+        return readDescriptions(input);
       };
       const slot = openMain(project, rpc);
       const input = await waitUntil(() => slot.getByRole("combobox", { name: "Search tasks" }));
@@ -440,11 +476,11 @@ describe("task search", () => {
 
     it("shows a body read failure with Retry, recovers on Retry and does not leak into a later exact lookup", async () => {
       const { project, rpc } = setup();
-      const listTasks = rpc.listTasks!;
+      const readDescriptions = rpc.listTaskDescriptions!;
       let failing = true;
-      rpc.listTasks = async (input) => {
-        if (failing && rpcInput(input).omitBodies !== true) throw new Error("body read failed");
-        return listTasks(input);
+      rpc.listTaskDescriptions = async (input) => {
+        if (failing) throw new Error("body read failed");
+        return readDescriptions(input);
       };
       const slot = openMain(project, rpc);
       const input = await waitUntil(() => slot.getByRole("combobox", { name: "Search tasks" }));
@@ -465,10 +501,9 @@ describe("task search", () => {
 
     it("starts its own body read after the box was cleared and ignores the abandoned read's failure", async () => {
       const { project, rpc } = setup();
-      const listTasks = rpc.listTasks!;
+      const readDescriptions = rpc.listTaskDescriptions!;
       const held: Array<{ resolve: () => void; reject: (error: Error) => void }> = [];
-      rpc.listTasks = (input) => rpcInput(input).omitBodies === true ? listTasks(input)
-        : new Promise((resolve, reject) => { held.push({ resolve: () => void listTasks(input).then(resolve), reject }); });
+      rpc.listTaskDescriptions = (input) => new Promise((resolve, reject) => { held.push({ resolve: () => void readDescriptions(input).then(resolve), reject }); });
       const slot = openMain(project, rpc);
       const input = await waitUntil(() => slot.getByRole("combobox", { name: "Search tasks" }));
       fireEvent.change(input, { target: { value: "Acceptance criteria" } });
@@ -487,11 +522,10 @@ describe("task search", () => {
 
     it("keeps a new multi-page body read independent of an abandoned one that fails on page two", async () => {
       const { store, project, rpc } = setup();
-      store.transaction(() => { for (let index = 0; index < 520; index++) store.tasks.createTask({ projectId: project.id, title: `Bulk ${index}` }); });
-      const listTasks = rpc.listTasks!;
-      const held: Array<{ cursor: unknown; resolve: () => void; reject: (error: Error) => void }> = [];
-      rpc.listTasks = (input) => rpcInput(input).omitBodies === true ? listTasks(input)
-        : new Promise((resolve, reject) => { held.push({ cursor: rpcInput(input).cursor, resolve: () => void listTasks(input).then(resolve), reject }); });
+      store.transaction(() => { for (let index = 0; index < 520; index++) store.tasks.createTask({ projectId: project.id, title: `Bulk ${index}`, description: "Filler" }); });
+      const readDescriptions = rpc.listTaskDescriptions!;
+      const held: Array<{ resolve: () => void; reject: (error: Error) => void }> = [];
+      rpc.listTaskDescriptions = (input) => new Promise((resolve, reject) => { held.push({ resolve: () => void readDescriptions(input).then(resolve), reject }); });
       const slot = openMain(project, rpc);
       const input = await waitUntil(() => slot.getByRole("combobox", { name: "Search tasks" }));
       await waitUntil(() => expect(slot.rpcCalls.some((call) => call.method === "listTasks" && rpcInput(call.input).cursor)).toBe(true));
@@ -515,10 +549,9 @@ describe("task search", () => {
 
     it("never shows an abandoned read's failure that arrived while the search was cleared", async () => {
       const { project, rpc } = setup();
-      const listTasks = rpc.listTasks!;
+      const readDescriptions = rpc.listTaskDescriptions!;
       const held: Array<{ resolve: () => void; reject: (error: Error) => void }> = [];
-      rpc.listTasks = (input) => rpcInput(input).omitBodies === true ? listTasks(input)
-        : new Promise((resolve, reject) => { held.push({ resolve: () => void listTasks(input).then(resolve), reject }); });
+      rpc.listTaskDescriptions = (input) => new Promise((resolve, reject) => { held.push({ resolve: () => void readDescriptions(input).then(resolve), reject }); });
       const slot = openMain(project, rpc);
       const input = await waitUntil(() => slot.getByRole("combobox", { name: "Search tasks" }));
       // Record every node the page ever renders: a stale error can flash between a render and its effects.
@@ -546,10 +579,9 @@ describe("task search", () => {
 
     it.each(["A rejects after B resolved", "B rejects before A resolves"])("only the latest of two body reads reports its outcome (%s)", async (order) => {
       const { project, rpc } = setup();
-      const listTasks = rpc.listTasks!;
+      const readDescriptions = rpc.listTaskDescriptions!;
       const held: Array<{ resolve: () => void; reject: (error: Error) => void }> = [];
-      rpc.listTasks = (input) => rpcInput(input).omitBodies === true ? listTasks(input)
-        : new Promise((resolve, reject) => { held.push({ resolve: () => void listTasks(input).then(resolve), reject }); });
+      rpc.listTaskDescriptions = (input) => new Promise((resolve, reject) => { held.push({ resolve: () => void readDescriptions(input).then(resolve), reject }); });
       const slot = openMain(project, rpc);
       const input = await waitUntil(() => slot.getByRole("combobox", { name: "Search tasks" }));
       fireEvent.change(input, { target: { value: "Acceptance criteria" } });

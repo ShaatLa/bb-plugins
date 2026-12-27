@@ -1573,6 +1573,19 @@ export const tasksRpcContract = {
     input: z.object({ taskKey: nonBlankStringSchema }).strict(),
     output: z.object({ task: taskSchema.nullable() }).strict(),
   },
+  /** List rows (description "" and progressNote null) of these cards, in one read; an id with no card is left out. */
+  listTaskRows: {
+    input: z.object({ taskIds: z.array(idSchema).max(500) }).strict(),
+    output: z.object({ tasks: z.array(taskSchema) }).strict(),
+  },
+  /** What the description search reads: ids and descriptions of active cards, paged by id, or of just `taskIds`. */
+  listTaskDescriptions: {
+    input: z.object({ projectId: idSchema.optional(), taskIds: z.array(idSchema).max(500).optional(), cursor: idSchema.optional() }).strict(),
+    output: z.object({
+      descriptions: z.array(z.object({ taskId: idSchema, description: z.string() }).strict()),
+      nextCursor: idSchema.nullable(),
+    }).strict(),
+  },
   // Which of these keys are cards, current or old (an alias kept after a project move): one batched read for text rendering.
   resolveTaskKeys: {
     input: z.object({ keys: z.array(nonBlankStringSchema).max(500) }).strict(),

@@ -61,6 +61,7 @@ function taskDetailRpc(getTaskByKey: () => { task: typeof task }) {
     getTaskByKey,
     listProjects: () => ({ projects: [] }),
     getTask: () => ({ task: null }),
+    listTaskRows: () => ({ tasks: [] }),
     listTasks: () => ({ tasks: [] }),
     listLabels: () => ({ labels: [] }),
     listAttachments: () => ({ attachments: [] }),
@@ -707,7 +708,7 @@ describe("Task embed panel", () => {
         sdk: { threads: { get: async () => makeThreadResponse({ id: "thr_1", projectId: "proj_thread" }) } },
         rpc: {
           ...boardRpc(), boardMove,
-          getTask: (raw: unknown) => ({ task: read.tasks.get(String(rpcInput(raw).taskId)) ?? null }),
+          listTaskRows: (raw: unknown) => ({ tasks: (rpcInput(raw).taskIds as string[]).flatMap(id => read.tasks.get(id) ?? []) }),
           listTasks: (input: unknown) => {
             read.calls++;
             if (read.failing) {
@@ -906,7 +907,7 @@ describe("Task embed panel", () => {
         sdk: { threads: { get: async () => makeThreadResponse({ id: "thr_1", projectId: "proj_thread" }) } },
         rpc: {
           ...boardRpc(), boardMove,
-          getTask: (raw: unknown) => ({ task: read.fresh.get(String(rpcInput(raw).taskId)) ?? null }),
+          listTaskRows: (raw: unknown) => ({ tasks: (rpcInput(raw).taskIds as string[]).flatMap(id => read.fresh.get(id) ?? []) }),
           listTasks: (input: unknown) => { read.calls++; if (read.failing) throw new Error("Unavailable"); return { tasks: rpcInput(input).activeOnly ? [] : rows, nextCursor: null }; },
         },
       });

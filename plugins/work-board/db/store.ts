@@ -453,6 +453,10 @@ function projectFromRow(row: ProjectRow): Project {
   };
 }
 
+/** A card without its texts: the empty ones are selected under the same names, the stored ones stay in SQLite. */
+const LIST_ROW_COLUMNS = `t.id, t.archived_at, t.project_id, t.number, t.title, '' AS description, NULL AS progress_note, t.progress_kind, t.progress_updated_at,
+  t.progress_updated_by, t.status, t.priority, t.due_date, t.parent_task_id, t.type, t.epic_id, t.position, t.created_at, t.updated_at`;
+
 function taskFromRow(row: TaskRow): Task {
   return {
     id: row.id,
@@ -1060,6 +1064,27 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     return row ? taskFromRow(row) : undefined;
   }
 
+  /** List rows (no texts) of the cards among these ids, in one query; one bound parameter per id, so callers keep to 500. */
+  function listTaskRows(ids: readonly string[]): Task[] {
+    if (!ids.length) return [];
+    return db.prepare<string[], TaskRow>(
+      `SELECT ${LIST_ROW_COLUMNS}, p.prefix AS project_prefix FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.id IN (${ids.map(() => "?").join(",")})`,
+    ).all(...ids).map(taskFromRow);
+  }
+
+  /** Non-empty descriptions of active cards in id order, after `cursor`. */
+  function listDescriptions({ projectId, taskIds, cursor, limit }: { projectId?: string; taskIds?: readonly string[]; cursor?: string; limit: number }): Array<{ taskId: string; description: string }> {
+    if (taskIds && !taskIds.length) return [];
+    const where = ["archived_at IS NULL", "description <> ''"];
+    const values: Array<string | number> = [];
+    if (projectId) { where.push("project_id = ?"); values.push(projectId); }
+    if (taskIds) { where.push(`id IN (${taskIds.map(() => "?").join(",")})`); values.push(...taskIds); }
+    if (cursor) { where.push("id > ?"); values.push(cursor); }
+    return db.prepare<Array<string | number>, { taskId: string; description: string }>(
+      `SELECT id AS taskId, description FROM tasks WHERE ${where.join(" AND ")} ORDER BY id LIMIT ?`,
+    ).all(...values, limit);
+  }
+
   const getTaskByKeyRow = db.prepare<[string, number], TaskRow>(
     `${taskSelect} WHERE p.prefix = ? COLLATE NOCASE AND t.number = ?`,
   );
@@ -1575,11 +1600,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     const filteredWhere =
       clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
 
-    // The empty texts are selected under the same names; search still reads the stored description.
-    const taskColumns = filters.omitBodies
-      ? `t.id, t.archived_at, t.project_id, t.number, t.title, '' AS description, NULL AS progress_note, t.progress_kind, t.progress_updated_at,
-                t.progress_updated_by, t.status, t.priority, t.due_date, t.parent_task_id, t.type, t.epic_id, t.position, t.created_at, t.updated_at`
-      : "t.*";
+    const taskColumns = filters.omitBodies ? LIST_ROW_COLUMNS : "t.*";
     const readPage = db.transaction((): ListTasksPage => {
       const revision = db
         .prepare<
@@ -3177,6 +3198,8 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     deleteProject,
     createTask: atomic(createTask),
     getTask,
+    listTaskRows,
+    listDescriptions,
     getDescriptionEdit,
     getTaskByKey,
     resolveTaskKeys,

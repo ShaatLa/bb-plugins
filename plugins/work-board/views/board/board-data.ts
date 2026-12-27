@@ -9,7 +9,7 @@ import {
   type TaskSignal,
 } from "../../shell/signal-scheduler.js";
 import { taskBatches } from "../../shell/task-batches";
-import { getSharedTask, loadTaskDataset, taskDatasetEpoch } from "../../shell/task-dataset";
+import { getSharedTasks, loadTaskDataset, taskDatasetEpoch } from "../../shell/task-dataset";
 import { isActiveThread } from "../detail/meta.js";
 import { resolveRoles } from "../../shared/status-roles.js";
 
@@ -108,17 +108,26 @@ export async function pollBoardMetadata(rpc: TasksRpc, current: MetadataRow[]): 
 }
 
 async function refreshBoardRows(rpc: TasksRpc, current: MetadataRow[], taskIds: string[]): Promise<MetadataRow[]> {
-  const next = new Map(current.map((row) => [row.taskId, row]));
-  for (const row of await readBoardMeta(rpc, taskIds)) next.set(row.taskId, row);
-  const result = [...next.values()];
-  return samePolledMetadata(result, current) ? current : result;
+  const fresh = new Map((await readBoardMeta(rpc, taskIds)).map((row) => [row.taskId, row]));
+  // Only the re-read rows are compared; every other row keeps its object.
+  let changed = false;
+  const result = current.map((row) => {
+    const next = fresh.get(row.taskId);
+    fresh.delete(row.taskId);
+    if (!next || samePolledMetadata(row, next)) return row;
+    changed = true;
+    return next;
+  });
+  return changed || fresh.size ? [...result, ...fresh.values()] : current;
 }
 
 export async function syncBoardMetadata(rpc: TasksRpc, current: MetadataRow[], ids: string[]): Promise<MetadataRow[]> {
+  const wanted = new Set(ids);
   const present = new Set(current.map((row) => row.taskId));
   const added = ids.filter((id) => !present.has(id));
-  if (!added.length && current.every((row) => ids.includes(row.taskId))) return current;
-  const next = new Map(current.filter((row) => ids.includes(row.taskId)).map((row) => [row.taskId, row]));
+  const kept = current.filter((row) => wanted.has(row.taskId));
+  if (!added.length && kept.length === current.length) return current;
+  const next = new Map(kept.map((row) => [row.taskId, row]));
   for (const row of await readBoardMeta(rpc, added)) next.set(row.taskId, row);
   return [...next.values()];
 }
@@ -126,11 +135,11 @@ export async function syncBoardMetadata(rpc: TasksRpc, current: MetadataRow[], i
 export function useBoardMetadata(tasks: readonly Task[], projectId: string, enabled: boolean) {
   const ids = tasks.map((task) => task.id).sort();
   const idsKey = ids.join();
-  const previousIds = useRef<{ projectId: string; ids: string[] } | null>(null);
+  const previousIds = useRef<{ projectId: string; idsKey: string } | null>(null);
   const query = useTasksQuery<MetadataRow[]>(
     async (rpc) => {
       const rows = await readBoardMeta(rpc, ids);
-      previousIds.current = { projectId, ids };
+      previousIds.current = { projectId, idsKey };
       return rows;
     },
     enabled ? ["tasks:changed", "threads:changed", "prs:changed"] : [],
@@ -141,7 +150,8 @@ export function useBoardMetadata(tasks: readonly Task[], projectId: string, enab
       snapshot: { name: `board-metadata:${projectId}`, schema: tasksRpcContract.listTaskCardMeta.output.shape.metadata },
       relevantTaskIds: ids,
       applySignals: async (rpc, current, signals) => {
-        const changed = [...new Set([...signalTaskIds(signals, "tasks:changed"), ...signalTaskIds(signals, "threads:changed"), ...signalTaskIds(signals, "prs:changed")])].filter((id) => ids.includes(id));
+        const known = new Set(ids);
+        const changed = [...new Set([...signalTaskIds(signals, "tasks:changed"), ...signalTaskIds(signals, "threads:changed"), ...signalTaskIds(signals, "prs:changed")])].filter((id) => known.has(id));
         const rows = await readBoardMeta(rpc, changed);
         const next = new Map(current.map((row) => [row.taskId, row]));
         for (const id of changed) next.delete(id);
@@ -158,10 +168,9 @@ export function useBoardMetadata(tasks: readonly Task[], projectId: string, enab
   useEffect(() => {
     if (!enabled || query.isFetching || !query.data) return;
     const previous = previousIds.current;
-    previousIds.current = { projectId, ids };
-    if (!previous || previous.projectId !== projectId) return;
-    const added = ids.filter((id) => !previous.ids.includes(id));
-    if (!added.length && previous.ids.length === ids.length) return;
+    previousIds.current = { projectId, idsKey };
+    // The ids are sorted, so an equal key is the same set of cards.
+    if (!previous || previous.projectId !== projectId || previous.idsKey === idsKey) return;
     void query.patch((rpc, current) => syncBoardMetadata(rpc, current, ids)).catch(() => query.refresh());
   }, [projectId, idsKey, enabled, query.isFetching, query.data, query.patch]);
   const hasActive = !!query.data?.some((row) => (row.activity?.attachedCount ?? 0) > 0 || row.taskThreads.some(isActiveThread));
@@ -207,13 +216,8 @@ export async function patchBoard(
   const changedIds = signalTaskIds(signals, "tasks:changed");
   if (changedIds.length > 25) return null;
   if (!changedIds.length && !refreshMetadata) return current;
-  const fetched = await Promise.all(
-    changedIds.map(async (taskId) => {
-      const task = await getSharedTask(rpc, taskId);
-      return [taskId, task] as const;
-    }),
-  );
-  const changed = new Map(fetched);
+  const rows = await getSharedTasks(rpc, changedIds);
+  const changed = new Map(changedIds.map((taskId, index) => [taskId, rows[index]!] as const));
   const keep = (task: Task) => !changed.has(task.id);
   const tasks = current.tasks.filter(keep);
   const subtasks = current.subtasks.filter(keep);

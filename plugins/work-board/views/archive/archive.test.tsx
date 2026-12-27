@@ -198,3 +198,35 @@ it("browses newest pages and resets pagination when searching or filtering a UTC
   });
   await slot.findByText("No archived tasks.");
 });
+
+it("finds a card by description, pages without loss or repeats and opens the full card", async () => {
+  const f = setup();
+  for (let i = 0; i < 60; i++)
+    f.store.tasks.createTask({
+      projectId: f.project.id,
+      title: `Work ${i}`,
+      description: i === 3 ? "Only the text mentions zebra" : "Plain text",
+      status: "done",
+    });
+  f.store.tasks.archiveCompletedTasks(f.project.id);
+  const slot = renderSlot(app.navPanels[0]!, { subPath: "archive" }, { rpc: f.rpc });
+  const shown = () => slot.queryAllByRole("button", { name: /^Restore / }).map((button) => button.getAttribute("aria-label")!);
+  await waitFor(() => expect(shown()).toHaveLength(61));
+  fireEvent.keyDown(slot.getByRole("combobox", { name: "Archive latest count" }), { key: "ArrowDown" });
+  fireEvent.click(await slot.findByRole("option", { name: "25" }));
+  fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+  const seen: string[] = [];
+  for (const count of [25, 25, 11]) {
+    await waitFor(() => {
+      expect(shown()).toHaveLength(count);
+      expect(shown().some((label) => seen.includes(label))).toBe(false);
+    });
+    seen.push(...shown());
+    if (count === 25) fireEvent.click(slot.getByRole("button", { name: "Next" }));
+  }
+  expect(new Set(seen).size).toBe(61);
+  fireEvent.change(slot.getByRole("textbox", { name: "Search archived tasks" }), { target: { value: "zebra" } });
+  await waitFor(() => expect(shown()).toHaveLength(1));
+  fireEvent.click(slot.getByRole("button", { name: /Work 3$/ }));
+  expect(slot.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "work-board", options: { subPath: "task/ARC-5" } });
+});

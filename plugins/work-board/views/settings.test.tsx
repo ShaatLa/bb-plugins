@@ -250,6 +250,7 @@ it("saves a project workflow in compact settings and uses it in the list, board 
       "listTasks",
       "listLabels",
       "getTask",
+      "listTaskRows",
       "getTaskByKey",
       "listAttachments",
       "listTaskThreads",

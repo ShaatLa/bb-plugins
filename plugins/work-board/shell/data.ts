@@ -14,7 +14,7 @@ import {
   readQuerySnapshot,
   writeQuerySnapshot,
 } from "./query-snapshot.js";
-import { forgetTaskReads, getSharedTask, invalidateTaskDatasets } from "./task-dataset";
+import { forgetTaskReads, getSharedTasks, invalidateTaskDatasets } from "./task-dataset";
 import { onRefreshRequested, useTasksRefresh } from "./refresh.js";
 import {
   createTaskSignalScheduler,
@@ -35,7 +35,7 @@ let rpcUsers = 0;
 const readMethods = new Set<string>([
   "listTaskDependencies", "listSequences", "listTaskClaims", "listFolders",
   "getBoardPreferences", "listProjects", "listQuestions", "questionCounts",
-  "listTemplates", "getTask", "getTaskByKey", "resolveTaskKeys", "listTasks", "listLabels",
+  "listTemplates", "getTask", "getTaskByKey", "resolveTaskKeys", "listTasks", "listTaskRows", "listLabels",
   "listComments", "commentsRevision", "listCommentThreads", "listAttachments", "listTaskThreads", "listTaskCardMeta",
   "listTaskPullRequests", "listStatusTransitions", "listPresets", "listMachines", "searchThreads",
   "listBbProjects", "getTaskPlan", "listTaskPlanVersions", "listPlanNotes", "navigationBadge",
@@ -44,9 +44,10 @@ const readMethods = new Set<string>([
   "queueList", "projectQueueList", "listLocks", "listPauses", "listPrLinks", "getScheduledStart", "getTaskCostSpans", "getCommitWatch",
 ]);
 
-// Pure reads of the settings views, and an attachment's preview: never shared between callers (a refresh after an event
-// must not join a read that started before it) and never clearing the shared read caches.
-const freshReads = new Set<string>(["getAttentionSettings", "config.get", "listReportTypes", "previewAttachment"]);
+// Pure reads of the settings views, an attachment's preview and the search's descriptions: never shared between callers
+// (a refresh after an event, or a search after a cleared one, must not join an earlier read) and never clearing the shared
+// read caches.
+const freshReads = new Set<string>(["getAttentionSettings", "config.get", "listReportTypes", "previewAttachment", "listTaskDescriptions"]);
 
 export function useTasksRpc() {
   const rpc = useRpc<TasksRpcContract>();
@@ -156,18 +157,11 @@ export async function patchTasks(
   current: readonly Task[],
   taskIds: readonly string[],
   belongs: (task: Task) => boolean,
-  keepBodies = false,
 ): Promise<Task[] | null> {
   if (taskIds.length === 0) return [...current];
   if (taskIds.length > 25) return null;
-  const fetched = await Promise.all(
-    taskIds.map(async (taskId) => {
-      const task = await getSharedTask(rpc, taskId);
-      // Dataset rows are list rows: keep them light so snapshots do not regrow with edited bodies.
-      return [taskId, task && !keepBodies ? { ...task, description: "", progressNote: null } : task] as const;
-    }),
-  );
-  const updates = new Map(fetched);
+  const rows = await getSharedTasks(rpc, taskIds);
+  const updates = new Map(taskIds.map((taskId, index) => [taskId, rows[index]!] as const));
   const next: Task[] = [];
   for (const task of current) {
     if (!updates.has(task.id)) {

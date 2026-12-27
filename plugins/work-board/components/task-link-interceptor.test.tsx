@@ -62,4 +62,10 @@ describe("thread message links", () => {
     s.win.append(s.link); expect(click(s.link)).toBe(false);
     expect(open).not.toHaveBeenCalled();
   });
+  it("leaves links inside a plugin root to that plugin, whichever attribute marks it", () => {
+    const open = vi.fn(() => true); const s = surface("a", open);
+    const plugin = document.createElement("div"); plugin.setAttribute("data-bb-plugin", "other"); s.row.append(plugin); plugin.append(s.link);
+    expect(click(s.link)).toBe(false);
+    expect(open).not.toHaveBeenCalled();
+  });
 });

@@ -22,6 +22,7 @@ import { OPEN_QUESTION_SQL } from "../shared/questions";
 import { NOT_ITERATION_QUESTION } from "../db/iteration-questions";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { resolveRoles } from "../shared/status-roles";
+import { TASKS_PAGE_MAX_LIMIT } from "../shared/pagination";
 import { isClosedIn } from "../db/status-sql";
 import { taskAdvisories } from "../advisories";
 import { getBoardPreferences, getGlobalSettings, setBoardPreferences, setGlobalSettings } from "../global-settings";
@@ -1656,6 +1657,14 @@ export function registerHandlers(
     getTask(input) {
       const task = store.tasks.getTask(input.taskId);
       return { task: task ? apiTask(store, task) : null };
+    },
+    listTaskRows({ taskIds }) {
+      return { tasks: apiTasks(store, store.tasks.listTaskRows(taskIds)) };
+    },
+    listTaskDescriptions(input) {
+      const rows = store.tasks.listDescriptions({ ...input, limit: TASKS_PAGE_MAX_LIMIT + 1 });
+      const descriptions = rows.slice(0, TASKS_PAGE_MAX_LIMIT);
+      return { descriptions, nextCursor: rows.length > TASKS_PAGE_MAX_LIMIT ? descriptions.at(-1)!.taskId : null };
     },
     getTaskByKey(input) {
       const task = store.tasks.getTaskByKey(input.taskKey);

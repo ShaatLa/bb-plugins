@@ -44,6 +44,7 @@ function render(epics: () => ReturnType<typeof epic>[] = () => [], metadata: () 
     sidebarSummary: () => ({ projects: [] }),
     getTaskByKey: () => ({ task }),
     getTask: (input: unknown) => ({ task: [task, sibling, ...epics()].find((entry) => entry.id === rpcInput(input).taskId) ?? null }),
+    listTaskRows: (input: unknown) => ({ tasks: [task, sibling, ...epics()].filter((entry) => (rpcInput(input).taskIds as string[]).includes(entry.id)) }),
     listTasks: (input: unknown) => {
       const query = rpcInput(input);
       return { tasks: query.type === "epic" ? epics() : query.parentTaskId || query.epicId ? [] : [task, sibling] };
@@ -88,8 +89,8 @@ describe("task detail realtime cost", () => {
     const before = slot.rpcCalls.length;
     await slot.behavior.emitRealtime("tasks:changed", { taskId: OTHER_ID, projectId: PROJECT_ID });
     await settle();
-    // Only the shared-dataset patch (one getTask per search/pager subscriber) is allowed; no list or detail refetch.
-    const added = slot.rpcCalls.slice(before).filter(({ method }) => method !== "getTask");
+    // Only the shared-dataset patch (one grouped row read per search/pager subscriber) is allowed; no list or detail refetch.
+    const added = slot.rpcCalls.slice(before).filter(({ method }) => method !== "listTaskRows");
     expect(added).toEqual([]);
   });
 

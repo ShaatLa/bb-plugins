@@ -11,7 +11,8 @@ const TASK_LINK = /^\/plugins\/work-board\/work-board\/task\/([^/?#]+)(\/plan)?\
 const WINDOW = "[data-thread-window]";
 const ROW = "[data-timeline-row-id]";
 const LIST = "[data-timeline-row-list]";
-const PLUGIN_ROOT = "[data-bb-plugin-root]";
+// bb sets both attributes on a plugin root. Name both: bb serves slower legacy styles to a bundle that names only the first.
+const PLUGIN_ROOT = "[data-bb-plugin-root], [data-bb-plugin]";
 const MARKER = "[data-work-board-message-marker]";
 
 function ancestors(element: Element, selector: string): Element[] {

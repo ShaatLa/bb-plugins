@@ -4,7 +4,7 @@ import * as Popover from "@radix-ui/react-popover";
 import { Command as CommandPrimitive } from "cmdk";
 import { usePortalScopeProps } from "@/lib/portal-scope";
 import { patchTasks, useTasksQuery } from "../shell/data.js";
-import { evictFullTaskDataset, loadTaskDataset, taskDatasetSnapshot } from "../shell/task-dataset";
+import { loadTaskDataset, loadTaskDescriptions, patchTaskDescriptions, taskDatasetSnapshot, type TaskDescription } from "../shell/task-dataset";
 import { signalTaskIds } from "../shell/signal-scheduler.js";
 import { type Task } from "../shared/contract.js";
 import { errorMessage } from "../shared/errors.js";
@@ -47,13 +47,13 @@ export function TaskSearch({ projectId }: { projectId: string | null }) {
   const [wantBodies, setWantBodies] = useState(false);
   const [body, setBody] = useState<BodyStatus>(BODY_PENDING);
   const bodyRun = useRef(0);
-  const full = useTasksQuery<Task[]>(
+  const full = useTasksQuery<TaskDescription[]>(
     (rpc, publish) => {
       // Only the latest body fetch may report its outcome (a cleared box invalidates the in-flight one).
       const run = ++bodyRun.current;
       setBody(BODY_PENDING);
-      return loadTaskDataset(rpc, projectId, publish, true).then(
-        (tasks) => { if (run === bodyRun.current) setBody(BODY_DONE); return tasks; },
+      return loadTaskDescriptions(rpc, projectId, publish).then(
+        (rows) => { if (run === bodyRun.current) setBody(BODY_DONE); return rows; },
         (error: unknown) => { if (run === bodyRun.current) setBody({ status: "failed", message: errorMessage(error) }); throw error; },
       );
     },
@@ -64,11 +64,11 @@ export function TaskSearch({ projectId }: { projectId: string | null }) {
       projectId: projectId ?? undefined,
       applySignals: (rpc, current, signals) => signals.some((signal) => signal.channel === "projects:changed")
         ? Promise.resolve(null)
-        : patchTasks(rpc, current, signalTaskIds(signals, "tasks:changed"), (task) => !task.archivedAt && (projectId === null || task.projectId === projectId), true),
+        : patchTaskDescriptions(rpc, current, projectId, signalTaskIds(signals, "tasks:changed")),
     },
   );
   const bodies = useMemo(
-    () => new Map(wantBodies ? full.data?.map((task) => [task.id, task.description.toLowerCase()] as const) : undefined),
+    () => new Map(wantBodies ? full.data?.map((row) => [row.taskId, row.description.toLowerCase()] as const) : undefined),
     [wantBodies, full.data],
   );
   const searchable = useMemo(() => index.data?.map((task) => ({
@@ -88,7 +88,6 @@ export function TaskSearch({ projectId }: { projectId: string | null }) {
     if (!term) {
       bodyRun.current++;
       setBody(BODY_PENDING);
-      if (wantBodies) evictFullTaskDataset(projectId); // the next lookup starts its own read instead of joining the abandoned one
       setWantBodies(false);
       return;
     }

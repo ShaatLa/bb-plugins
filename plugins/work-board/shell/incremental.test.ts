@@ -10,6 +10,7 @@ import { fetchBoard, patchBoard, pollBoardMetadata, syncBoardMetadata } from "..
 import { listTasksQuery } from "../views/list/data.js";
 import { listAllTasks, patchTasks, type TasksRpc } from "./data.js";
 import { signalTaskIds, type TaskSignal } from "./signal-scheduler.js";
+import { forgetTaskReads } from "./task-dataset";
 
 const harnesses: FakePluginHarness[] = [];
 
@@ -73,7 +74,7 @@ describe("patchTasks", () => {
       [first.id, "First renamed"],
       [second.id, "Second"],
     ]);
-    expect(callsTo("getTask")).toEqual([first.id]);
+    expect(callsTo("listTaskRows")).toEqual([[first.id]]);
     expect(callsTo("listTasks")).toEqual([]);
   });
 
@@ -128,7 +129,38 @@ describe("patchTasks", () => {
     const { rpc, callsTo } = setup();
     const ids = Array.from({ length: 150 }, (_, index) => `task-${index}`);
     expect(await patchTasks(rpc, [], ids, () => true)).toBeNull();
-    expect(callsTo("getTask")).toHaveLength(0);
+    expect(callsTo("listTaskRows")).toHaveLength(0);
+  });
+
+  it("applies a burst of repeated, archived, deleted and moved cards to the list in one read", async () => {
+    const { store, project, rpc, callsTo, resetCalls } = setup();
+    const other = store.tasks.createProject({ name: "Other", prefix: "OTH", color: "blue" });
+    const [kept, edited, archived, deleted, moved] = ["Kept", "Edited", "Archived", "Deleted", "Moved"]
+      .map((title) => store.tasks.createTask({ projectId: project.id, title, status: title === "Archived" ? "done" : "todo" }));
+    const current = await listAllTasks(rpc, { projectId: project.id, omitBodies: true });
+    resetCalls();
+    store.tasks.updateTask(edited!.id, { title: "Edited again", description: "Body" });
+    store.tasks.setTaskArchived(archived!.id, true);
+    store.tasks.deleteTask(deleted!.id);
+    store.tasks.moveTaskToProject(moved!.id, other.id);
+    const signals = [edited!, archived!, deleted!, edited!, moved!].map((task): TaskSignal => ({ channel: "tasks:changed", taskId: task.id }));
+    const ids = signalTaskIds(signals, "tasks:changed");
+    const next = await patchTasks(rpc, current, ids, (task) => !task.archivedAt && task.projectId === project.id);
+    expect(next!.map((task) => [task.id, task.title, task.description])).toEqual([[kept!.id, "Kept", ""], [edited!.id, "Edited again", ""]]);
+    expect(callsTo("listTaskRows")).toEqual([ids]);
+    expect(ids).toHaveLength(4);
+  });
+
+  it("reads again for an event that arrives before the first answer", async () => {
+    const { store, project, rpc, callsTo } = setup();
+    const task = store.tasks.createTask({ projectId: project.id, title: "Before" });
+    const first = patchTasks(rpc, [], [task.id], () => true);
+    store.tasks.updateTask(task.id, { title: "After" });
+    forgetTaskReads();
+    const second = await patchTasks(rpc, [], [task.id], () => true);
+    await first;
+    expect(second![0]!.title).toBe("After");
+    expect(callsTo("listTaskRows")).toHaveLength(2);
   });
 
   it("shares an in-flight task read across two patches", async () => {
@@ -139,7 +171,7 @@ describe("patchTasks", () => {
       patchTasks(rpc, [], [task.id], () => true),
     ]);
     expect(first).toEqual(second);
-    expect(callsTo("getTask")).toHaveLength(1);
+    expect(callsTo("listTaskRows")).toEqual([[task.id]]);
   });
 });
 
@@ -205,7 +237,7 @@ describe("patchBoard", () => {
     expect(next?.tasks.find((task) => task.id === first.id)?.status).toBe(
       "in_review",
     );
-    expect(callsTo("getTask")).toEqual([first.id]);
+    expect(callsTo("listTaskRows")).toEqual([[first.id]]);
     expect(callsTo("listTaskCardMeta")).toEqual([[first.id]]);
     expect(callsTo("listAttachments")).toEqual([]);
     expect(callsTo("listTasks")).toEqual([]);
@@ -222,7 +254,7 @@ describe("patchBoard", () => {
     ]);
 
     expect(next?.tasks).toEqual(current.tasks);
-    expect(callsTo("getTask")).toEqual([]);
+    expect(callsTo("listTaskRows")).toEqual([]);
     expect(callsTo("listTaskThreads")).toEqual([]);
     expect(callsTo("listTasks")).toEqual([]);
   });
@@ -233,7 +265,7 @@ describe("patchBoard", () => {
     const current = await fetchBoard(rpc, project.id);
     resetCalls();
     expect(await patchBoard(rpc, project.id, current, [{ channel: "threads:changed", taskId: task.id }], false)).toBe(current);
-    expect(callsTo("getTask")).toHaveLength(0);
+    expect(callsTo("listTaskRows")).toHaveLength(0);
     expect(callsTo("listTaskCardMeta")).toHaveLength(0);
   });
 
@@ -242,7 +274,7 @@ describe("patchBoard", () => {
     const current = await fetchBoard(rpc, project.id);
     const signals = Array.from({ length: 150 }, (_, index) => ({ channel: "tasks:changed" as const, taskId: `task-${index}` }));
     expect(await patchBoard(rpc, project.id, current, signals)).toBeNull();
-    expect(callsTo("getTask")).toHaveLength(0);
+    expect(callsTo("listTaskRows")).toHaveLength(0);
   });
 
   it("polls only the live card and keeps unchanged metadata by reference", async () => {
@@ -265,6 +297,34 @@ describe("patchBoard", () => {
     resetCalls();
     expect(await pollBoardMetadata(rpc, changed)).toBe(changed);
     expect(callsTo("listTaskCardMeta")).toEqual([[active.id]]);
+  });
+
+  it("replaces only the polled rows that changed among several active ones", async () => {
+    const { store, project, rpc } = setup();
+    const [first, second, idle] = ["First", "Second", "Idle"].map((title) => store.tasks.createTask({ projectId: project.id, title }));
+    for (const [task, threadId] of [[first!, "thr_first"], [second!, "thr_second"]] as const)
+      store.tasks.upsertTaskThread({ taskId: task.id, threadId, title: "Worker", presetName: "Attached", liveStatus: "working" });
+    const initial = (await rpc.call("listTaskCardMeta", { taskIds: [first!.id, second!.id, idle!.id] })).metadata;
+    store.tasks.createAttachment({ taskId: second!.id, fileName: "note.txt", mime: "text/plain", sizeBytes: 1, blobPath: "blobs/note.txt", isImage: false });
+    const next = await pollBoardMetadata(rpc, initial);
+    expect(next.map((row) => row.taskId)).toEqual(initial.map((row) => row.taskId));
+    expect(next[0]).toBe(initial[0]);
+    expect(next[1]).not.toBe(initial[1]);
+    expect(next[1]!.attachmentCount).toBe(1);
+    expect(next[2]).toBe(initial[2]);
+  });
+
+  it("keeps an unchanged set and loads only the replacement of a removed card", async () => {
+    const { store, project, rpc, callsTo, resetCalls } = setup();
+    const [first, second, third] = ["First", "Second", "Third"].map((title) => store.tasks.createTask({ projectId: project.id, title }));
+    const current = (await rpc.call("listTaskCardMeta", { taskIds: [first!.id, second!.id] })).metadata;
+    resetCalls();
+    expect(await syncBoardMetadata(rpc, current, [second!.id, first!.id])).toBe(current);
+    expect(callsTo("listTaskCardMeta")).toEqual([]);
+    const next = await syncBoardMetadata(rpc, current, [first!.id, third!.id]);
+    expect(next.map((row) => row.taskId)).toEqual([first!.id, third!.id]);
+    expect(next[0]).toBe(current[0]);
+    expect(callsTo("listTaskCardMeta")).toEqual([[third!.id]]);
   });
 
   it("reads only a newly added card and removes archived metadata", async () => {
@@ -348,6 +408,48 @@ it("continues a live UI dataset across worker revision changes while default cur
   expect(() => store.tasks.listTasksPage({ projectId: project.id, limit: 1, cursor: page.nextCursor! })).toThrow(/changed after this cursor/);
 });
 
+it("applies a burst to the board in one read and keeps card order and sub-task progress", async () => {
+  const { store, project, rpc, callsTo, resetCalls } = setup();
+  const other = store.tasks.createProject({ name: "Other", prefix: "OTH", color: "blue" });
+  const parent = store.tasks.createTask({ projectId: project.id, title: "Parent" });
+  const sub = store.tasks.createTask({ projectId: project.id, title: "Sub-task", parentTaskId: parent.id });
+  const [archived, deleted, moved] = ["Archived", "Deleted", "Moved"]
+    .map((title) => store.tasks.createTask({ projectId: project.id, title, status: title === "Archived" ? "done" : "todo" }));
+  const board = await fetchBoard(rpc, project.id);
+  resetCalls();
+  store.tasks.updateTask(sub.id, { status: "done" });
+  store.tasks.setTaskArchived(archived!.id, true);
+  store.tasks.deleteTask(deleted!.id);
+  store.tasks.moveTaskToProject(moved!.id, other.id);
+  const next = await patchBoard(rpc, project.id, board, [sub, archived!, deleted!, moved!, sub]
+    .map((task): TaskSignal => ({ channel: "tasks:changed", taskId: task.id })));
+  expect(next!.tasks.map((task) => task.id)).toEqual([parent.id]);
+  expect(next!.subtasks.map((task) => [task.id, task.status])).toEqual([[sub.id, "done"]]);
+  expect(next!.metaByTaskId.get(parent.id)).toMatchObject({ subDone: 1, subTotal: 1 });
+  expect(callsTo("listTaskRows")).toEqual([[sub.id, archived!.id, deleted!.id, moved!.id]]);
+  expect(callsTo("listTasks")).toEqual([]);
+});
+
+it("keeps the search's descriptions current through edits, archive, delete and a move", async () => {
+  const { loadTaskDescriptions, patchTaskDescriptions } = await import("./task-dataset");
+  const { store, project, rpc, callsTo, resetCalls } = setup();
+  const other = store.tasks.createProject({ name: "Other", prefix: "OTH", color: "blue" });
+  const [edited, emptied, archived, deleted, moved] = ["Edited", "Emptied", "Archived", "Deleted", "Moved"]
+    .map((title) => store.tasks.createTask({ projectId: project.id, title, description: title, status: title === "Archived" ? "done" : "todo" }));
+  const current = await loadTaskDescriptions(rpc, project.id);
+  expect(current).toHaveLength(5);
+  resetCalls();
+  store.tasks.updateTask(edited!.id, { description: "New text" });
+  store.tasks.updateTask(emptied!.id, { description: "" });
+  store.tasks.setTaskArchived(archived!.id, true);
+  store.tasks.deleteTask(deleted!.id);
+  store.tasks.moveTaskToProject(moved!.id, other.id);
+  const ids = [edited!, emptied!, archived!, deleted!, moved!].map((task) => task.id);
+  expect(await patchTaskDescriptions(rpc, current, project.id, ids)).toEqual([{ taskId: edited!.id, description: "New text" }]);
+  expect(callsTo("listTaskDescriptions")).toEqual([ids]);
+  expect(await patchTaskDescriptions(rpc, current, project.id, Array.from({ length: 26 }, (_, index) => `task-${index}`))).toBeNull();
+});
+
 it("clears previous activity when refreshed metadata has no activity", async () => {
   const { store, project, rpc } = setup();
   const task = store.tasks.createTask({ projectId: project.id, title: "Refresh activity" });
@@ -359,8 +461,8 @@ it("clears previous activity when refreshed metadata has no activity", async () 
   expect(next?.metaByTaskId.get(task.id)?.activity?.state).not.toBe("working");
 });
 
-it("loads the dataset without bodies, keeps patched rows light and reads bodies only for the full variant", async () => {
-  const { loadTaskDataset, resetTaskDatasetCachesForTest } = await import("./task-dataset");
+it("loads the dataset and patched rows without bodies, and reads descriptions alone for the search", async () => {
+  const { loadTaskDataset, loadTaskDescriptions, resetTaskDatasetCachesForTest } = await import("./task-dataset");
   const { store, project, rpc } = setup();
   const task = store.tasks.createTask({ projectId: project.id, title: "Row", description: "Long body" });
   store.tasks.updateTask(task.id, { progressNote: "Note" });
@@ -374,12 +476,10 @@ it("loads the dataset without bodies, keeps patched rows light and reads bodies 
   expect(light[0]).toMatchObject({ description: "", progressNote: null });
   expect(calls.every((call) => call.omitBodies === true)).toBe(true);
   calls.length = 0;
-  const full = await loadTaskDataset(spy, project.id, () => {}, true);
-  expect(full[0]).toMatchObject({ description: "Long body", progressNote: "Note" });
-  expect(calls.every((call) => call.omitBodies === undefined)).toBe(true);
-  const belongs = () => true;
-  expect((await patchTasks(rpc, light, [task.id], belongs))![0]).toMatchObject({ description: "", progressNote: null });
-  expect((await patchTasks(rpc, light, [task.id], belongs, true))![0]).toMatchObject({ description: "Long body" });
+  calls.length = 0;
+  expect(await loadTaskDescriptions(spy, project.id)).toEqual([{ taskId: task.id, description: "Long body" }]);
+  expect(calls).toEqual([]);
+  expect((await patchTasks(rpc, light, [task.id], () => true))![0]).toMatchObject({ description: "", progressNote: null });
   // The active-only list route sends the projection on every page.
   store.transaction(() => { for (let index = 0; index < 600; index++) store.tasks.createTask({ projectId: project.id, title: `Bulk ${index}` }); });
   calls.length = 0;
