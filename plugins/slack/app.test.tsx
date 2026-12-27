@@ -6,6 +6,9 @@ import { afterEach, expect, it, vi } from "vitest";
 import { rpcContract, type Page } from "./server";
 
 Element.prototype.scrollIntoView ??= () => {};
+Element.prototype.hasPointerCapture ??= () => false;
+Element.prototype.setPointerCapture ??= () => {};
+Element.prototype.releasePointerCapture ??= () => {};
 const app = await loadPluginApp(() => import("./app"));
 const manager = {
   answerer: "manager" as const,
@@ -18,6 +21,64 @@ const manager = {
   rolesProblem: "",
 };
 afterEach(cleanup);
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+async function choose(screen: ReturnType<typeof renderSlot>, label: string, value: string) {
+  fireEvent.pointerDown(screen.getByRole("combobox", { name: label }), { button: 0, ctrlKey: false, pointerType: "mouse" });
+  fireEvent.click(await screen.findByRole("option", { name: value }));
+}
+
+it("shows each saved selection while status is slow and waits for roles before reporting none", async () => {
+  const initial: Page = {
+    connected: true, workspace: "Example", team: "TEXAMPLE", problem: "",
+    projects: [{ id: "tracker", prefix: "EXA", name: "Example", result: false, ...manager }],
+    channels: [{ id: "CONE", name: "requests", is_private: false }],
+    links: [{ channel: "CONE", project: "tracker" }],
+  };
+  const slow = deferred<Page>();
+  const status = vi.fn().mockResolvedValueOnce(initial).mockReturnValueOnce(slow.promise);
+  const save = vi.fn().mockImplementation((input) => Promise.resolve(input));
+  const screen = renderSlot(app.settingsSections[0], {}, { experimental_rpcContract: rpcContract, rpc: { status, "config.set": save } });
+  await screen.findByText("Who answers");
+  await choose(screen, "Who answers for Example", "Separate session");
+  await waitFor(() => expect(save).toHaveBeenCalledWith({ projectId: "tracker", key: "answerer", value: "session" }));
+  expect(screen.getByRole("combobox", { name: "Who answers for Example" }).textContent).toContain("Separate session");
+  expect(screen.getByText("Loading roles and models…")).toBeTruthy();
+  expect(screen.queryByText(/allows no role/)).toBeNull();
+  const loaded = { ...initial, projects: [{ ...initial.projects[0], answerer: "session" as const, roles: ["responder"], tiers: ["light"] }] };
+  status.mockResolvedValue(loaded);
+  slow.resolve(loaded);
+  await waitFor(() => expect(screen.queryByText("Loading roles and models…")).toBeNull());
+  const pending = deferred<Page>();
+  status.mockReturnValue(pending.promise);
+  await choose(screen, "Role for Example", "responder");
+  await waitFor(() => expect(screen.getByRole("combobox", { name: "Role for Example" }).textContent).toContain("responder"));
+  await choose(screen, "Model for Example", "light");
+  await waitFor(() => expect(screen.getByRole("combobox", { name: "Model for Example" }).textContent).toContain("light"));
+  expect(save).toHaveBeenCalledTimes(3);
+});
+
+it("restores the old selection and shows an error when saving fails", async () => {
+  const data: Page = {
+    connected: true, workspace: "Example", team: "TEXAMPLE", problem: "",
+    projects: [{ id: "tracker", prefix: "EXA", name: "Example", result: false, ...manager }],
+    channels: [{ id: "CONE", name: "requests", is_private: false }], links: [{ channel: "CONE", project: "tracker" }],
+  };
+  const save = deferred<unknown>();
+  const screen = renderSlot(app.settingsSections[0], {}, { experimental_rpcContract: rpcContract, rpc: { status: () => data, "config.set": () => save.promise } });
+  await screen.findByText("Who answers");
+  await choose(screen, "Who answers for Example", "Separate session");
+  expect(screen.getByRole("combobox", { name: "Who answers for Example" }).textContent).toContain("Separate session");
+  save.reject(new Error("failed"));
+  await screen.findByText("Could not save who answers. Check Work Board and try again.");
+  expect(screen.getByRole("combobox", { name: "Who answers for Example" }).textContent).toContain("Project manager");
+});
 
 it("masks only saved Slack password placeholders and removes the rule on unload", async () => {
   const { lifecycle } = await mountPluginContentScripts(app, { pluginId: "slack" });

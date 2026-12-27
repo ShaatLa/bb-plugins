@@ -67,10 +67,10 @@ const answerers = [
   { id: "manager", name: "Project manager" },
 ];
 
-function Status({ project }: { project: Project }) {
+function Status({ project, loading }: { project: Project; loading: boolean }) {
   const navigate = useBbNavigate();
-  const noRoles = !project.roles.length && !project.rolesProblem;
-  const failed = !project.session && !!(project.rolesProblem || noRoles || project.problem);
+  const noRoles = !loading && !project.roles.length && !project.rolesProblem;
+  const failed = !loading && !project.session && !!(project.rolesProblem || noRoles || project.problem);
   return (
     <div className={"flex items-baseline gap-2 border-t border-border py-2.5 " + hint}>
       <span
@@ -79,7 +79,9 @@ function Status({ project }: { project: Project }) {
           (failed ? "text-destructive" : project.session ? "text-success" : "")
         }
       />
-      {project.session ? (
+      {loading ? (
+        <div>Loading roles and models…</div>
+      ) : project.session ? (
         <div>
           Session is idle and closes after 30 minutes without messages ·{" "}
           <button
@@ -111,10 +113,12 @@ function Answerer({
   project,
   disabled,
   change,
+  loading,
 }: {
   project: Project;
   disabled: boolean;
   change: (key: string, value: string) => void;
+  loading: boolean;
 }) {
   const label = project.name + " · " + project.prefix;
   const session = project.answerer === "session";
@@ -169,13 +173,18 @@ function Answerer({
               change={(value) => change("sessionTier", value)}
             />
           </div>
-          <Status project={project} />
+          <Status project={project} loading={loading} />
         </>
       )}
     </>
   );
 }
-export function SlackSettings({ page, refresh, save }: { page: Page; refresh: () => void; save: Save }) {
+export function SlackSettings({ page, refresh, save, loadingRoles = [] }: {
+  page: Page;
+  refresh: () => void;
+  save: Save;
+  loadingRoles?: string[];
+}) {
   const [dialog, open] = useState<Edit>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -193,6 +202,7 @@ export function SlackSettings({ page, refresh, save }: { page: Page; refresh: ()
       refresh();
     } catch {
       setError("Could not save who answers. Check Work Board and try again.");
+      refresh();
     } finally {
       setBusy(false);
     }
@@ -354,6 +364,7 @@ export function SlackSettings({ page, refresh, save }: { page: Page; refresh: ()
             <Answerer
               key={p.id}
               project={p}
+              loading={loadingRoles.includes(p.id)}
               disabled={busy || !page.connected}
               change={(key, value) => void answer(p.id, key, value)}
             />
@@ -448,13 +459,17 @@ function Settings() {
   const rpc = useRpc<typeof rpcContract>();
   const [page, setPage] = useState<Page>();
   const [failed, setFailed] = useState(false);
+  const [loadingRoles, setLoadingRoles] = useState<string[]>([]);
+  const saving = useRef(false);
   const order = useRef(0);
   const refresh = useCallback(() => {
+    if (saving.current) return;
     const id = ++order.current;
     rpc.call("status", null).then(
       (p) => {
         if (order.current === id) {
           setPage(p);
+          setLoadingRoles([]);
           setFailed(false);
         }
       },
@@ -472,9 +487,40 @@ function Settings() {
       </div>
     );
   if (!page) return <p>Loading Slack…</p>;
+  const save: Save = async (input) => {
+    const isAnswerer = input.key === "answerer" || input.key === "sessionRole" || input.key === "sessionTier";
+    if (!isAnswerer) return rpc.call("config.set", input);
+    const previous = page.projects.find((p) => p.id === input.projectId);
+    saving.current = true;
+    ++order.current;
+    if (input.key === "answerer" && input.value === "session" && previous?.answerer !== "session") {
+      setLoadingRoles((ids) => [...ids, input.projectId]);
+    }
+    setPage((p) => p && {
+      ...p,
+      projects: p.projects.map((project) =>
+        project.id === input.projectId ? { ...project, [input.key]: input.value } : project),
+    });
+    try {
+      return await rpc.call("config.set", input);
+    } catch (error) {
+      if (previous) setPage((p) => p && {
+        ...p,
+        projects: p.projects.map((project) => project.id === input.projectId
+          ? { ...project, [input.key]: previous[input.key as "answerer" | "sessionRole" | "sessionTier"] }
+          : project),
+      });
+      if (input.key === "answerer" && input.value === "session" && previous?.answerer !== "session") {
+        setLoadingRoles((ids) => ids.filter((id) => id !== input.projectId));
+      }
+      throw error;
+    } finally {
+      saving.current = false;
+    }
+  };
   return (
     <div className="@container">
-      <SlackSettings key={page.team} page={page} refresh={refresh} save={(input) => rpc.call("config.set", input)} />
+      <SlackSettings key={page.team} page={page} refresh={refresh} save={save} loadingRoles={loadingRoles} />
     </div>
   );
 }
