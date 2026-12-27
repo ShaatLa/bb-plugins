@@ -12,7 +12,7 @@ describe("resolveRoles", () => {
     const roles = resolveRoles({ statuses: DEFAULT_TASK_STATUSES });
     expect(roles).toMatchObject({
       done: "done", canceled: "canceled", closed: ["done", "canceled"], notStarted: ["backlog", "todo"],
-      newCard: "backlog", ready: "todo", inProgress: "in_progress", review: "in_review", early: ["todo", "in_progress"],
+      newCard: "backlog", inProgress: "in_progress", review: "in_review", early: ["todo", "in_progress"],
       pilot: ["in_progress", "in_review", "in_testing", "bugfix"],
     });
   });
@@ -28,12 +28,11 @@ describe("resolveRoles", () => {
   it("filters the defaults by the listed statuses and falls back for the new card", () => {
     const noTodo = resolveRoles({ statuses: without("todo") });
     expect(noTodo.notStarted).toEqual(["backlog"]);
-    expect(noTodo.ready).toBe("backlog");
     expect(noTodo.early).toEqual(["in_progress"]);
     const noBacklog = resolveRoles({ statuses: without("backlog") });
     expect(noBacklog.newCard).toBe("todo");
     const first = resolveRoles({ statuses: ids("a", "b") });
-    expect(first).toMatchObject({ newCard: "a", ready: "a", done: null, canceled: null, closed: [], review: null, inProgress: "in_progress" });
+    expect(first).toMatchObject({ newCard: "a", done: null, canceled: null, closed: [], review: null, inProgress: "in_progress" });
   });
 
   it("treats omitted, explicit null and explicit empty differently", () => {
@@ -75,7 +74,7 @@ describe("status deletion helpers", () => {
     expect(rolesPointingTo({}, "done")).toEqual(["doneStatus"]);
     expect(rolesPointingTo({}, "canceled")).toEqual(["canceledStatus"]);
     expect(rolesPointingTo({}, "todo")).toEqual([]);
-    expect(rolesPointingTo({ workflowPolicy: { readyStatus: "todo", newCardStatus: "backlog" } }, "todo")).toEqual(["readyStatus"]);
+    expect(rolesPointingTo({ workflowPolicy: { newCardStatus: "todo" } }, "todo")).toEqual(["newCardStatus"]);
     expect(rolesPointingTo({ workflowPolicy: { inProgressStatus: null } }, "in_progress")).toEqual([]);
   });
 

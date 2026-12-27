@@ -2521,6 +2521,19 @@ it("exports v19 plan notes with their replies, refuses differing local notes wit
   await expect(importProject(setup().bb, setup().store, out, false)).rejects.toThrow(/Plan notes require archive v19/);
 });
 
+it("reads an export that still carries the removed readyStatus role and drops it", async () => {
+  const source = await seed();
+  source.store.tasks.updateProject(source.project.id, { workflowPolicy: workflowPolicySchema.parse({}), planning: "off" });
+  const out = join(await directory(), "ready-status");
+  await exportProject(source.bb, source.store, source.project.id, out);
+  const manifestPath = join(out, "project.json");
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  manifest.project.workflowPolicy.readyStatus = "todo";
+  await writeFile(manifestPath, jsonText(manifest));
+  const target = setup();
+  await importProject(target.bb, target.store, out, false);
+  expect(target.store.tasks.getProject(source.project.id)?.workflowPolicy).toEqual(workflowPolicySchema.parse({}));
+});
 
 it("round-trips configurable project statuses, their order and custom task stages in v10", async () => {
   const source = await seed();

@@ -1355,5 +1355,5 @@ it("places the queue between the project and the manager in the embedded board h
   });
   const queue = await slot.findByRole("button", { name: /^Active cards .*, next EXA-1$/ });
   const header = queue.closest("header")!;
-  expect(queue.compareDocumentPosition(await within(header).findByText("Manager")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(queue.compareDocumentPosition(await within(header).findByRole("button", { name: "Set manager" })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });

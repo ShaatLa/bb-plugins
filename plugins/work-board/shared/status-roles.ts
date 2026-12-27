@@ -13,7 +13,6 @@ export const ROLE_DEFAULTS = {
   closedStatuses: ["done", "canceled"],
   notStartedStatuses: ["backlog", "todo"],
   newCardStatus: "backlog",
-  readyStatus: "todo",
   inProgressStatus: "in_progress",
   reviewStatus: "in_review",
   testingStatus: "in_testing",
@@ -27,7 +26,7 @@ export const ROLE_DEFAULTS = {
 export const BACKLOG_STATUS: string = ROLE_DEFAULTS.newCardStatus;
 
 /** The single roles, as policy keys; each is nullable except `newCardStatus`. */
-export const SINGLE_ROLES = ["doneStatus", "canceledStatus", "inProgressStatus", "reviewStatus", "testingStatus", "bugfixStatus", "planningStatus", "newCardStatus", "readyStatus"] as const;
+export const SINGLE_ROLES = ["doneStatus", "canceledStatus", "inProgressStatus", "reviewStatus", "testingStatus", "bugfixStatus", "planningStatus", "newCardStatus"] as const;
 /** The array roles, as policy keys. */
 export const ARRAY_ROLES = ["earlyStatuses", "closedStatuses", "notStartedStatuses", "pilotStatuses"] as const;
 export type SingleRole = (typeof SINGLE_ROLES)[number];
@@ -42,7 +41,6 @@ export interface StatusRoles {
   closed: string[];
   notStarted: string[];
   newCard: string;
-  ready: string;
   inProgress: string | null;
   review: string | null;
   testing: string | null;
@@ -80,10 +78,6 @@ export function resolveRoles(project: RoleProject): StatusRoles {
   const newCard = typeof newCardRaw === "string" && (listed === null || listed.includes(newCardRaw))
     ? newCardRaw
     : listed === null || listed.includes(ROLE_DEFAULTS.newCardStatus) ? ROLE_DEFAULTS.newCardStatus : first;
-  const readyRaw = raw(project, "readyStatus");
-  const ready = typeof readyRaw === "string" && (listed === null || listed.includes(readyRaw))
-    ? readyRaw
-    : readyRaw === undefined && (listed === null || listed.includes(ROLE_DEFAULTS.readyStatus)) ? ROLE_DEFAULTS.readyStatus : newCard;
   // `inProgressStatus` keeps its older rule: an explicit id is returned as configured, even unlisted; only null falls back.
   const progressRaw = raw(project, "inProgressStatus");
   const configured = progressRaw === undefined ? ROLE_DEFAULTS.inProgressStatus : progressRaw;
@@ -95,7 +89,6 @@ export function resolveRoles(project: RoleProject): StatusRoles {
     closed,
     notStarted: many(listed, raw(project, "notStartedStatuses"), ROLE_DEFAULTS.notStartedStatuses),
     newCard,
-    ready,
     inProgress,
     review: single(listed, raw(project, "reviewStatus"), ROLE_DEFAULTS.reviewStatus),
     testing: single(listed, raw(project, "testingStatus"), ROLE_DEFAULTS.testingStatus),

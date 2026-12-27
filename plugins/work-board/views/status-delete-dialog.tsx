@@ -16,7 +16,6 @@ export const ROLE_LABELS: Record<SingleRole | ArrayRole, string> = {
   bugfixStatus: "Bugfix status",
   planningStatus: "Planning status",
   newCardStatus: "New card status",
-  readyStatus: "Ready status",
   earlyStatuses: "Early statuses",
   closedStatuses: "Closed statuses",
   notStartedStatuses: "Not-started statuses",

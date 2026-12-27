@@ -50,7 +50,9 @@ const rowNames = (dialog: HTMLElement) => within(dialog).getAllByRole("button").
 it("sets the manager from the header without a confirmation when none is set", async () => {
   const t = await setup();
   try {
-    fireEvent.click(await t.slot.findByRole("button", { name: "Set manager" }));
+    const unset = await t.slot.findByRole("button", { name: "Set manager" });
+    expect(unset.textContent).toBe("Set manager");
+    fireEvent.click(unset);
     const dialog = await t.slot.findByRole("dialog", { name: "Choose the manager thread" });
     await within(dialog).findByRole("button", { name: /Release coordinator/ });
     expect(rowNames(dialog)).toHaveLength(2);
@@ -60,7 +62,7 @@ it("sets the manager from the header without a confirmation when none is set", a
     await waitFor(async () => expect(await t.stored()).toEqual({ manager: "thr_example" }));
     expect(t.writes()).toEqual([{ method: "updateAttentionManager", input: { projectId: t.project.id, manager: "thr_example" } }]);
     expect(t.slot.queryByRole("dialog")).toBeNull();
-    expect(await t.slot.findByRole("button", { name: "Manager: Release coordinator" })).toBeTruthy();
+    expect((await t.slot.findByRole("button", { name: "Manager: Release coordinator" })).textContent).toBe("ManagerRelease coordinator");
   } finally { await t.dispose(); }
 });
 

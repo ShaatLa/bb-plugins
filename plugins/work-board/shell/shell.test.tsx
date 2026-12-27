@@ -1273,7 +1273,7 @@ it.each([false, true])("places the queue between the project and the manager in 
     const slot = renderSlot(registration, { subPath: PROJECT_ID }, { rpc, sdk: { threads: { list: async () => [] } } });
     const queue = await slot.findByRole("button", { name: hasEntries ? /^Active cards .*, next EXA-1$/ : /^Active cards .*, queue empty$/ });
     const header = queue.closest("header")!;
-    const manager = await within(header).findByText("Manager");
+    const manager = await within(header).findByRole("button", { name: "Set manager" });
     expect(queue.compareDocumentPosition(manager) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     slot.lifecycle.unmount();
   }

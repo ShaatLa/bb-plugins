@@ -1,6 +1,7 @@
 import { archivedGitSyncConfigSchema, prLinkSchema, prIdentity } from "../shared/git-sync";
 import { isSafeExemptionRecord } from "../plan-exemption/record";
 import { DEFAULT_TASK_STATUSES } from "../shared/statuses.js";
+import { workflowPolicySchema } from "../shared/workflow-policy.js";
 import { z } from "zod";
 import { RECAP_NOTES_ARCHIVE_VERSION, recapNoteRecordProblem } from "../shared/recap-notes";
 import { archiveStaffingSchema, assertStaffingArchive, staffingRecordProblem, STAFFING_V2_ARCHIVE_VERSION, STAFFING_ARCHIVE_VERSION, STAFFING_SUCCESSOR_ARCHIVE_VERSION } from "./staffing/archive";
@@ -92,8 +93,8 @@ export const archiveProjectSchema = z
       z.literal(47),
       z.literal(48),
     ]),
-    // `specLabels` and the removed settings below are read and ignored.
-    project: projectSchema.omit({ maxPlanIterations: true, ownerLanguage: true, planExemptionPolicy: true, maxAgentCommentKb: true }).extend({ specLabels: z.array(z.string()).optional(), checkReceipt: z.unknown().optional(), checkReadiness: z.unknown().optional(), doneRequiresReview: z.unknown().optional(), doneFromStatuses: z.unknown().optional(), staleIdleMinutes: z.unknown().optional(), statusNotifications: z.unknown().optional(), strictPlanning: z.unknown().optional(), leadIdleNotices: z.unknown().optional(), archiveThreadsOnClose: z.unknown().optional() }).transform(({ checkReceipt: _receipt, checkReadiness: _readiness, doneRequiresReview: _review, doneFromStatuses: _statuses, staleIdleMinutes: _idle, statusNotifications: _notifications, strictPlanning: _strict, leadIdleNotices: _notices, archiveThreadsOnClose: _archiveThreads, ...project }) => project),
+    // `specLabels` and the removed settings below are read and ignored, as is `workflowPolicy.readyStatus`.
+    project: projectSchema.omit({ maxPlanIterations: true, ownerLanguage: true, planExemptionPolicy: true, maxAgentCommentKb: true }).extend({ workflowPolicy: workflowPolicySchema.extend({ readyStatus: z.unknown().optional() }).transform(({ readyStatus: _ready, ...policy }) => policy).optional(), specLabels: z.array(z.string()).optional(), checkReceipt: z.unknown().optional(), checkReadiness: z.unknown().optional(), doneRequiresReview: z.unknown().optional(), doneFromStatuses: z.unknown().optional(), staleIdleMinutes: z.unknown().optional(), statusNotifications: z.unknown().optional(), strictPlanning: z.unknown().optional(), leadIdleNotices: z.unknown().optional(), archiveThreadsOnClose: z.unknown().optional() }).transform(({ checkReceipt: _receipt, checkReadiness: _readiness, doneRequiresReview: _review, doneFromStatuses: _statuses, staleIdleMinutes: _idle, statusNotifications: _notifications, strictPlanning: _strict, leadIdleNotices: _notices, archiveThreadsOnClose: _archiveThreads, ...project }) => project),
     gitSync: archivedGitSyncConfigSchema.optional(),
     folders: z.array(folderSchema),
     labels: z.array(labelSchema),

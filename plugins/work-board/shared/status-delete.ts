@@ -17,7 +17,6 @@ export function rolesPointingTo(project: RoleProject, id: string): SingleRole[] 
     planningStatus: policy.planningStatus === id,
     // A default that falls back when its status is missing is not a pointer: only an explicit value is.
     newCardStatus: policy.newCardStatus === id,
-    readyStatus: policy.readyStatus === id,
   };
   return (Object.keys(points) as SingleRole[]).filter((role) => points[role]);
 }

@@ -73,7 +73,7 @@ export function ManagerQuickSet({ projectId }: { projectId: string }) {
         <span className="flex min-w-0 shrink" title={linked ? name || undefined : UNLINKED}>
           <Button type="button" size="sm" variant="outline" className="h-7 min-w-0 max-w-56 shrink gap-1.5 overflow-hidden rounded-md pl-2 pr-2 text-xs font-normal shadow-none @[480px]:pl-2.5"
             disabled={busy || !linked} aria-label={current ? `Manager: ${name}` : "Set manager"} onClick={() => setChoosing(true)}>
-            <span className="hidden shrink-0 text-muted-foreground @[480px]:inline">Manager</span>
+            {current ? <span className="hidden shrink-0 text-muted-foreground @[480px]:inline">Manager</span> : null}
             <span className={cn("min-w-0 truncate", current ? "font-medium text-foreground" : "text-muted-foreground")}>{current ? name : "Set manager"}</span>
             <Icon name="ChevronDown" className="size-3 shrink-0 text-muted-foreground" />
           </Button>

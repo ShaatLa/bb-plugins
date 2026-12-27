@@ -403,7 +403,6 @@ ID статуса — постоянная ссылка, имя можно ме�
 | `closedStatuses` | `[done, canceled]`, что есть в проекте | все закрывающие статусы; роли done и canceled всегда закрывающие |
 | `notStartedStatuses` | `[backlog, todo]`, что есть в проекте | подсказки о старте, переходы при старте, вход в planning |
 | `newCardStatus` | `backlog`, иначе первый статус | статус новой карточки из API и CLI |
-| `readyStatus` | `todo`, иначе статус новой карточки | в интерфейсе не используется: карточки там больше не создаются |
 | `inProgressStatus`, `reviewStatus`, `testingStatus`, `bugfixStatus`, `planningStatus`, `earlyStatuses` | как раньше | как раньше |
 | `pilotStatuses` | `[in_progress, in_review, in_testing, bugfix]`, без фильтра | статусы, которые покрывает автоматическая пауза |
 

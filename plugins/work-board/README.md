@@ -410,7 +410,6 @@ The status ID is permanent and cannot be changed, but the name can be edited. ID
 | `closedStatuses` | `[done, canceled]` that the project lists | every closed status; the done and canceled roles are always closed too |
 | `notStartedStatuses` | `[backlog, todo]` that the project lists | start hints, start moves, planning entry |
 | `newCardStatus` | `backlog`, else the first status | status of a new card from the API and CLI |
-| `readyStatus` | `todo`, else the new-card status | no interface use since cards are no longer created there |
 | `inProgressStatus`, `reviewStatus`, `testingStatus`, `bugfixStatus`, `planningStatus`, `earlyStatuses` | as before | as before |
 | `pilotStatuses` | `[in_progress, in_review, in_testing, bugfix]`, unfiltered | the statuses automatic pause covers |
 
