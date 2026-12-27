@@ -66,7 +66,6 @@ function taskDetailRpc(getTaskByKey: () => { task: typeof task }) {
     listLabels: () => ({ labels: [] }),
     listAttachments: () => ({ attachments: [] }),
     listTaskThreads: () => ({ taskThreads: [] }),
-    listPresets: () => ({ presets: [] }),
     listQuestions: () => ({ questions: [] }),
     listComments: () => ({ comments: [] }),
     searchThreads: () => ({ threads: [] }),

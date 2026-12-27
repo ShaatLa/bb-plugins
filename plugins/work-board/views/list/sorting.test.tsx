@@ -78,7 +78,6 @@ function renderList() {
       rpc: {
         listProjects: () => ({ projects: [project] }),
         listFolders: () => ({ folders: [] }),
-        listPresets: () => ({ presets: [] }),
         sidebarSummary: () => ({ projects: [] }),
         listLabels: () => ({ labels: [] }),
         listTasks: () => ({ tasks }),

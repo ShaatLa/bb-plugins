@@ -501,7 +501,7 @@ describe("Work Board starts beside a Spawn Gate attempt", () => {
     const card = f.card("Both", "todo");
     await f.reserve(card.id);
     await expect(f.call("startNow", { taskId: card.id, launch: f.viaAgent, actor: "thr_setter" }, null)).rejects.toThrow(/project_active_card_launch_unresolved/);
-    await expect(f.call("delegate", { taskId: card.id, presetId: f.preset.id, parentThreadId: PARENT }, null)).rejects.toThrow(/project_active_card_launch_unresolved/);
+    await expect(f.spawn({ taskId: card.id, parentThreadId: PARENT })).rejects.toThrow(/project_active_card_launch_unresolved/);
     expect(await f.rows()).toHaveLength(1);
   });
 

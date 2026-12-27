@@ -8,7 +8,7 @@ Read this file when you attach, detach or recover a worker session, send a task 
 
 ## Send a task to an existing thread
 
-Use `bb work-board dispatch ABC-12 --thread thr_existing` to send task context without creating a thread. Use exactly one of `--thread` or `--preset`. Busy threads receive the task in their queue; idle threads start a turn. Existing model, permission mode, and environment settings are preserved. Optional `--instructions "..."` adds task-specific instructions.
+Use `bb work-board dispatch ABC-12 --thread thr_existing` to send task context without creating a thread. Busy threads receive the task in their queue; idle threads start a turn. Existing model, permission mode, and environment settings are preserved. Optional `--instructions "..."` adds task-specific instructions.
 
 ## Default screen
 
@@ -20,7 +20,7 @@ On the Tasks page the project (and task) header's `Board | List` toggle switches
 
 ## Sending a card to a session from the app
 
-**+** in the card's Sessions section opens the thread picker: **Send the task** or **Only assign (no message)**. A card with no lead has a **Start** section instead: **Start lead** launches a lead session, and **Add to queue** queues the card, also to an open session. The CLI is unaffected: it takes exactly one explicit `--thread` or `--preset`.
+**+** in the card's Sessions section opens the thread picker: **Send the task** or **Only assign (no message)**. A card with no lead has a **Start** section instead: **Start lead** launches a lead session, and **Add to queue** queues the card, also to an open session. From the CLI, `dispatch` takes an existing session and `start` launches one.
 
 ## Worker assignment recovery (0.7.2)
 

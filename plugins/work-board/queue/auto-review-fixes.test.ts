@@ -118,7 +118,7 @@ describe("ordinary delegation of a card whose queue delivery is unsettled", () =
     expect(f.threads.rows).toHaveLength(1);
     // The queue attempt sent through the same delegation entry: it was not refused by its own hold. Everything else is.
     await expect(f.call("delegateToThread", { taskId: a.id, threadId: LEAD_B })).rejects.toThrow(/was sent; its exact input is not yet confirmed finished/);
-    await expect(f.call("delegate", { taskId: a.id, presetId: f.preset.id })).rejects.toThrow(/was sent; its exact input is not yet confirmed finished/);
+    await expect(f.spawn({ taskId: a.id })).rejects.toThrow(/was sent; its exact input is not yet confirmed finished/);
     expect(f.threads.rows).toHaveLength(1);
     expect(f.world.spawned).toHaveLength(0);
     expect(f.sentTo(LEAD_B)).toBe(0);

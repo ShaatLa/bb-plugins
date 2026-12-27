@@ -389,10 +389,10 @@ describe("starts at the limit", () => {
     const card = f.card("Delegated", "todo");
     const other = f.card("Other", "todo");
     f.world.spawnFail = Object.assign(new Error("host unavailable"), { code: "host_unavailable" });
-    await expect(f.call("delegate", { taskId: card.id, presetId: f.preset.id })).rejects.toThrow();
+    await expect(f.spawn({ taskId: card.id })).rejects.toThrow();
     // A plain failure may have started something: the slot stays held, as unknown.
     expect(await reservation(f, card)).toMatchObject({ state: "unknown" });
-    await expect(f.call("delegate", { taskId: other.id, presetId: f.preset.id })).rejects.toThrow(/^project_active_card_limit:/);
+    await expect(f.spawn({ taskId: other.id })).rejects.toThrow(/^project_active_card_limit:/);
     // The owner resolves the unknown outcome, and the next launch goes through and replaces the reservation by its session.
     const id = (await reservation(f, card))!.id;
     // A stale or foreign action never frees a start: another card's id and a launch still in flight are refused; only the exact unknown one is released.
@@ -406,7 +406,7 @@ describe("starts at the limit", () => {
     await f.call("releaseActiveCardReservation", { projectId: f.tracker.id, taskId: card.id, reservationId: id });
     await expect(f.call("releaseActiveCardReservation", { projectId: f.tracker.id, taskId: card.id, reservationId: id })).rejects.toThrow(/already released/);
     f.world.spawnFail = undefined;
-    await f.call("delegate", { taskId: other.id, presetId: f.preset.id });
+    await f.spawn({ taskId: other.id });
     expect(await reservation(f, other)).toBeNull();
     // The session now exists: its working turn on this card, not the reservation, is the hold, so the slot is never counted twice.
     f.db.prepare("UPDATE task_threads SET live_status='working' WHERE task_id=?").run(other.id);
@@ -425,11 +425,11 @@ describe("starts at the limit", () => {
     await setLimit(f, 3);
     const card = f.card("Retried", "todo");
     f.world.spawnLoseResponse = true;
-    await expect(f.call("delegate", { taskId: card.id, presetId: f.preset.id })).rejects.toThrow();
+    await expect(f.spawn({ taskId: card.id })).rejects.toThrow();
     const before = await reservation(f, card);
     expect(before).toMatchObject({ state: "unknown" });
     // A retry carries no attempt id: the same card and path prove nothing, so it is refused and nothing is spawned.
-    await expect(f.call("delegate", { taskId: card.id, presetId: f.preset.id })).rejects.toThrow(/^project_active_card_launch_unresolved: .* of unknown outcome/);
+    await expect(f.spawn({ taskId: card.id })).rejects.toThrow(/^project_active_card_launch_unresolved: .* of unknown outcome/);
     expect(f.world.spawned).toHaveLength(1);
     expect(await reservation(f, card)).toEqual(before);
     expect(computeOccupancy(f.db, f.tracker.id).count).toBe(1);
@@ -456,7 +456,7 @@ describe("starts at the limit", () => {
     const f = await preset();
     await setLimit(f, 3);
     const card = f.card("Twice", "todo");
-    const results = await Promise.allSettled([1, 2].map(() => f.call("delegate", { taskId: card.id, presetId: f.preset.id })));
+    const results = await Promise.allSettled([1, 2].map(() => f.spawn({ taskId: card.id })));
     expect(results.map((result) => result.status).sort()).toEqual(["fulfilled", "rejected"]);
     expect(f.world.spawned).toHaveLength(1);
     expect(await reservation(f, card)).toBeNull();
@@ -468,7 +468,7 @@ describe("starts at the limit", () => {
     await setLimit(f, 2);
     const card = f.card("Unknown", "todo");
     f.world.spawnLoseResponse = true;
-    await expect(f.call("delegate", { taskId: card.id, presetId: f.preset.id })).rejects.toThrow();
+    await expect(f.spawn({ taskId: card.id })).rejects.toThrow();
     const state = () => reservation(f, card);
     // The response was lost: the launch may have started a session, so it is unknown, never a confirmed no-start.
     expect(await state()).toMatchObject({ state: "unknown" });

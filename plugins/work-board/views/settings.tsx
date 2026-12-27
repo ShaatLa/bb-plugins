@@ -788,7 +788,7 @@ function TasksSettingsContent({ surfaceMode }: { surfaceMode: "owner" | "readonl
             <Icon name="Plus" className="size-3.5" />New project
           </Button>
           <Button size="sm" variant="outline" className="h-8 px-2.5"
-            onClick={() => navigate.toPluginPanel("work-board", { subPath: "manage" })}>Manage labels and presets</Button>
+            onClick={() => navigate.toPluginPanel("work-board", { subPath: "manage" })}>Manage labels</Button>
         </div>
         {projects.error ? <div role="alert" className="text-xs text-destructive">
           {projects.error}<Button size="sm" variant="ghost" onClick={projects.refresh}>Retry</Button>

@@ -238,7 +238,7 @@ describe("an owner-app role assigned above a full active-card limit", () => {
     expect(exceptions(f).length).toBeGreaterThan(0);
     const next = f.card("Next", "todo");
     await expect(f.call("startNow", { taskId: next.id, launch: f.viaAgent, actor: "owner" })).rejects.toThrow(new RegExp(`^project_active_card_limit: ${next.key} cannot take a new active-card slot`));
-    await expect(f.call("delegate", { taskId: next.id, presetId: f.preset.id })).rejects.toThrow(LIMIT_REFUSAL);
+    await expect(f.spawn({ taskId: next.id })).rejects.toThrow(LIMIT_REFUSAL);
     expect(f.world.spawned).toHaveLength(0);
     expect(f.store.tasks.listTaskThreads(next.id)).toEqual([]);
     expect(audit(f).filter((entry) => entry.taskKey === next.key).map((entry) => entry.outcome)).toEqual(["refused", "refused"]);

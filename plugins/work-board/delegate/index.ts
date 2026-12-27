@@ -28,7 +28,6 @@ import type { TaskQuestion } from "../shared/contract";
 import type {
   Attachment,
   Comment,
-  Preset,
   Project,
   Task,
   TasksStore,
@@ -41,28 +40,16 @@ import {
   type TasksApiStore,
 } from "../api";
 import {
-  presetPermissionModeSchema,
-  presetReasoningLevelSchema,
-  presetServiceTierSchema,
+  type PermissionMode,
   type ThreadsChangedEvent,
 } from "../shared/contract";
 import { errorMessage } from "../shared/errors";
 import { truncateToWidth } from "../shared/text-measure";
-import { delegationRpcContract } from "./contract";
+import { delegationRpcContract, presetsRemoved } from "./contract";
 import { MANUAL_PRESET_NAME, snapshotLateLink } from "./attach";
 
 const MAX_DELEGATED_THREAD_TITLE_WIDTH = 120;
 const SYSTEM_AUTHOR_NAME = "Work Board";
-
-const presetExecutionSchema = z
-  .object({
-    providerId: z.string().trim().min(1),
-    model: z.string().trim().min(1),
-    reasoningLevel: presetReasoningLevelSchema,
-    serviceTier: presetServiceTierSchema.nullable(),
-    permissionMode: presetPermissionModeSchema,
-  })
-  .strict();
 
 type DelegationErrorCode = "project_not_linked" | "spawn_target_invalid";
 
@@ -85,7 +72,6 @@ interface SeedPromptInput {
   epic?: Task | null;
   attachments: readonly Pick<Attachment, "id" | "fileName">[];
   recentComments: readonly Comment[];
-  presetInstructions: string;
   extraInstructions?: string;
   /** Set while the card's plan exists and is not approved. */
   planWarning?: string | null;
@@ -193,11 +179,6 @@ export function buildSeedPrompt(input: SeedPromptInput): string {
     ),
   ];
 
-  if (input.presetInstructions.trim()) {
-    sections.push(
-      markdownSection("Preset instructions", input.presetInstructions.trim()),
-    );
-  }
   if (input.extraInstructions?.trim()) {
     sections.push(
       markdownSection(
@@ -236,12 +217,6 @@ function requireProject(store: TasksStore, projectId: string): Project {
   return project;
 }
 
-function requirePreset(store: TasksStore, presetId: string): Preset {
-  const preset = store.getPreset(presetId);
-  if (!preset) throw new Error(`Preset not found: ${presetId}`);
-  return preset;
-}
-
 function requireLinkedBbProject(project: Project): string {
   if (project.linkedBbProjectId) return project.linkedBbProjectId;
   throw new DelegationError(
@@ -267,78 +242,6 @@ function collectAttachments(
   return [...attachments.values()];
 }
 
-type SpawnEnvironment = Parameters<
-  BbPluginApi["sdk"]["threads"]["spawn"]
->[0]["environment"];
-
-export async function presetSpawnEnvironment(
-  bb: BbPluginApi,
-  preset: Preset,
-): Promise<SpawnEnvironment> {
-  if (preset.environmentKind === "project-default") {
-    return { type: "project-default" };
-  }
-
-  const hostId =
-    preset.machineId ?? (await bb.sdk.system.config()).primaryHostId;
-  if (hostId === null) {
-    throw new DelegationError(
-      "spawn_target_invalid",
-      "Could not create a worktree because BB has no default machine",
-    );
-  }
-  return {
-    type: "host",
-    hostId,
-    workspace: {
-      type: "managed-worktree",
-      baseBranch:
-        preset.baseBranch === null
-          ? { kind: "default" }
-          : { kind: "named", name: preset.baseBranch },
-    },
-  };
-}
-
-function isBbHttpError(
-  error: unknown,
-): error is Error & { code: string | null; status: number } {
-  return (
-    error instanceof Error &&
-    "code" in error &&
-    (typeof error.code === "string" || error.code === null) &&
-    "status" in error &&
-    typeof error.status === "number"
-  );
-}
-
-const SPAWN_TARGET_ERROR_CODES = new Set([
-  "host_not_found",
-  "host_unavailable",
-  "invalid_request",
-  "project_unavailable",
-  "unsupported_host",
-  "workspace_unavailable",
-]);
-
-function mapSpawnTargetError(error: unknown, preset: Preset): never {
-  if (
-    preset.environmentKind === "new-worktree" &&
-    isBbHttpError(error) &&
-    error.code !== null &&
-    SPAWN_TARGET_ERROR_CODES.has(error.code)
-  ) {
-    const machine = preset.machineId ?? "the default machine";
-    const branch = preset.baseBranch ?? "the default branch";
-    const detail = error.message.replace(/^HTTP \d+:\s*/u, "");
-    throw new DelegationError(
-      "spawn_target_invalid",
-      `Could not create a worktree on ${machine} from ${branch}: ${detail}`,
-    );
-  }
-  throw error;
-}
-
 export function createSystemComment(
   store: TasksStore,
   input: {
@@ -352,7 +255,7 @@ export function createSystemComment(
     taskId: input.taskId,
     kind: "system",
     authorName: SYSTEM_AUTHOR_NAME,
-    // A preset name, like a thread title in a body, is host-supplied display text: a value the guard refuses must not stop the attach or the note.
+    // A session label, like a thread title in a body, is host-supplied display text: a value the guard refuses must not stop the attach or the note.
     presetName: safeDisplayName(input.presetName),
     threadId: input.threadId,
     body: input.body,
@@ -432,42 +335,26 @@ export function taskThreadLiveStatus(thread: SdkThread): TaskThreadLiveStatus {
   }
 }
 
-/** What a dispatch launches: the label shown on the card, the preset's own instructions, how it executes and where. */
+/** What a dispatch launches: the label shown on the card and how it executes. */
 export interface DispatchTarget {
   name: string;
-  instructions: string;
-  execution: { providerId: string; model: string; reasoningLevel?: string | undefined; serviceTier?: string | null | undefined; permissionMode: z.infer<typeof presetPermissionModeSchema> };
-  environment: () => Promise<SpawnEnvironment>;
-  spawnError: (error: unknown) => never;
+  execution: { providerId: string; model: string; reasoningLevel?: string | undefined; serviceTier?: string | null | undefined; permissionMode: PermissionMode };
 }
 
-export function presetTarget(bb: BbPluginApi, preset: Preset): DispatchTarget {
-  return {
-    name: preset.name,
-    instructions: preset.instructions,
-    execution: presetExecutionSchema.parse({ providerId: preset.providerId, model: preset.modelId, reasoningLevel: preset.reasoningLevel, serviceTier: preset.serviceTier, permissionMode: preset.permissionMode }),
-    environment: () => presetSpawnEnvironment(bb, preset),
-    spawnError: (error) => mapSpawnTargetError(error, preset),
-  };
-}
-
-/** A provider, model and its options with no preset: the project's default environment, no instructions of its own. */
-export function agentTarget(agent: { providerId: string; model: string; reasoningLevel?: string | undefined; serviceTier?: string | undefined; permissionMode?: z.infer<typeof presetPermissionModeSchema> | undefined }): DispatchTarget {
+/** A provider, model and its options. */
+export function agentTarget(agent: { providerId: string; model: string; reasoningLevel?: string | undefined; serviceTier?: string | undefined; permissionMode?: PermissionMode | undefined }): DispatchTarget {
   return {
     name: `${agent.providerId} · ${agent.model}`,
-    instructions: "",
     execution: { providerId: agent.providerId, model: agent.model, reasoningLevel: agent.reasoningLevel, serviceTier: agent.serviceTier ?? null, permissionMode: agent.permissionMode ?? "auto" },
-    environment: async () => ({ type: "project-default" }),
-    spawnError: (error) => { throw error; },
   };
 }
 
-/** Spawns a session for a card from `target`, attaches it and moves the card; the one path under `delegate` and an agent Start now. */
+/** Spawns a session for a card from `target`, attaches it and moves the card; the one path of an agent Start now. */
 export async function dispatchToTarget(
   bb: BbPluginApi,
   store: TasksApiStore,
   input: {
-    taskId: string; extraInstructions?: string | undefined; parentThreadId?: string | undefined; parentNotifications?: "auto" | "stuck" | "off" | undefined;
+    taskId: string; extraInstructions?: string | undefined; parentThreadId?: string | undefined;
     /** Throws a `DelegationError` to refuse the spawn; read synchronously right before `threads.spawn`, after every await that precedes it. */
     beforeSpawn?: (() => void) | undefined;
     /** Read inside the transaction that links the new session: false leaves the card alone (no link, no move), because the spawn belongs to a stay the card has left. */
@@ -500,20 +387,9 @@ export async function dispatchToTarget(
     epic: taskEpic(store.tasks, task),
     attachments: collectAttachments(store.tasks, task.id, comments),
     recentComments,
-    presetInstructions: target.instructions,
     extraInstructions: input.extraInstructions,
   });
 
-  const environment = await target.environment();
-  // The server accepts parentNotifications on create, but the SDK typings omit it.
-  const parentLink = {
-    ...(input.parentThreadId
-      ? { parentThreadId: input.parentThreadId }
-      : {}),
-    ...(input.parentThreadId && input.parentNotifications
-      ? { parentNotifications: input.parentNotifications }
-      : {}),
-  };
   // A card that needs a new project slot takes it here, before the session exists; a card that already holds its slot (a start in flight, a lead) continues.
   const reservation = await reserveSlot(bb, store, { taskId: task.id, path: "delegate", actor: input.parentThreadId ?? "rpc" });
   // The last check: nothing is awaited between it and the spawn call. A refusal frees the reservation and creates nothing.
@@ -521,7 +397,7 @@ export async function dispatchToTarget(
   const thread = await bb.sdk.threads
     .spawn({
       projectId: linkedBbProjectId,
-      environment,
+      environment: { type: "project-default" },
       providerId: execution.providerId,
       model: execution.model,
       ...(execution.reasoningLevel ? { reasoningLevel: execution.reasoningLevel } : {}),
@@ -532,11 +408,10 @@ export async function dispatchToTarget(
       title,
       // The reservation's mark rides in the first prompt: recovery finds the one session of exactly this launch by it.
       prompt: reservation ? `${prompt}\n\n${slotMarker(reservation.id)}` : prompt,
-      ...parentLink,
+      ...(input.parentThreadId ? { parentThreadId: input.parentThreadId } : {}),
     })
-    .catch((error: unknown) => target.spawnError(error))
-    // A definite refusal started nothing and frees the slot; any other failure may have started a session, so the slot stays held until recovery knows.
-    .catch((error: unknown) => { settle(bb.storage.database(), reservation, error instanceof DelegationError ? "released" : "unknown"); throw error; });
+    // A failed spawn may still have started a session, so the slot stays held until recovery knows.
+    .catch((error: unknown) => { settle(bb.storage.database(), reservation, "unknown"); throw error; });
 
   let skippedMove = false;
   let skippedDod: string | null = null;
@@ -693,7 +568,6 @@ export async function delegateToExistingThread(
     epic: taskEpic(store.tasks, task),
     attachments: collectAttachments(store.tasks, task.id, comments),
     recentComments: comments.slice(-5),
-    presetInstructions: "",
     extraInstructions: input.extraInstructions,
   });
   const reservation = await reserveSlot(bb, store, { taskId: task.id, path: "existing thread", actor: "rpc", threadId: thread.id, exceptQueueStart: hooks.queueStartId });
@@ -890,9 +764,7 @@ export function handlers(
   };
   return {
     delegateToThread: (input: z.infer<typeof delegationRpcContract.delegateToThread.input>) => delegateToExistingThread(bb, store, input),
-    async delegate(input: z.infer<typeof delegationRpcContract.delegate.input>) {
-      return dispatchToTarget(bb, store, input, presetTarget(bb, requirePreset(store.tasks, input.presetId)));
-    },
+    delegate: presetsRemoved,
 
     async taskThreadsAttach(input: z.infer<typeof delegationRpcContract.taskThreadsAttach.input>, context?: Context) {
       const { threadId } = await attachThread(bb, store, input, context);

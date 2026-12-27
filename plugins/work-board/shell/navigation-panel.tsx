@@ -2,7 +2,6 @@ import type { PluginNavPanelProps } from "@get-bb/plugin-sdk/app";
 import {
   useActiveTasks,
   useFolders,
-  usePresets,
   useProjects,
   useSidebarSummary,
 } from "./data.js";
@@ -25,7 +24,6 @@ function TasksNavigationPanelContent({ subPath }: PluginNavPanelProps) {
   const folders = useFolders();
   const projects = useProjects();
   const summaries = useSidebarSummary();
-  const presets = usePresets();
   const activeTasks = useActiveTasks();
   const [newProjectOpen, setNewProjectOpen] = useState(false);
 
@@ -36,7 +34,6 @@ function TasksNavigationPanelContent({ subPath }: PluginNavPanelProps) {
         folders={folders.data}
         projects={projects.data}
         summaries={summaries.data}
-        presets={presets.data}
         activeTasks={activeTasks.data}
         isLoading={
           isAwaitingFirstResult(folders) ||

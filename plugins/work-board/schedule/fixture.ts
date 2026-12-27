@@ -3,6 +3,7 @@ import { setup } from "../attention/fixtures";
 import { registerTasksCli } from "../cli";
 import { recoverScheduledStarts, sweepScheduledStarts } from "./service";
 import { claimManualStart, currentStart, getStart, type Launch } from "./store";
+import { spawnOnCard } from "../delegate/dispatch-fixture";
 
 export const MINUTE = 60_000;
 export const fixtures: { dispose: () => unknown }[] = [];
@@ -106,7 +107,6 @@ export function fixture() {
 
   registerTasksCli(bb, store, { name: "Work Board", version: "test" });
   const task = f.card("Example", "todo");
-  const preset = store.tasks.createPreset({ name: "Night worker", providerId: "claude-code", modelId: "claude-sonnet-5", reasoningLevel: "high", serviceTier: null, permissionMode: "full", environmentKind: "project-default", baseBranch: null, machineId: null, instructions: "", builtin: false });
   const gate = { kind: "gate" as const, args: ["--card", "{key}", "--role", "impl"] };
   const viaAgent = { kind: "agent" as const, providerId: "codex", model: "gpt-5", reasoningLevel: "high" };
   const startNow = (launch: Record<string, unknown> = gate, actor = "thr_setter", taskId = task.id) => f.call("startNow", { taskId, launch, actor });
@@ -138,5 +138,7 @@ export function fixture() {
   const sweep = () => sweepScheduledStarts(bb, store);
   /** Runs `bb work-board <args>` as thread `thr_setter` unless `env` says otherwise. */
   const run = (args: string[], env: Record<string, string> = {}) => { Object.assign(process.env, { BB_THREAD_ID: "thr_setter", ...env }); return f.harness.runCli(args); };
-  return { ...f, run, task, preset, gate, viaAgent, world, startNow, unknownStart, pendingSchedule, info, start, comments, to, sweep };
+  /** Spawns a session on a card outside the start path, as the dispatch does. */
+  const spawn = (input: Parameters<typeof spawnOnCard>[2]) => spawnOnCard(bb, store, input);
+  return { ...f, run, task, spawn, gate, viaAgent, world, startNow, unknownStart, pendingSchedule, info, start, comments, to, sweep };
 }

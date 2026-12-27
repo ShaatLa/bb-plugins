@@ -91,7 +91,6 @@ function seededRpc(overrides: Record<string, unknown> = {}) {
     "config.get": (input: unknown) => ({ projectId: (input as { projectId: string }).projectId, values: { dodEnabled: "off" } }),
     listProjects: () => ({ projects: [project] }),
     listFolders: () => ({ folders: [folder] }),
-    listPresets: () => ({ presets: [] }),
     sidebarSummary: () => ({
       projects: [{ projectId: PROJECT_ID, taskCount: 3, activeAgentCount: 1 }],
     }),
@@ -1135,45 +1134,10 @@ describe("tasks app shell", () => {
     expect(slot.queryByRole("button", { name: /new .*task|refresh tasks/i })).toBeNull();
   });
 
-  it("marks only new-worktree presets with the worktree hint", async () => {
-    const basePreset = {
-      id: "01HZZZZZZZZZZZZZZZZZZZZZE1",
-      name: "Default env",
-      providerId: "claude-code",
-      modelId: "claude-sonnet-5",
-      reasoningLevel: "medium",
-      serviceTier: null,
-      permissionMode: "accept-edits",
-      environmentKind: "project-default",
-      baseBranch: null,
-      machineId: null,
-      instructions: "",
-      builtin: false,
-      createdAt: "2026-07-15T00:00:00.000Z",
-    };
-    const slot = renderSlot(
-      navigationRegistration,
-      { subPath: "all" },
-      {
-        rpc: seededRpc({
-          listPresets: () => ({
-            presets: [
-              basePreset,
-              {
-                ...basePreset,
-                id: "01HZZZZZZZZZZZZZZZZZZZZZE2",
-                name: "Worktree env",
-                environmentKind: "new-worktree",
-                baseBranch: "main",
-              },
-            ],
-          }),
-        }),
-      },
-    );
-    await slot.findByText("Worktree env");
-    expect(slot.getByText("Default env")).toBeDefined();
-    expect(slot.getAllByLabelText("Spawns a new worktree")).toHaveLength(1);
+  it("shows no agent presets", async () => {
+    const slot = renderSlot(navigationRegistration, { subPath: "all" }, { rpc: seededRpc() });
+    await slot.findByRole("button", { name: "New project" });
+    expect(slot.container.textContent).not.toMatch(/preset/i);
   });
 
   it("refetches sidebar data when invalidation channels fire", async () => {
@@ -1235,7 +1199,7 @@ it("opens label management from the main toolbar settings menu", async () => {
   fireEvent.keyDown(await slot.findByRole("button", { name: "Work Board settings" }), { key: "ArrowDown" });
   const settings = await slot.findByRole("menuitem", { name: "Plugin settings" });
   expect(settings.getAttribute("href")).toBe("/settings/plugins/work-board");
-  fireEvent.click(slot.getByRole("menuitem", { name: "Manage labels and presets" }));
+  fireEvent.click(slot.getByRole("menuitem", { name: "Manage labels" }));
   expect(slot.navigateCalls).toContainEqual({
     method: "toPluginPanel", path: "work-board", options: { subPath: "manage" },
   });

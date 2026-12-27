@@ -13,6 +13,7 @@ import type { PlanAuthor } from "../shared/contract";
 import { publicRpcContract } from "../shared/public";
 import { DEFAULT_TASK_STATUSES } from "../shared/statuses";
 import { deliveryHistory } from ".";
+import { spawnOnCard } from "../delegate/dispatch-fixture";
 
 const disposers: (() => Promise<unknown>)[] = [];
 beforeEach(() => vi.useFakeTimers({ toFake: ["Date"] }));
@@ -650,10 +651,9 @@ describe("delivery history", () => {
     const f = await closureFixture();
     disposers.push(() => f.harness.dispose());
     const task = f.card();
-    const preset = f.store.tasks.createPreset({ name: "Worker", providerId: "claude-code", modelId: "m", reasoningLevel: "high", serviceTier: null, permissionMode: "full", environmentKind: "project-default", baseBranch: null, machineId: null, instructions: "", builtin: false });
     f.harness.sdk.stub("threads.spawn", async () => ({ id: "thr_spawned" }));
     at(t(11, 10));
-    await f.harness.callRpc("delegate", { taskId: task.id, presetId: preset.id });
+    await spawnOnCard(f.bb, f.store, { taskId: task.id });
     at(t(11, 12));
     await f.close(task);
     at(t(12));

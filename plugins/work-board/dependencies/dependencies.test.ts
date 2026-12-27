@@ -117,7 +117,7 @@ it("exposes CLI dependency management and warnings in show/list JSON and dispatc
   expect(detail.dependencies.blockedBy[0].key).toBe(h.a.key);
   const list = await run(["list", "--project", "DEP", "--json"]);
   expect(list.tasks.find((task: { id: string }) => task.id === h.b.id).blockedBy[0].key).toBe(h.a.key);
-  const prompt = buildSeedPrompt({ task: h.b, project: h.project, subtasks: [], attachments: [], recentComments: [], presetInstructions: "", blockedBy: h.dependencies.blockers([h.b.id]).get(h.b.id) });
+  const prompt = buildSeedPrompt({ task: h.b, project: h.project, subtasks: [], attachments: [], recentComments: [], blockedBy: h.dependencies.blockers([h.b.id]).get(h.b.id) });
   expect(prompt).toContain("Dependency warning");
   expect(prompt).toContain(h.a.key);
   expect(prompt).toContain("Work and status changes are allowed");

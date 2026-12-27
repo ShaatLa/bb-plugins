@@ -185,7 +185,7 @@ export function TasksTopbar({
             </Button>
             <span className="whitespace-nowrap font-semibold">Manage</span>
             <span className="hidden text-xs font-normal text-muted-foreground @md:inline">
-              projects, labels, presets, folders
+              projects, labels, folders
             </span>
           </span>
         );
@@ -308,7 +308,7 @@ export function TasksTopbar({
         </TooltipProvider>
         <DropdownMenuContent align="end">
           <DropdownMenuItem onSelect={() => onNavigate({ kind: "manage" })}>
-            Manage labels and presets
+            Manage labels
           </DropdownMenuItem>
           <DropdownMenuItem asChild>
             <a href="/settings/plugins/work-board">Plugin settings</a>

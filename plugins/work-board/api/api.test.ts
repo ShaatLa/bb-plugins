@@ -7,7 +7,7 @@ import {
 import { describe, expect, it, vi } from "vitest";
 import { registerAttachments } from "../attachments";
 import { attachmentDownloadUrl } from "../shared/attachments";
-import { tasksRpcContract } from "../shared/contract";
+import { PRESETS_REMOVED, tasksRpcContract } from "../shared/contract";
 import { createComment, createStore, registerTasksApi } from ".";
 import { prStatusPlugin } from "../test-fixtures.js";
 
@@ -1461,42 +1461,13 @@ describe("Tasks RPC domain API", () => {
     await harness.dispose();
   });
 
-  it("allows legacy built-in rows to be renamed and deleted", async () => {
+  it("refuses the removed preset calls, saying what to use instead", async () => {
     const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
-    const store = createStore(bb);
-    registerTasksApi(bb, store);
-    const preset = store.tasks.createPreset({
-      name: "Sonnet · high",
-      providerId: "claude-code",
-      modelId: "claude-sonnet-5",
-      reasoningLevel: "high",
-      serviceTier: null,
-      permissionMode: "full",
-      environmentKind: "project-default",
-      baseBranch: null,
-      machineId: null,
-      instructions: "",
-      builtin: true,
-    });
+    registerTasksApi(bb, createStore(bb));
 
-    const updated = await harness.callRpc("updatePreset", {
-      presetId: preset.id,
-      name: "Renamed",
-      modelId: "claude-sonnet-6",
-      permissionMode: "accept-edits",
-    });
-    expect(updated).toMatchObject({
-      preset: {
-        name: "Renamed",
-        modelId: "claude-sonnet-6",
-        permissionMode: "accept-edits",
-        builtin: true,
-      },
-    });
-    await expect(
-      harness.callRpc("deletePreset", { presetId: preset.id }),
-    ).resolves.toEqual({ deleted: true });
-    expect(store.tasks.getPreset(preset.id)).toBeUndefined();
+    for (const [method, input] of [["createPreset", { name: "Old" }], ["updatePreset", { presetId: "x" }], ["deletePreset", { presetId: "x" }], ["listPresets", null]] as const) {
+      await expect(harness.callRpc(method, input), method).rejects.toThrow(PRESETS_REMOVED);
+    }
 
     await harness.dispose();
   });

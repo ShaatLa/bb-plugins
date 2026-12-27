@@ -91,7 +91,7 @@ export class SessionModelStore {
       const options = await sdk.threads.defaultExecutionOptions({ threadId, signal: controller.signal });
       if (options?.model) label = options.reasoningLevel ? `${options.model} · ${options.reasoningLevel}` : options.model;
     } catch {
-      // Unreadable: the row keeps its preset name and the next status change or minute tries again.
+      // Unreadable: the row keeps its stored label and the next status change or minute tries again.
     }
     if (controller.signal.aborted) return;
     this.running.delete(threadId);

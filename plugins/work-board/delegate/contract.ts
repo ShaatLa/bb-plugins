@@ -1,9 +1,12 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { idSchema, taskThreadSchema } from "../shared/contract";
+import { PRESETS_REMOVED, idSchema, taskThreadSchema } from "../shared/contract";
 import { roleKeySchema } from "../shared/session-roles";
 
 const threadIdSchema = z.string().startsWith("thr_");
+
+/** The removed preset calls keep their names, so a caller hears what to use instead of "unknown method". */
+export const presetsRemoved = (): never => { throw new Error(PRESETS_REMOVED); };
 
 export const delegationRpcContract = defineRpcContract({
   delegateToThread: {
@@ -14,18 +17,8 @@ export const delegationRpcContract = defineRpcContract({
     }).strict(),
     output: z.object({ threadId: threadIdSchema }).strict(),
   },
-  delegate: {
-    input: z
-      .object({
-        taskId: idSchema,
-        presetId: idSchema,
-        extraInstructions: z.string().optional(),
-        parentThreadId: threadIdSchema.optional(),
-        parentNotifications: z.enum(["auto", "stuck", "off"]).optional(),
-      })
-      .strict(),
-    output: z.object({ threadId: threadIdSchema }).strict(),
-  },
+  // Dispatch from an agent preset was removed: this refuses whatever it is sent, with what to use instead.
+  delegate: { input: z.unknown(), output: z.never() },
   // `role` sets the session's role on a new attachment or an unassigned one; `authorization` is the manager's one-use reference
   // (Spawn Gate, the plugin caller, sets an active role without one). A failed role-bearing attach changes nothing.
   taskThreadsAttach: {

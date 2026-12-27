@@ -242,7 +242,7 @@ it("reads the model of visible rows only, once, with at most four reads at once"
   expect(defaultExecutionOptions).toHaveBeenCalledTimes(7);
 });
 
-it("reads a row's model again when its status changes, and shows the preset name when the read fails", async () => {
+it("reads a row's model again when its status changes, and shows the stored label when the read fails", async () => {
   let fail = true;
   const { slot, defaultExecutionOptions } = mount([link(1, "Alpha", null, "working")], { defaults: async ({ threadId }) => { if (fail) throw new Error("unreadable"); return model(threadId); } });
   const row = (await slot.findByRole("button", { name: "Open thread Alpha" })).closest("[data-thread-status]") as HTMLElement;

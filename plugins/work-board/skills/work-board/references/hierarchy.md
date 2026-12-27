@@ -59,7 +59,7 @@ By default every child turn wakes its parent, so status pings burn the parent's 
 - Reviewers and QA record verdicts as task evidence, not as chat messages.
 - Parents read state from the board instead of polling children: `bb work-board children` lists your open child threads, the cards each is linked to and each open card's Current state note (`--all` adds Done/Canceled cards, `--json` for full notes, `--thread <id>` for another parent); `bb work-board show KEY --json` and evidence for one card.
 - Link every working thread to its task with `bb work-board attach KEY`. A child thread's first `report` or `update --progress` on a card attaches it automatically unless its parent already holds the card.
-- `bb work-board dispatch KEY --preset NAME` parents the new thread to the invoking thread (`BB_THREAD_ID`). Add `--parent-notifications auto|stuck|off` to set which child turns wake you, or `--no-parent` to start it outside your hierarchy. `--thread` never re-parents an existing thread. Dispatch from the UI has no parent.
+- A session that `bb work-board start KEY` launches gets its parent from Work Board. `dispatch KEY --thread thr_…` never re-parents an existing session.
 
 Evidence records automatically stamp the invoking thread as `recordedByThread`; `--thread` identifies the reviewer. `show --json` exposes advisory `evidenceFlags` for self-review and stale approvals; these flags never block writes.
 

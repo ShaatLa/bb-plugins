@@ -6,7 +6,7 @@ import { gateReconcileOutput, GATE_PLUGIN } from "../shared/active-gate";
 import { PluginCliError, type BbPluginApi, type ExperimentalPluginRpcHandlerContext, type PluginRpcHandlers } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { publishCommentsChanged, publishTasksChanged } from "../api";
-import { DelegationError, agentTarget, dispatchToTarget, attachThread, presetSpawnEnvironment, presetTarget, publishThreadsChanged, takeVacantLead, type DispatchTarget } from "../delegate";
+import { DelegationError, agentTarget, dispatchToTarget, attachThread, publishThreadsChanged, takeVacantLead, type DispatchTarget } from "../delegate";
 import { cardComment, createOnceNotices, type NoticeRow, type Why } from "../notices/once";
 import { prepareUnassignedBuilderArgs } from "../queue/auto-unassigned";
 import { startQueuedCard, resolveQueueStart } from "../queue/executor-start";
@@ -352,7 +352,7 @@ async function launch(bb: BbPluginApi, store: TasksApiStore, db: Database, start
     const result = await dispatchToTarget(bb, store, {
       taskId: start.taskId, parentThreadId: parent,
       extraInstructions: [start.extraInstructions, markerOf(start.launchId!)].filter(Boolean).join("\n\n"),
-      // The environment and slot reads inside the dispatch take time: the claimed stay is checked again right before the spawn, and again where the session is linked.
+      // The slot reads inside the dispatch take time: the claimed stay is checked again right before the spawn, and again where the session is linked.
       takeLead: start.takeLead,
       beforeSpawn: () => { if (queueStayMoved(db, start)) throw new DelegationError("spawn_target_invalid", `${card.key} changed in the queue while the start was prepared; nothing was started`); },
       mayAttach: () => !queueStayMoved(db, start),

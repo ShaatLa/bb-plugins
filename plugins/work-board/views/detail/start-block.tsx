@@ -116,9 +116,9 @@ export function StartBlock({ taskId, projectId, taskKey, closed, hasLead, queue,
   );
 
   const queued = queue ? [["Queue", place].filter(Boolean).join(" · "), why].filter(Boolean).join(". ") : null;
-  let title: ReactNode, body: ReactNode, actions: ReactNode = null, warn = false;
+  let title: ReactNode, body: ReactNode, actions: ReactNode = null, warn = false, spinning = false;
   if (starting || current?.state === "launching" || waiting?.reason === "auto_launching") {
-    title = <><Icon name="Spinner" className="mr-1.5 inline size-3 animate-spin align-[-1px]" />Starting a lead</>;
+    title = "Starting a lead"; spinning = true;
     body = !starting && current?.agent ? [current.agent.model, current.agent.reasoningLevel].filter(Boolean).join(" · ") : form ? [form.model, form.reasoningLevel].filter(Boolean).join(" · ") : "Spawn Gate chooses the model.";
   } else if (current?.state === "unknown") {
     const code = "reasonCode" in current && current.reasonCode ? ` (${current.reasonCode})` : "";
@@ -157,10 +157,13 @@ export function StartBlock({ taskId, projectId, taskKey, closed, hasLead, queue,
           </span>
         ) : null}
       </div>
-      <div className="min-w-0 py-1">
-        <div className={warn ? "font-medium text-warning" : "font-medium"}>{title}</div>
-        <div className="text-muted-foreground [overflow-wrap:anywhere]">{body}</div>
-        {error ? <p role="alert" className="text-destructive [overflow-wrap:anywhere]">{error}</p> : null}
+      <div className="flex min-w-0 gap-1.5 py-1">
+        {spinning ? <Icon name="Spinner" className="mt-0.5 size-3 shrink-0 animate-spin" /> : null}
+        <div className="min-w-0 flex-1">
+          <div className={warn ? "font-medium text-warning" : "font-medium"}>{title}</div>
+          <div className="text-muted-foreground [overflow-wrap:anywhere]">{body}</div>
+          {error ? <p role="alert" className="text-destructive [overflow-wrap:anywhere]">{error}</p> : null}
+        </div>
       </div>
       {form && !starting ? (
         <div className="grid gap-2 pb-1 pt-1">

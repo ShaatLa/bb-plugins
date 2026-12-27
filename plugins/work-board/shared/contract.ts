@@ -46,10 +46,7 @@ export const TASK_THREAD_LIVE_STATUSES = [
   "failed",
 ] as const;
 
-export const PRESET_ENVIRONMENT_KINDS = [
-  "project-default",
-  "new-worktree",
-] as const;
+export const PRESETS_REMOVED = "Agent presets were removed from Work Board. For a new session run `bb work-board start KEY` (in a project without Spawn Gate add `--agent provider/model`); to send the card to an existing session run `bb work-board dispatch KEY --thread thr_…`.";
 
 export const ULID_PATTERN = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
 export const PROJECT_PREFIX_PATTERN = /^[A-Z][A-Z0-9]{0,9}$/;
@@ -59,19 +56,13 @@ export const idSchema = z.string().regex(ULID_PATTERN, "must be a ULID");
 const nonBlankStringSchema = z.string().trim().min(1, "must not be blank");
 /** The mockup of a `ui` question: an attachment of the card, or a link the UI Oracle opens itself. */
 const mockupRefSchema = z.union([idSchema, z.url({ protocol: /^https?$/ }).max(2000)], { error: "must be an attachment ID or an http(s) link" });
-export const presetReasoningLevelSchema = nonBlankStringSchema;
-export type PresetReasoningLevel = z.infer<typeof presetReasoningLevelSchema>;
-export const presetServiceTierSchema = nonBlankStringSchema;
-export type PresetServiceTier = z.infer<typeof presetServiceTierSchema>;
-export const PRESET_PERMISSION_MODES = [
+export const PERMISSION_MODES = [
   "accept-edits",
   "auto",
   "full",
 ] as const;
-export const presetPermissionModeSchema = z.enum(PRESET_PERMISSION_MODES);
-export type PresetPermissionMode = z.infer<typeof presetPermissionModeSchema>;
-const presetEnvironmentKindSchema = z.enum(PRESET_ENVIRONMENT_KINDS);
-const nullablePresetTargetSchema = nonBlankStringSchema.nullable();
+export const permissionModeSchema = z.enum(PERMISSION_MODES);
+export type PermissionMode = z.infer<typeof permissionModeSchema>;
 const projectPrefixSchema = z
   .string()
   .regex(
@@ -549,24 +540,6 @@ const taskPullRequestSchema = z
   })
   .strict();
 
-const presetSchema = z
-  .object({
-    id: idSchema,
-    name: z.string(),
-    providerId: z.string(),
-    modelId: z.string(),
-    reasoningLevel: presetReasoningLevelSchema,
-    serviceTier: presetServiceTierSchema.nullable(),
-    permissionMode: presetPermissionModeSchema,
-    environmentKind: presetEnvironmentKindSchema,
-    baseBranch: nullablePresetTargetSchema,
-    machineId: nullablePresetTargetSchema,
-    instructions: z.string(),
-    builtin: z.boolean(),
-    createdAt: z.string(),
-  })
-  .strict();
-
 const tasksDomainErrorSchema = z
   .object({
     code: z.enum([
@@ -746,60 +719,6 @@ const updateLabelInputSchema = z
   .strict()
   .refine((input) => input.name !== undefined || input.color !== undefined, {
     message: "at least one label field must be updated",
-  });
-
-const updatePresetInputSchema = z
-  .object({
-    presetId: idSchema,
-    name: nonBlankStringSchema.optional(),
-    providerId: nonBlankStringSchema.optional(),
-    modelId: nonBlankStringSchema.optional(),
-    reasoningLevel: presetReasoningLevelSchema.optional(),
-    serviceTier: presetServiceTierSchema.nullable().optional(),
-    permissionMode: presetPermissionModeSchema.optional(),
-    environmentKind: presetEnvironmentKindSchema.optional(),
-    baseBranch: nullablePresetTargetSchema.optional(),
-    machineId: nullablePresetTargetSchema.optional(),
-    instructions: z.string().optional(),
-  })
-  .strict()
-  .refine(
-    (input) =>
-      input.name !== undefined ||
-      input.providerId !== undefined ||
-      input.modelId !== undefined ||
-      input.reasoningLevel !== undefined ||
-      input.serviceTier !== undefined ||
-      input.permissionMode !== undefined ||
-      input.environmentKind !== undefined ||
-      input.baseBranch !== undefined ||
-      input.machineId !== undefined ||
-      input.instructions !== undefined,
-    { message: "at least one preset field must be updated" },
-  )
-  .superRefine((input, ctx) => {
-    if (
-      input.environmentKind === "project-default" &&
-      input.baseBranch !== undefined &&
-      input.baseBranch !== null
-    ) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["baseBranch"],
-        message: "requires environmentKind new-worktree",
-      });
-    }
-    if (
-      input.environmentKind === "project-default" &&
-      input.machineId !== undefined &&
-      input.machineId !== null
-    ) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["machineId"],
-        message: "requires environmentKind new-worktree",
-      });
-    }
   });
 
 const sequenceNameSchema = z.string().regex(/^[a-z][a-z0-9_.-]{0,63}$/);
@@ -1084,9 +1003,9 @@ const queueResultSchema = z.object({ changeId: z.string(), taskId: idSchema, kin
 /** Where a card stands in the project's queue: `position` is its project-wide rank, `lanePosition` its place among the cards queued for the same lead (1 is the lead's current card), `threadId` the lead (null: none), `waiting` says why it is not started. */
 export const cardQueueSchema = z.object({ kind: queueKindSchema, threadId: z.string().nullable(), position: z.number().int().positive(), lanePosition: z.number().int().positive().optional(), waiting: queueWaitingSchema.optional() }).strict();
 
-/** The provider, model and options of an agent start (no preset); `permissionMode` is `auto` when not given. */
+/** The provider, model and options of an agent start; `permissionMode` is `auto` when not given. */
 export const startAgentSchema = z.object({
-  providerId: nonBlankStringSchema, model: nonBlankStringSchema, reasoningLevel: nonBlankStringSchema.optional(), serviceTier: nonBlankStringSchema.optional(), permissionMode: presetPermissionModeSchema.optional(),
+  providerId: nonBlankStringSchema, model: nonBlankStringSchema, reasoningLevel: nonBlankStringSchema.optional(), serviceTier: nonBlankStringSchema.optional(), permissionMode: permissionModeSchema.optional(),
 }).strict();
 export type StartAgent = z.infer<typeof startAgentSchema>;
 /** A card's start (schedule/): what was launched and how it went. */
@@ -1945,57 +1864,11 @@ export const tasksRpcContract = {
       })
       .strict(),
   },
-  createPreset: {
-    input: z
-      .object({
-        name: nonBlankStringSchema,
-        providerId: nonBlankStringSchema,
-        modelId: nonBlankStringSchema,
-        reasoningLevel: presetReasoningLevelSchema,
-        serviceTier: presetServiceTierSchema.nullable().default(null),
-        permissionMode: presetPermissionModeSchema,
-        environmentKind: presetEnvironmentKindSchema.default("project-default"),
-        baseBranch: nullablePresetTargetSchema.default(null),
-        machineId: nullablePresetTargetSchema.default(null),
-        instructions: z.string().default(""),
-      })
-      .strict()
-      .superRefine((input, ctx) => {
-        if (
-          input.environmentKind === "project-default" &&
-          input.baseBranch !== null
-        ) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["baseBranch"],
-            message: "requires environmentKind new-worktree",
-          });
-        }
-        if (
-          input.environmentKind === "project-default" &&
-          input.machineId !== null
-        ) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["machineId"],
-            message: "requires environmentKind new-worktree",
-          });
-        }
-      }),
-    output: z.object({ preset: presetSchema }).strict(),
-  },
-  updatePreset: {
-    input: updatePresetInputSchema,
-    output: z.object({ preset: presetSchema }).strict(),
-  },
-  deletePreset: {
-    input: z.object({ presetId: idSchema }).strict(),
-    output: z.object({ deleted: z.boolean() }).strict(),
-  },
-  listPresets: {
-    input: z.null(),
-    output: z.object({ presets: z.array(presetSchema) }).strict(),
-  },
+  // Agent presets were removed: these refuse whatever they are sent, with what to use instead.
+  createPreset: { input: z.unknown(), output: z.never() },
+  updatePreset: { input: z.unknown(), output: z.never() },
+  deletePreset: { input: z.unknown(), output: z.never() },
+  listPresets: { input: z.unknown(), output: z.never() },
   listMachines: {
     input: z.object({}).strict(),
     output: z
@@ -2096,7 +1969,6 @@ export type TaskThread = z.infer<typeof taskThreadSchema>;
 export type OracleSession = z.infer<typeof oracleSessionSchema>;
 export type ThreadHealth = z.infer<typeof threadHealthSchema>;
 export type TaskPullRequest = z.infer<typeof taskPullRequestSchema>;
-export type Preset = z.infer<typeof presetSchema>;
 export type TasksDomainError = z.infer<typeof tasksDomainErrorSchema>;
 export type TaskMutationResult = z.infer<typeof taskMutationResultSchema>;
 export type BbProjectOption = z.infer<

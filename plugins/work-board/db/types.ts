@@ -4,10 +4,6 @@ import type { TaskStatusDefinition } from "../shared/statuses.js";
 import type { Evidence } from "../shared/contract.js";
 import type { Project as ProjectContract } from "../shared/contract.js";
 import type {
-  PRESET_ENVIRONMENT_KINDS,
-  PresetPermissionMode,
-  PresetReasoningLevel,
-  PresetServiceTier,
   TASK_THREAD_LIVE_STATUSES,
   TaskPriority,
   TaskStatus,
@@ -19,8 +15,6 @@ export type { TaskPriority, TaskStatus };
 type CommentKind = "user" | "agent" | "system";
 
 export type TaskThreadLiveStatus = (typeof TASK_THREAD_LIVE_STATUSES)[number];
-
-export type PresetEnvironmentKind = (typeof PRESET_ENVIRONMENT_KINDS)[number];
 
 export const LINK_ORIGINS = ["delegate_spawn", "delegate_existing", "scheduled_spawn", "scheduled_existing", "discovery", "parent", "manual"] as const;
 export type LinkOrigin = (typeof LINK_ORIGINS)[number];
@@ -147,22 +141,6 @@ export interface RetiredLead {
 }
 
 export type RetiredLeadReason = "archived" | "deleted" | "missing" | "released";
-
-export interface Preset {
-  id: string;
-  name: string;
-  providerId: string;
-  modelId: string;
-  reasoningLevel: PresetReasoningLevel;
-  serviceTier: PresetServiceTier | null;
-  permissionMode: PresetPermissionMode;
-  environmentKind: PresetEnvironmentKind;
-  baseBranch: string | null;
-  machineId: string | null;
-  instructions: string;
-  builtin: boolean;
-  createdAt: string;
-}
 
 export interface CreateFolderInput {
   name: string;
@@ -349,32 +327,4 @@ export interface UpsertTaskThreadInput {
   /** Who wrote the link; null for writers that do not say. Only a spawned link (`createdForTask`) can be archived. */
   linkOrigin?: LinkOrigin | null;
   createdForTask?: boolean;
-}
-
-export interface CreatePresetInput {
-  name: string;
-  providerId: string;
-  modelId: string;
-  reasoningLevel: PresetReasoningLevel;
-  serviceTier: PresetServiceTier | null;
-  permissionMode: PresetPermissionMode;
-  environmentKind: PresetEnvironmentKind;
-  baseBranch: string | null;
-  machineId: string | null;
-  instructions: string;
-  builtin?: boolean;
-}
-
-export interface UpdatePresetInput {
-  name?: string;
-  providerId?: string;
-  modelId?: string;
-  reasoningLevel?: PresetReasoningLevel;
-  serviceTier?: PresetServiceTier | null;
-  permissionMode?: PresetPermissionMode;
-  environmentKind?: PresetEnvironmentKind;
-  baseBranch?: string | null;
-  machineId?: string | null;
-  instructions?: string;
-  builtin?: boolean;
 }

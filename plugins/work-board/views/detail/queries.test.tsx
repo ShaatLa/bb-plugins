@@ -40,7 +40,6 @@ function render(epics: () => ReturnType<typeof epic>[] = () => [], metadata: () 
     listTaskDependencies: () => ({ blockedBy: [], blocks: [] }),
     listProjects: () => ({ projects: [{ id: PROJECT_ID, name: "Tasks", prefix: "TSK", nextTaskNumber: 10, color: "blue", folderId: null, linkedBbProjectId: null, createdAt: "2026-07-15T00:00:00.000Z" }] }),
     listFolders: () => ({ folders: [] }),
-    listPresets: () => ({ presets: [] }),
     sidebarSummary: () => ({ projects: [] }),
     getTaskByKey: () => ({ task }),
     getTask: (input: unknown) => ({ task: [task, sibling, ...epics()].find((entry) => entry.id === rpcInput(input).taskId) ?? null }),

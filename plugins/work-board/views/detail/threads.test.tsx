@@ -174,7 +174,6 @@ function detailRpc(overrides: Record<string, unknown> = {}) {
       ],
     }),
     listFolders: () => ({ folders: [] }),
-    listPresets: () => ({ presets: [] }),
     sidebarSummary: () => ({ projects: [] }),
     getTaskByKey: () => ({ task }),
     listTasks: (input: unknown) =>

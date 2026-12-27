@@ -65,11 +65,13 @@ describe("dispatch to an existing thread", () => {
         ["Work Board", expect.stringContaining("Dispatched to existing thread")],
       ]);
       expect(harness.realtimeSignals.map((event) => event.channel)).toEqual(["threads:changed", "tasks:changed", "comments:changed"]);
-      for (const args of [[], ["--preset", "worker", "--thread", "thr_existing"]]) {
+      for (const [args, message] of [[[], "--thread"], [["--preset", "worker", "--thread", "thr_existing"], "Agent presets were removed"]] as const) {
         const invalid = await harness.runCli(["dispatch", task.key, ...args]);
         expect(invalid.exitCode).toBe(1);
-        expect(invalid.stderr).toContain("exactly one");
+        expect(invalid.stderr).toContain(message);
       }
+      await expect(harness.callRpc("delegate", { taskId: task.id, presetId: "01J00000000000000000000003" })).rejects.toThrow("bb work-board start KEY");
+      expect(harness.sdk.callsTo("threads.spawn")).toEqual([]);
     } finally { await harness.dispose(); }
   });
 

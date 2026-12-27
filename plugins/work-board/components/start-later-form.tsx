@@ -1,12 +1,12 @@
 import { useState } from "react";
 import { experimental_ProviderModelPicker as ProviderModelPicker } from "@get-bb/plugin-sdk/app";
-import { PRESET_PERMISSION_MODES, type PresetPermissionMode } from "../shared/contract";
+import { PERMISSION_MODES, type PermissionMode } from "../shared/contract";
 import { Button } from "@/components/ui/button";
 
 /** The agent Work Board spawns as the lead of a card, in a project without Spawn Gate. */
-export interface StartLaterValue { brief: string; providerId: string; model: string; reasoningLevel: string; serviceTier?: string; permissionMode: PresetPermissionMode }
+export interface StartLaterValue { brief: string; providerId: string; model: string; reasoningLevel: string; serviceTier?: string; permissionMode: PermissionMode }
 export const BLANK_START: StartLaterValue = { brief: "", providerId: "", model: "", reasoningLevel: "medium", permissionMode: "auto" };
-const PERMISSION_LABELS: Record<PresetPermissionMode, string> = { "accept-edits": "Accept Edits", auto: "Approve for me", full: "Full Access" };
+const PERMISSION_LABELS: Record<PermissionMode, string> = { "accept-edits": "Accept Edits", auto: "Approve for me", full: "Full Access" };
 /** Whether the form names what is launched. */
 export const hasLaunch = (value: StartLaterValue) => value.providerId !== "" && value.model !== "";
 
@@ -31,8 +31,8 @@ export function StartLaterForm({ value, onChange, disabled }: { value: StartLate
         value={{ providerId: value.providerId, model: value.model, reasoningLevel: value.reasoningLevel, ...(value.serviceTier ? { serviceTier: value.serviceTier } : {}) }}
         onChange={(picked) => set({ providerId: picked.providerId, model: picked.model, reasoningLevel: picked.reasoningLevel, ...(picked.serviceTier ? { serviceTier: picked.serviceTier } : { serviceTier: "" }) })}
         disabled={disabled} className="h-7 w-full min-w-0 max-w-full" />
-      <select aria-label="Permission mode" className={FIELD} value={value.permissionMode} disabled={disabled} onChange={(event) => set({ permissionMode: event.target.value as PresetPermissionMode })}>
-        {PRESET_PERMISSION_MODES.map((mode) => <option key={mode} value={mode}>{PERMISSION_LABELS[mode]}</option>)}
+      <select aria-label="Permission mode" className={FIELD} value={value.permissionMode} disabled={disabled} onChange={(event) => set({ permissionMode: event.target.value as PermissionMode })}>
+        {PERMISSION_MODES.map((mode) => <option key={mode} value={mode}>{PERMISSION_LABELS[mode]}</option>)}
       </select>
       {briefOpen ? (
         <textarea aria-label="Brief" className="min-h-14 w-full min-w-0 rounded-md border border-input bg-transparent px-2 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-ring" value={value.brief} disabled={disabled} onChange={(event) => set({ brief: event.target.value })} />

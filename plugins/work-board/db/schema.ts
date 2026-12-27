@@ -441,6 +441,8 @@ export const MIGRATIONS: readonly Migration[] = [
   "ALTER TABLE scheduled_starts ADD COLUMN over_limit INTEGER NOT NULL DEFAULT 0;",
   // Start lead: the launched session takes the card's vacant lead slot, whenever it gets attached.
   "ALTER TABLE scheduled_starts ADD COLUMN take_lead INTEGER NOT NULL DEFAULT 0;",
+  // Agent presets are removed; the labels they gave sessions and comments are stored on those rows and stay.
+  "DROP TABLE presets;",
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

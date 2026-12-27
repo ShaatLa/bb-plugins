@@ -297,7 +297,7 @@ bb automation create --project proj_example --name 'Weekly review card' \
 
 ## Project settings
 
-Settings → Work Board has two groups, each made of cards with a heading and a one-line description. **General** applies to every project and is shown even without one: **Start and links** (start screen and where thread links open), **Navigation badge** (one switch) and **Storage**. Its fields are the native plugin settings, so `bb plugin config work-board` keeps working; the host's flat list of the same fields is hidden while this page is shown. **Project** has the project selector, **New project** and **Manage labels and presets**, then the selected project's cards in this order: **Statuses**, **Planning** (the mode and the statuses that need an approved plan), **Git and pull requests**, **Manager** (manager thread, stopped-lead reminders and the work queue) and **Archiving**. A card that holds a form keeps its own **Saving…**, **Saved** or **Failed** line. One control style throughout: switches and selects save at once, text fields save when they lose focus or on Enter, never while typing, and each card shows **Saving…**, **Saved** or **Failed** with **Retry**. An invalid value shows its error and is not sent; a failed one stays in its field. A status name saves when you leave its field (see Project Statuses). One line sits under each setting; its full explanation is behind the ⓘ button next to it, which opens on click or tap. The explanations are kept here as well: the owner-only conventions (the planning mode, the statuses that need an approved plan and the manager thread are changed by the owner; the platform cannot tell the app from an agent, so a change is recorded and logged), planning **Required** keeps a task out of the plan-gated statuses until its plan is approved and exempts epics, the **Required checks** list applies to PRs into the default branch, and an empty one uses the GitHub rules that are available, and **Open thread links in** falls back to bb chat when Agent Hub is not installed. The last selected project is still remembered on each device.
+Settings → Work Board has two groups, each made of cards with a heading and a one-line description. **General** applies to every project and is shown even without one: **Start and links** (start screen and where thread links open), **Navigation badge** (one switch) and **Storage**. Its fields are the native plugin settings, so `bb plugin config work-board` keeps working; the host's flat list of the same fields is hidden while this page is shown. **Project** has the project selector, **New project** and **Manage labels**, then the selected project's cards in this order: **Statuses**, **Planning** (the mode and the statuses that need an approved plan), **Git and pull requests**, **Manager** (manager thread, stopped-lead reminders and the work queue) and **Archiving**. A card that holds a form keeps its own **Saving…**, **Saved** or **Failed** line. One control style throughout: switches and selects save at once, text fields save when they lose focus or on Enter, never while typing, and each card shows **Saving…**, **Saved** or **Failed** with **Retry**. An invalid value shows its error and is not sent; a failed one stays in its field. A status name saves when you leave its field (see Project Statuses). One line sits under each setting; its full explanation is behind the ⓘ button next to it, which opens on click or tap. The explanations are kept here as well: the owner-only conventions (the planning mode, the statuses that need an approved plan and the manager thread are changed by the owner; the platform cannot tell the app from an agent, so a change is recorded and logged), planning **Required** keeps a task out of the plan-gated statuses until its plan is approved and exempts epics, the **Required checks** list applies to PRs into the default branch, and an empty one uses the GitHub rules that are available, and **Open thread links in** falls back to bb chat when Agent Hub is not installed. The last selected project is still remembered on each device.
 
 Existing projects inherit the former plugin-wide archive interval once during upgrade. New projects default to auto-archive Off. The migration briefly registers legacy controls to read their values; reload the plugin after the first upgrade to remove those controls. Changing a project never changes another project's policy. Export v11 includes the archive setting; v1–v10 imports remain accepted and a missing setting preserves the existing choice (or uses Off for a new imported project). General preferences are local and are not exported.
 
@@ -310,7 +310,7 @@ bb work-board project update EXA --auto-archive off
 
 Source: [ShaatLa/bb-plugins](https://github.com/ShaatLa/bb-plugins/tree/main/plugins/work-board). Install this collection entry with `bb plugin install git:https://github.com/ShaatLa/bb-plugins.git@0.x --plugin work-board --tag-prefix work-board/` after disabling built-in Tasks and completing any data import described below. Existing local-path Work Board installations can be re-registered with `bb plugin install /path/to/collection --plugin work-board` while retaining the same plugin ID and data.
 
-Project tracker for collaborative work between humans and AI agents inside BB. Based on the built-in BB Tasks from BB 0.46.1, it retains its projects, comments, attachments, presets, and thread links.
+Project tracker for collaborative work between humans and AI agents inside BB. Based on the built-in BB Tasks from BB 0.46.1, it retains its projects, comments, attachments, and thread links.
 
 - Lists and Kanban boards in the main area, epics and subtasks, search, filters, and custom statuses for each project.
 - Delegate tasks to existing threads; collect owner decisions and validation through typed questions.
@@ -321,10 +321,10 @@ Project tracker for collaborative work between humans and AI agents inside BB. B
 - A click on a text attachment (card files, comment files and links in the card's text) opens it in bb's file preview in the right panel. bb gets a read-only copy, so the stored attachment cannot be changed from there. Files bb cannot show, and any file where there is no panel, download.
 - Deterministic project export and import including comments, attachments, questions, and links — for storing history in Git. Works via the UI and `bb work-board` CLI.
 
-The **+** button of a card's Sessions section opens one chooser. At the top choose **Send the task** or **Only assign (no message)**, then select a thread or paste its ID. The project's manager thread is pinned first, marked **Manager**. **Manager: <thread>** (or **Set manager**) next to the project name in the board headers opens the same search to set the manager; replacing or removing a set manager asks for confirmation, as in the **Manager** settings card. A busy thread will queue the task context; an available thread will start working. The thread's model, permissions, and environment are preserved. No preset or project binding is required for this action.
+The **+** button of a card's Sessions section opens one chooser. At the top choose **Send the task** or **Only assign (no message)**, then select a thread or paste its ID. The project's manager thread is pinned first, marked **Manager**. **Manager: <thread>** (or **Set manager**) next to the project name in the board headers opens the same search to set the manager; replacing or removing a set manager asks for confirmation, as in the **Manager** settings card. A busy thread will queue the task context; an available thread will start working. The thread's model, permissions, and environment are preserved. No project binding is required for this action.
 
 Command: `bb work-board dispatch ABC-12 --thread thr_existing --instructions "Extra instructions"`.
-To create a new thread, continue using `--preset`; both flags cannot be passed together.
+To launch a new session for a card, use `bb work-board start KEY` (in a project without Spawn Gate's Script or Card mode, add `--agent provider/model`).
 
 In **Settings → Work Board → General → Start and links → Start screen** (native field `startScreen`), you can choose the startup screen: the last project's Kanban (default), the last project's task list, all tasks, or active tasks. The last selected project is remembered on this device. If the project is deleted, the first available project opens. Direct links continue to navigate to the screen specified in them.
 
@@ -369,7 +369,7 @@ The helper copies the database to `~/.bb/plugins/work-board`, preserves the ID a
 
 When rolling back after new entries, migrate the **latest** data back, rather than overwriting it with an old snapshot. Disable Work Board, back up both directories, and clear the destination folder, then run `--source-plugin work-board --destination-plugin agent-board` (or `tasks-plus`); install the previous frozen release and restore your settings. The `--data-dir` parameter supports an alternate BB directory.
 
-The last project, view, filters, and preferred thread/preset are migrated to the device only once; current Agent Board preferences take priority over older Tasks Plus ones. Legacy values are retained for rollback purposes, but caches are not migrated. Historical messages and serialized mentions in BB are not rewritten. The `::task{key="ABC-1"}` directive is preserved. Old attachment links within imported archives are normalized; archives containing account data and tokens are not generated.
+The last project, view, filters, and preferred thread are migrated to the device only once; current Agent Board preferences take priority over older Tasks Plus ones. Legacy values are retained for rollback purposes, but caches are not migrated. Historical messages and serialized mentions in BB are not rewritten. The `::task{key="ABC-1"}` directive is preserved. Old attachment links within imported archives are normalized; archives containing account data and tokens are not generated.
 
 ## Card Loading
 
@@ -598,7 +598,7 @@ The export is first assembled in a temporary directory, then replaces the existi
 
 Import validates the format, references, ID ownership, and attachment integrity, then applies changes to the database in a single transaction. New records are inserted, duplicates are skipped. Existing records with differing data require `--overwrite`; ID collisions across different projects or owners are rejected even with this flag. Tasks, comments, labels, and attachments absent from the export are left untouched. The `labelIds` field on an imported task defines its label set; updating it also requires `--overwrite`. The task number counter only increments.
 
-The exported directory reflects the current BB state: import any pending Git changes first to avoid overwriting them with BB data. The commands do not commit, push, or trigger agents. Thread links are preserved as references; full chats, external PR content, global presets, and BB settings are excluded from the project snapshot.
+The exported directory reflects the current BB state: import any pending Git changes first to avoid overwriting them with BB data. The commands do not commit, push, or trigger agents. Thread links are preserved as references; full chats, external PR content, and BB settings are excluded from the project snapshot.
 
 ## Switching from the built-in plugin
 
@@ -614,7 +614,7 @@ bb plugin install .
 
 If you do not need the previous data, skip the import. For a different BB data directory: `python3 scripts/import_tasks.py --data-dir /path/to/bb-data`.
 
-Perform the import **before installing Work Board**: it copies the SQLite database via the backup API and preserves IDs, keys, projects, presets, comments, relationships, and attachment files. It updates attachment URLs in copied descriptions and comments to the new plugin ID. The original data remains in place. The import will fail if either plugin is enabled or if the target directory already exists. Interface view settings and old mentions targeting the built-in plugin ID will not be migrated.
+Perform the import **before installing Work Board**: it copies the SQLite database via the backup API and preserves IDs, keys, projects, comments, relationships, and attachment files. It updates attachment URLs in copied descriptions and comments to the new plugin ID. The original data remains in place. The import will fail if either plugin is enabled or if the target directory already exists. Interface view settings and old mentions targeting the built-in plugin ID will not be migrated.
 
 After disabling the built-in plugin, old attachment links in the chat history may stop working; task cards that have been migrated will have updated links. New mentions and cards will use Work Board.
 
@@ -639,7 +639,7 @@ Source release and license: [UPSTREAM.md](UPSTREAM.md), [LICENSE](LICENSE).
 Work Board is a Linear-style tracker inside bb for planning work, delegating it to
 agents, and keeping the task record connected to the threads doing the work.
 It provides projects and folders, task keys, statuses and priorities, labels,
-subtasks, Markdown comments, attachments, agent presets, and a full CLI.
+subtasks, Markdown comments, attachments, and a full CLI.
 
 ## Install
 
@@ -672,15 +672,14 @@ bb work-board create \
 
 bb work-board list --project PROD
 bb work-board show PROD-1
-bb work-board preset list
-bb work-board dispatch PROD-1 --preset "GPT-5.6 · high"
+bb work-board start PROD-1
+bb work-board dispatch PROD-1 --thread thr_existing
 ```
 
 When the CLI runs inside a linked bb project, `create` and `list` infer the
 tracker project, so `--project` can be omitted. Task keys are case-insensitive
-at the CLI boundary. You can also delegate from a task's **Delegate** menu,
-choose or create presets under **Manage → Presets**, and type `@` in the bb
-composer to send a task mention to an agent.
+at the CLI boundary. You can also start a task's lead with **Start lead** on the
+card, and type `@` in the bb composer to send a task mention to an agent.
 
 The comment composer shows a **Notify last responding agent** switch. When the
 task has an agent reply, leave it on to send the new comment to the thread that
@@ -759,8 +758,7 @@ machine; pass `--machine <id-or-name>` to target another enrolled machine.
 | `bb work-board comment <key-or-id>`                 | Add a Markdown comment from inline text or a file; optionally notify the latest responding task agent.                                     |
 | `bb work-board comment batch <key-or-id>`           | Read up to 20 full comments of one task by repeatable `--id`, in one call. |
 | `bb work-board attachment add\|get\|list\|remove`   | Add, fetch, list, or remove attachments. Referenced attachments require `remove --remove-references`.                                      |
-| `bb work-board preset list\|create\|update\|delete` | Manage reusable agent execution presets.                                                                                                   |
-| `bb work-board dispatch <key>`                      | Start and attach a new agent thread with `--preset`, or send the task to an existing thread with `--thread`.                              |
+| `bb work-board dispatch <key>`                      | Send the task to an existing thread (`--thread`).                                                                                         |
 | `bb work-board report <key>` | Send a configured report type or an incident to its configured recipients. Agents can send ready text with the `work_board_report` tool instead. |
 | `bb work-board children <key>`                      | From a parent thread: list its child threads with their tasks.                                                                             |
 | `bb work-board question add\|list\|answer\|update\|delete` | Ask the owner one decision or check on the task; `--step` lists how to check; `--ui` and `--mockup` send it to the [UI Oracle](#ui-oracle). |
@@ -783,20 +781,18 @@ updated between requests—or label links/names, active task threads, or project
 prefixes change—the old cursor is rejected. Restart from the first page rather
 than traversing an inconsistent snapshot.
 
-## Agents, delegation, and presets
+## Agents and delegation
 
 Linking a Work Board project to a bb project enables delegation. On a task with no lead,
-**Start lead** launches its lead session; `bb work-board delegate KEY --preset NAME`
-starts a worker from a preset, optionally with extra instructions. A preset
-defines the provider, model, reasoning level, optional service tier, permission
-mode, and reusable instructions. Presets are user-defined, so create the worker profiles your team
-uses repeatedly before dispatching work.
+**Start lead** (or `bb work-board start KEY`) launches its lead session. In a project
+without Spawn Gate's Script or Card mode you choose the provider, model and permissions
+first (`--agent provider/model` from the CLI).
 
-Delegation creates a worker thread in the linked bb project, attaches that
-thread to the task, and advances a `backlog` or `todo` task to the project's
-in-progress status (default `in_progress`).
-The worker receives the task description, subtasks, attachments, recent
-comments, preset instructions, and a report-back contract. Its installed Work Board
+A start creates a session in the linked bb project, attaches it to the task, and
+advances a `backlog` or `todo` task to the project's in-progress status (default
+`in_progress`). `bb work-board dispatch KEY --thread thr_…` sends a task to an existing
+session instead. The session receives the task description, subtasks, attachments, recent
+comments, and a report-back contract. Its installed Work Board
 skill tells it to keep Current state up to date, post results and evidence as
 comments, ask the owner with task questions, and move finished work to the
 project's review status. A child thread also reports to the configured card roles with
@@ -880,7 +876,6 @@ Work Board skill, which directs the worker to read and update the tracked task.
 
 ## Known limitations
 
-- The **Auto** delegation preset is deferred; choose an explicit preset.
 - List filters are local UI state and are not persisted in the URL.
 
 ## Fast follow
@@ -1046,7 +1041,7 @@ Export v8 adds required top-level `project.json.gitSync` and `tasks/<id>.json.pu
 
 ## Dispatch and Thread Hierarchy
 
-`bb work-board dispatch KEY --preset NAME`, when called from a thread, makes the new thread a child of the caller (`BB_THREAD_ID`), so lifecycle notifications and archiving follow the hierarchy. `--parent-notifications auto|stuck|off` specifies which child turns wake the parent (without the flag, bb's default value applies); `--no-parent` runs the thread outside the hierarchy (the flags are mutually exclusive). Launching from the UI by a user and `--thread` do not change the parent. Agent recommendations are in the "Building a hierarchy without burning provider limits" section of `skills/work-board/references/hierarchy.md`.
+A session that `bb work-board start KEY` launches gets its parent from Work Board; `dispatch KEY --thread thr_…` does not change the parent of an existing thread. Agent recommendations are in the "Building a hierarchy without burning provider limits" section of `skills/work-board/references/hierarchy.md`.
 
 ## Sequence claims
 
@@ -1118,7 +1113,7 @@ Card tooltips, task details, and CLI `list` / `show` expose advisory warnings (`
 
 Agent tasks in `in_progress` with complete activity diagnostics and no live attached session prompt reassignment or queueing. The report includes the latest retained attachment and task activity; removed attachment details may no longer be retained. Session checks expire after one minute. When advice expires, an open board, list or task view rechecks only the affected tasks in one batched metadata read and keeps the last answer visible meanwhile, so a warning does not blink out between checks; a hidden view rechecks when shown again. Advice that could not be rechecked disappears one minute after expiry. There are no extra GitHub requests. PR refreshes invalidate both predecessor and dependent advice. These checks never move statuses, remove dependency links, block commands or send notifications. Only Done satisfies a dependency; a merged PR alone does not.
 
-Label and preset management is available from the top panel: **gear icon → Manage labels and presets → Labels**. The **Plugin settings** item in the same menu opens Work Board settings.
+Label management is available from the top panel: **gear icon → Manage labels → Labels**. The **Plugin settings** item in the same menu opens Work Board settings.
 
 Inline code in a question prompt or step (`` `value` ``) shows as code with a copy button that copies exactly that value. A value of 61 characters or more shows as its own block with a labeled **Copy** button; a shorter one stays inline with the icon. The card header includes a **Copy task link** button next to the key, which copies a Markdown link for pasting into the agent chat; the card does not have a separate duplicate Share button.
 
@@ -1201,7 +1196,7 @@ Archive v31 is written only when a check was replaced across cards: its question
 
 Each session attached to a card can hold one **role** on it. Only the lead is exclusive: a card has one current lead, and any other role can be held by several sessions at once (several critics or scouts, for example). The card's Sessions block shows the role of every attached session, and the owner changes it with the picker next to the session (a project can also have sessions with no role: existing attachments stay roleless, nothing is backfilled from titles, briefs or history).
 
-**Compact Sessions list.** Each session is one line: its role picker, a status dot with the status word (Starting, Working, Idle, Completed or Failed), a short title, the model and reasoning level, the time and the pull request label. The time is when the session was attached, or when a failed session last changed status. A leading card key and role are dropped from the title only when the key is this card's whole key and the role is the row's own assigned role (its key or full label), each matched exactly and followed by a separator (`EXA-12 Reader: Inspect logs` reads `Inspect logs`); the full title is in the tooltip on hover or keyboard focus and in the Open button's name. The model is read for visible rows only, at most four at once, and refreshed when the row's status changes or on the first update after a minute; a row that is folded away gives up its read at once; while it is unread or unreadable the preset name stands in. The current lead comes first, then working, starting and failed sessions and every session without a role; idle and completed sessions and the history of former leads are behind an "N more sessions" button (a single hidden row is shown at once). Sessions with exactly the same role and original title fold into one expandable row such as "Reader ×3"; a group holding a session that needs attention is open by default and shows its working, starting and failed counts when closed. A row or group you are working in stays where it is, open if it was open, until focus leaves it; focus moving straight to another row keeps that row on screen too, and an opened "N more sessions" list keeps its shape, with its button, while focus is on the button or in the list. On an archived card, and while the role list loads, the role is not a picker: its full name shows in a tooltip on hover and keyboard focus. The header counts all linked sessions, the working ones and the failed ones, even while the list is collapsed; the history of former leads is not counted.
+**Compact Sessions list.** Each session is one line: its role picker, a status dot with the status word (Starting, Working, Idle, Completed or Failed), a short title, the model and reasoning level, the time and the pull request label. The time is when the session was attached, or when a failed session last changed status. A leading card key and role are dropped from the title only when the key is this card's whole key and the role is the row's own assigned role (its key or full label), each matched exactly and followed by a separator (`EXA-12 Reader: Inspect logs` reads `Inspect logs`); the full title is in the tooltip on hover or keyboard focus and in the Open button's name. The model is read for visible rows only, at most four at once, and refreshed when the row's status changes or on the first update after a minute; a row that is folded away gives up its read at once; while it is unread or unreadable the session's stored label stands in. The current lead comes first, then working, starting and failed sessions and every session without a role; idle and completed sessions and the history of former leads are behind an "N more sessions" button (a single hidden row is shown at once). Sessions with exactly the same role and original title fold into one expandable row such as "Reader ×3"; a group holding a session that needs attention is open by default and shows its working, starting and failed counts when closed. A row or group you are working in stays where it is, open if it was open, until focus leaves it; focus moving straight to another row keeps that row on screen too, and an opened "N more sessions" list keeps its shape, with its button, while focus is on the button or in the list. On an archived card, and while the role list loads, the role is not a picker: its full name shows in a tooltip on hover and keyboard focus. The header counts all linked sessions, the working ones and the failed ones, even while the list is collapsed; the history of former leads is not counted.
 
 **The role list** is a per-project setting, `sessionRoles`, a list of `{key, label}`. Until it is edited, a project has the seeded list `lead`, `planner`, `critic`, `designer`, `executor`, `reader`, `qa`, `scout` (labels Lead, Planner, Critic, Designer, Executor, Reader, QA, Scout). A key is a stable lowercase slug of 1-32 characters (letters, digits, hyphens, starting with a letter); a label is 1-64 characters; at most 32 unique keys; secrets are refused. You can add, reorder and relabel roles and remove them; an empty list is valid and means no role can be assigned. Changing a key is a remove plus an add and never rewrites attachments. The owner edits the list in the Work Board settings (Session roles); everyone reads it with `bb work-board config get sessionRoles --project EXA` (`config get sessionRolesRevision` is the revision the list was read at; RPC `config.get {projectId, key: "sessionRoles"}`).
 

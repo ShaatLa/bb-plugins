@@ -1,26 +1,14 @@
 import { useMemo, useState, type ReactNode } from "react";
 import type {
   Folder,
-  Preset,
   Project,
   SidebarProjectSummary,
   Task,
 } from "../shared/contract.js";
-import { useTasksRpc } from "./data.js";
 import type { TasksRoute } from "./routes.js";
-import {
-  PresetDialog,
-  savePresetDraft,
-} from "../views/manage/preset-dialog.js";
 import { Icon } from "@/components/ui/icon";
 import { DelayedLoading } from "@/components/ui/delayed-loading";
 import { Skeleton } from "@/components/ui/skeleton";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 
 interface SidebarRowProps {
@@ -160,7 +148,6 @@ interface TasksSidebarProps {
   folders: Folder[] | undefined;
   projects: Project[] | undefined;
   summaries: SidebarProjectSummary[] | undefined;
-  presets: Preset[] | undefined;
   activeTasks: Task[] | undefined;
   isLoading: boolean;
   onNavigate: (route: TasksRoute) => void;
@@ -172,7 +159,6 @@ export function TasksSidebar({
   folders,
   projects,
   summaries,
-  presets,
   activeTasks,
   isLoading,
   onNavigate,
@@ -181,11 +167,6 @@ export function TasksSidebar({
   const [collapsedFolders, setCollapsedFolders] = useState<ReadonlySet<string>>(
     new Set(),
   );
-  const rpc = useTasksRpc();
-  const [presetDialog, setPresetDialog] = useState<{
-    key: number;
-    editing: Preset | null;
-  } | null>(null);
   const summaryByProject = useMemo(
     () => new Map((summaries ?? []).map((entry) => [entry.projectId, entry])),
     [summaries],
@@ -300,58 +281,6 @@ export function TasksSidebar({
                 </SidebarRow>
               </div>
             ) : null}
-            {presets ? (
-              <>
-                <SectionHeader label="Agent presets" />
-                <div className="space-y-px">
-                  {presets.map((preset) => (
-                    <SidebarRow
-                      key={preset.id}
-                      title={`Edit preset ${preset.name}`}
-                      onClick={() =>
-                        setPresetDialog({ key: Date.now(), editing: preset })
-                      }
-                    >
-                      <Icon name="Bot" className="size-3.5 shrink-0" />
-                      <span className="min-w-0 flex-1 truncate">
-                        {preset.name}
-                      </span>
-                      {preset.environmentKind === "new-worktree" ? (
-                        <TooltipProvider delayDuration={300}>
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <span
-                                aria-label="Spawns a new worktree"
-                                className="flex shrink-0 text-muted-foreground/70"
-                              >
-                                <Icon name="GitBranch" className="size-3" />
-                              </span>
-                            </TooltipTrigger>
-                            <TooltipContent side="left">
-                              Spawns a new worktree
-                            </TooltipContent>
-                          </Tooltip>
-                        </TooltipProvider>
-                      ) : null}
-                    </SidebarRow>
-                  ))}
-                  {presets.length === 0 ? (
-                    <div className="px-2 py-1 text-xs text-muted-foreground">
-                      No presets yet.
-                    </div>
-                  ) : null}
-                  <SidebarRow
-                    title="New preset"
-                    onClick={() =>
-                      setPresetDialog({ key: Date.now(), editing: null })
-                    }
-                  >
-                    <Icon name="Plus" className="size-3.5 shrink-0" />
-                    <span className="flex-1">New preset</span>
-                  </SidebarRow>
-                </div>
-              </>
-            ) : null}
           </>
         )}
       </nav>
@@ -364,17 +293,6 @@ export function TasksSidebar({
           <span className="flex-1">Manage</span>
         </SidebarRow>
       </div>
-      {presetDialog ? (
-        <PresetDialog
-          key={presetDialog.key}
-          open
-          onOpenChange={(open) => {
-            if (!open) setPresetDialog(null);
-          }}
-          editing={presetDialog.editing}
-          onSave={(draft) => savePresetDraft(rpc, presetDialog.editing, draft)}
-        />
-      ) : null}
     </div>
   );
 }

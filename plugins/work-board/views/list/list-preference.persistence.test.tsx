@@ -128,7 +128,6 @@ function baseRpc(
   return {
     listProjects: () => ({ projects: [projectA, projectB] }),
     listFolders: () => ({ folders: [] }),
-    listPresets: () => ({ presets: [] }),
     sidebarSummary: () => ({ projects: [] }),
     listLabels: (input: unknown) => ({
       labels: rpcInput(input).projectId === PROJECT_A ? labelsA : [],

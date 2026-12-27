@@ -36,7 +36,6 @@ function render(surface: "main" | "side" = "main", withThread = false, queued = 
       listTaskDependencies: () => ({ blockedBy: [], blocks: [] }),
       listProjects: () => ({ projects: [{ id: PROJECT_ID, name: "Tasks Plugin", prefix: "TSK", nextTaskNumber: 6, color: "blue", folderId: null, linkedBbProjectId: null, planning: "optional", createdAt: "2026-07-15T00:00:00.000Z" }] }),
       listFolders: () => ({ folders: [] }),
-      listPresets: () => ({ presets: [] }),
       sidebarSummary: () => ({ projects: [] }),
       getTaskByKey: () => ({ task: shown }),
       listTasks: (input: unknown) => (input !== null && rpcInput(input).parentTaskId ? { tasks: [] } : { tasks: [shown] }),
@@ -95,7 +94,7 @@ describe("task view layout", () => {
     expect(sessions.compareDocumentPosition(start) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(start.compareDocumentPosition(paused) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
-  it("truncates a long unbroken preset name to one line inside the Sessions card", async () => {
+  it("truncates a long unbroken session label to one line inside the Sessions card", async () => {
     const slot = render("main", true, false, false, task, [], `Preset${"x".repeat(80)}`);
     const sessions = await slot.findByRole("region", { name: "Sessions" });
     const line = await within(sessions).findByText(/^Preset(x{80})$/);

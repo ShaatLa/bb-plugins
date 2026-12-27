@@ -36,7 +36,6 @@ function render(surface: "page" | "tab" | "hosted", panel: boolean) {
       listTaskDependencies: () => ({ blockedBy: [], blocks: [] }),
       listProjects: () => ({ projects: [{ id: PROJECT_ID, name: "Example", prefix: "TSK", nextTaskNumber: 6, color: "blue", folderId: null, linkedBbProjectId: null, planning: "optional", createdAt: "2026-07-15T00:00:00.000Z" }] }),
       listFolders: () => ({ folders: [] }),
-      listPresets: () => ({ presets: [] }),
       sidebarSummary: () => ({ projects: [] }),
       getTaskByKey: () => ({ task }),
       listTasks: () => ({ tasks: [] }),

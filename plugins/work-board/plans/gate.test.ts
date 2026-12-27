@@ -7,6 +7,7 @@ import type { PlanAuthor } from "../shared/contract";
 import { DEFAULT_TASK_STATUSES } from "../shared/statuses";
 import { effectiveInProgressStatus, inPositionZone, inWorkNow, inWorkZone, workflowPolicySchema } from "../shared/workflow-policy";
 import { createPlanStore } from "./store";
+import { spawnOnCard } from "../delegate/dispatch-fixture";
 
 const hosts: ReturnType<typeof createFakePluginHost>[] = [];
 afterEach(async () => {
@@ -59,8 +60,8 @@ function setup(planning: "off" | "optional" | "required" = "required", options: 
   const cli = (...args: string[]) => host.harness.runCli(args);
   const status = (taskId: string) => store.tasks.getTask(taskId)!.status;
   const sent = () => host.harness.sdk.callsTo("threads.send") as SentCall[];
-  const preset = store.tasks.createPreset({ name: "Worker", providerId: "claude-code", modelId: "claude-sonnet-5", reasoningLevel: "high", serviceTier: "fast", permissionMode: "full", environmentKind: "project-default", baseBranch: null, machineId: null, instructions: "", builtin: false });
-  return { ...host, store, project, plans, card, withPlan, call, cli, status, sent, preset };
+  const spawn = (input: Parameters<typeof spawnOnCard>[2]) => spawnOnCard(host.bb, store, input);
+  return { ...host, store, project, plans, card, withPlan, call, cli, status, sent, spawn };
 }
 
 describe("status gate in a project that requires planning", () => {
@@ -212,12 +213,12 @@ describe("conversion and cancellation races", () => {
     expect(f.store.tasks.listTaskThreads(task.id)).toEqual([expect.objectContaining({ threadId: "thr_existing" })]);
   });
 
-  it("keeps a card canceled during a preset spawn canceled, with no dispatch status entry", async () => {
+  it("keeps a card canceled during an agent spawn canceled, with no dispatch status entry", async () => {
     let cancel = () => {};
     const f = setup("optional", { onSpawn: () => cancel() });
     const task = f.card("Work");
     cancel = () => void f.store.tasks.updateTask(task.id, { status: "canceled" });
-    await f.call("delegate", { taskId: task.id, presetId: f.preset.id });
+    await f.spawn({ taskId: task.id });
     expect(f.status(task.id)).toBe("canceled");
     expect(f.store.tasks.listTaskThreads(task.id)).toEqual([expect.objectContaining({ threadId: "thr_spawned" })]);
     expect(f.store.tasks.listComments(task.id).some((comment) => comment.body.includes("dispatched to"))).toBe(false);
@@ -232,14 +233,14 @@ describe("transfers and status moves during a dispatch or a delivery", () => {
     return store.tasks.createProject({ name: "Destination", prefix: "DST", color: "red" });
   }
 
-  it.each(["existing thread", "preset spawn"] as const)("uses the card's own project after it moved during a %s dispatch", async (kind) => {
+  it.each(["existing thread", "agent spawn"] as const)("uses the card's own project after it moved during a %s dispatch", async (kind) => {
     let transfer = () => {};
     const f = setup("optional", { onSend: () => transfer(), onSpawn: () => transfer() });
     const destination = twoProjects(f);
     const task = f.card("Work");
     transfer = () => void f.store.tasks.moveTaskToProject(task.id, destination.id);
     if (kind === "existing thread") await f.call("delegateToThread", { taskId: task.id, threadId: "thr_existing" });
-    else await f.call("delegate", { taskId: task.id, presetId: f.preset.id });
+    else await f.spawn({ taskId: task.id });
     // The thread stays attached; the card takes the destination's In progress status, not the source's custom one.
     expect(f.store.tasks.getTask(task.id)).toMatchObject({ projectId: destination.id, status: "in_progress" });
     expect(f.store.tasks.listTaskThreads(task.id)).toHaveLength(1);
@@ -308,11 +309,11 @@ describe("automatic moves", () => {
     expect(optional.sent()[0]![0].input[0]!.text).toContain("Plan v1 is draft (not approved)");
   });
 
-  it("skips the move for a preset spawn too, keeps the attachment and dispatches once", async () => {
-    const { card, withPlan, call, status, harness, preset, store } = setup();
+  it("skips the move for an agent spawn too, keeps the attachment and dispatches once", async () => {
+    const { card, withPlan, status, harness, spawn, store } = setup();
     const draft = card("Draft");
     withPlan(draft.id, "draft");
-    await call("delegate", { taskId: draft.id, presetId: preset.id });
+    await spawn({ taskId: draft.id });
     expect(status(draft.id)).toBe("todo");
     expect(store.tasks.listTaskThreads(draft.id)).toEqual([expect.objectContaining({ threadId: "thr_spawned" })]);
     expect(harness.sdk.callsTo("threads.spawn")).toHaveLength(1);
@@ -328,7 +329,7 @@ describe("automatic moves", () => {
     expect(f.status(approved.id)).toBe("in_progress");
     const spawnApproved = f.card("Spawn approved", { status: "planning" });
     f.withPlan(spawnApproved.id, "approved");
-    await f.call("delegate", { taskId: spawnApproved.id, presetId: f.preset.id });
+    await f.spawn({ taskId: spawnApproved.id });
     expect(f.status(spawnApproved.id)).toBe("in_progress");
     const draft = f.card("Draft", { status: "planning" });
     f.withPlan(draft.id, "draft");
@@ -337,7 +338,7 @@ describe("automatic moves", () => {
     expect(f.store.tasks.listTaskThreads(draft.id)).toHaveLength(1);
     const spawnDraft = f.card("Spawn draft", { status: "planning" });
     f.withPlan(spawnDraft.id, "draft");
-    await f.call("delegate", { taskId: spawnDraft.id, presetId: f.preset.id });
+    await f.spawn({ taskId: spawnDraft.id });
     expect(f.status(spawnDraft.id)).toBe("planning");
     expect(f.store.tasks.listTaskThreads(spawnDraft.id)).toHaveLength(1);
   });
@@ -380,13 +381,13 @@ describe("automatic moves", () => {
     expect(texts[0]).not.toContain("Plan warning");
     expect(texts[1]).toContain("EXA-1 · Plan v2 is draft (not approved)");
     expect(texts[1]).toContain("The card was not moved to In progress");
-    // The preset path behaves the same.
+    // The spawn path behaves the same.
     let loseAgain = () => {};
     const spawned = setup("required", { onSpawn: () => loseAgain() });
     const other = spawned.card("Approved");
     spawned.withPlan(other.id, "approved");
     loseAgain = () => void spawned.plans.save({ taskId: other.id, op: "replace", editKind: "scope", baseVersion: 1, body: `${PLAN}Changed.\n`, summary: "Edit", author });
-    await spawned.call("delegate", { taskId: other.id, presetId: spawned.preset.id });
+    await spawned.spawn({ taskId: other.id });
     expect(spawned.status(other.id)).toBe("todo");
     expect(spawned.sent().map((entry) => entry[0].threadId)).toEqual(["thr_spawned"]);
     expect(spawned.sent()[0]![0].input[0]!.text).toContain("Plan v2 is draft (not approved)");

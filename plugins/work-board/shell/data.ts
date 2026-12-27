@@ -37,7 +37,7 @@ const readMethods = new Set<string>([
   "getBoardPreferences", "listProjects", "listQuestions", "questionCounts",
   "listTemplates", "getTask", "getTaskByKey", "resolveTaskKeys", "listTasks", "listTaskRows", "listLabels",
   "listComments", "commentsRevision", "listCommentThreads", "listAttachments", "listTaskThreads", "listTaskCardMeta",
-  "listTaskPullRequests", "listStatusTransitions", "listPresets", "listMachines", "searchThreads",
+  "listTaskPullRequests", "listStatusTransitions", "listMachines", "searchThreads",
   "listBbProjects", "getTaskPlan", "listTaskPlanVersions", "listPlanNotes", "navigationBadge",
   "sidebarOpenTaskCount", "sidebarSummary", "prSummaries", "dodShow",
   // Also pure reads: left out, they ran as writes, which cleared every shared read twice and split the reads of one open.
@@ -458,13 +458,6 @@ export function useProjects() {
     ["projects:changed"],
     [],
     { snapshot: projectsSnapshot },
-  );
-}
-
-export function usePresets() {
-  return useTasksQuery(
-    async (rpc) => (await rpc.call("listPresets")).presets,
-    ["projects:changed"],
   );
 }
 

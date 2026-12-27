@@ -2,7 +2,7 @@ import type { TaskThread, TaskThreadLiveStatus, TasksStore } from "../db";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { recordThreadLink } from "../lifecycle/thread-links";
 
-/** The preset label of a link a person or a session made by hand. */
+/** The session label of a link a person or a session made by hand. */
 export const MANUAL_PRESET_NAME = "Attached";
 
 /**

@@ -77,7 +77,6 @@ function renderList(tasks: Task[], options: Options = {}) {
       rpc: {
         listProjects: () => ({ projects: options.projects ?? [project] }),
         listFolders: () => ({ folders: [] }),
-        listPresets: () => ({ presets: [] }),
         sidebarSummary: () => ({ projects: [] }),
         listLabels: () => ({ labels: [label] }),
         listTasks: () => ({ tasks }),

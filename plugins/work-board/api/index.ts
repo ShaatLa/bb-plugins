@@ -56,6 +56,7 @@ import { createLockHandlers } from "../locks/service";
 import { statusLabel } from "../shared/statuses.js";
 import { createClosureService, type ClosureService } from "../closure/service";
 import { attachManualLink } from "../delegate/attach";
+import { presetsRemoved } from "../delegate/contract";
 import { PluginCliError, type BbPluginApi, type PluginRpcHandlers } from "@get-bb/plugin-sdk";
 import {
   createTasksStore,
@@ -2227,30 +2228,10 @@ export function registerHandlers(
     async listTaskPullRequests(input) {
       return listTaskPullRequests(bb, store, input.taskId);
     },
-    createPreset(input) {
-      const preset = store.tasks.createPreset({ ...input, builtin: false });
-      publishProjectsChanged(bb, null);
-      return { preset };
-    },
-    updatePreset(input) {
-      const { presetId, ...changes } = input;
-      const preset = store.tasks.updatePreset(
-        presetId,
-        changes.environmentKind === "project-default"
-          ? { ...changes, baseBranch: null, machineId: null }
-          : changes,
-      );
-      publishProjectsChanged(bb, null);
-      return { preset };
-    },
-    deletePreset(input) {
-      const deleted = store.tasks.deletePreset(input.presetId);
-      if (deleted) publishProjectsChanged(bb, null);
-      return { deleted };
-    },
-    listPresets() {
-      return { presets: store.tasks.listPresets() };
-    },
+    createPreset: presetsRemoved,
+    updatePreset: presetsRemoved,
+    deletePreset: presetsRemoved,
+    listPresets: presetsRemoved,
     async listMachines() {
       const machines = await bb.sdk.hosts.list();
       return {

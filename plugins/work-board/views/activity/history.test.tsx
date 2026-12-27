@@ -13,7 +13,7 @@ function detailRpc(overrides: Record<string, unknown>) {
   return {
     listTaskDependencies: () => ({ blockedBy: [], blocks: [] }),
     listProjects: () => ({ projects: [{ id: PROJECT_ID, name: "Example", prefix: "TSK", nextTaskNumber: 6, color: "blue", folderId: null, linkedBbProjectId: null, planning: "optional", createdAt: "2026-07-15T00:00:00.000Z" }] }),
-    listFolders: () => ({ folders: [] }), listPresets: () => ({ presets: [] }), sidebarSummary: () => ({ projects: [] }),
+    listFolders: () => ({ folders: [] }), sidebarSummary: () => ({ projects: [] }),
     getTaskByKey: () => ({ task }), listTasks: (input: unknown) => input !== null && rpcInput(input).parentTaskId ? { tasks: [] } : { tasks: [task] },
     listLabels: () => ({ labels: [] }), listAttachments: () => ({ attachments: [] }), listTaskThreads: () => ({ taskThreads: [] }),
     listTaskPullRequests: () => ({ pullRequests: [], unavailableThreadIds: [] }), listQuestions: () => ({ questions: [] }),

@@ -50,9 +50,6 @@ import {
 import {
   ISO_DATE_PATTERN,
   PROJECT_PREFIX_PATTERN,
-  presetPermissionModeSchema,
-  presetReasoningLevelSchema,
-  presetServiceTierSchema,
 } from "../shared/contract.js";
 import type {
   Attachment,
@@ -61,7 +58,6 @@ import type {
   CreateCommentInput,
   CreateFolderInput,
   CreateLabelInput,
-  CreatePresetInput,
   CreateProjectInput,
   CreateTaskInput,
   DeleteFolderResult,
@@ -70,8 +66,6 @@ import type {
   ListTasksFilters,
   ListTasksPage,
   MoveTaskToProjectResult,
-  Preset,
-  PresetEnvironmentKind,
   Project,
   Task,
   TaskLabel,
@@ -82,7 +76,6 @@ import type {
   UpdateCommentInput,
   UpdateFolderInput,
   UpdateLabelInput,
-  UpdatePresetInput,
   UpdateProjectInput,
   StatusLog,
   UpdateTaskInput,
@@ -217,22 +210,6 @@ interface TaskThreadRow {
   updated_at: string;
   role: string | null;
   historical_lead: number;
-}
-
-interface PresetRow {
-  id: string;
-  name: string;
-  provider_id: string;
-  model_id: string;
-  reasoning_level: string;
-  service_tier: string | null;
-  permission_mode: string;
-  environment_kind: PresetEnvironmentKind;
-  base_branch: string | null;
-  machine_id: string | null;
-  instructions: string;
-  builtin: number;
-  created_at: string;
 }
 
 const taskCursorSchema = z
@@ -557,55 +534,6 @@ function taskThreadFromRow(row: TaskThreadRow): TaskThread {
   };
 }
 
-function presetFromRow(row: PresetRow): Preset {
-  return {
-    id: row.id,
-    name: row.name,
-    providerId: row.provider_id,
-    modelId: row.model_id,
-    reasoningLevel: presetReasoningLevelSchema.parse(row.reasoning_level),
-    serviceTier:
-      row.service_tier === null
-        ? null
-        : presetServiceTierSchema.parse(row.service_tier),
-    permissionMode: presetPermissionModeSchema.parse(row.permission_mode),
-    environmentKind: row.environment_kind,
-    baseBranch: row.base_branch,
-    machineId: row.machine_id,
-    instructions: row.instructions,
-    builtin: row.builtin === 1,
-    createdAt: row.created_at,
-  };
-}
-
-function validatePresetEnvironment(input: {
-  environmentKind: PresetEnvironmentKind;
-  baseBranch: string | null;
-  machineId: string | null;
-}): {
-  environmentKind: PresetEnvironmentKind;
-  baseBranch: string | null;
-  machineId: string | null;
-} {
-  const baseBranch =
-    input.baseBranch === null
-      ? null
-      : requireNonEmpty(input.baseBranch, "Preset baseBranch");
-  const machineId =
-    input.machineId === null
-      ? null
-      : requireNonEmpty(input.machineId, "Preset machineId");
-  if (
-    input.environmentKind === "project-default" &&
-    (baseBranch !== null || machineId !== null)
-  ) {
-    throw new Error(
-      "Preset baseBranch and machineId require environmentKind new-worktree",
-    );
-  }
-  return { environmentKind: input.environmentKind, baseBranch, machineId };
-}
-
 export function escapeLike(value: string): string {
   return value
     .replaceAll("\\", "\\\\")
@@ -695,9 +623,6 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   );
   const getTaskThreadRow = db.prepare<[string], TaskThreadRow>(
     "SELECT * FROM task_threads WHERE id = ?",
-  );
-  const getPresetRow = db.prepare<[string], PresetRow>(
-    "SELECT * FROM presets WHERE id = ?",
   );
 
   function getFolder(id: string): Folder | undefined {
@@ -2984,139 +2909,6 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     return db.prepare<[string], RetiredLeadRow>("SELECT r.* FROM task_retired_leads r JOIN tasks t ON t.id = r.task_id WHERE t.project_id = ? ORDER BY r.task_id, r.id").all(projectId).map(retiredLeadFromRow);
   }
 
-  function getPreset(id: string): Preset | undefined {
-    const row = getPresetRow.get(id);
-    return row ? presetFromRow(row) : undefined;
-  }
-
-  function requirePreset(id: string): Preset {
-    const preset = getPreset(id);
-    if (!preset) throw new Error(`Preset not found: ${id}`);
-    return preset;
-  }
-
-  function createPreset(input: CreatePresetInput): Preset {
-    const id = createUlid();
-    const environment = validatePresetEnvironment(input);
-    db.prepare<
-      [
-        string,
-        string,
-        string,
-        string,
-        string,
-        string | null,
-        string,
-        PresetEnvironmentKind,
-        string | null,
-        string | null,
-        string,
-        number,
-        string,
-      ]
-    >(
-      `
-      INSERT INTO presets (
-        id, name, provider_id, model_id, reasoning_level, service_tier,
-        permission_mode,
-        environment_kind, base_branch, machine_id, instructions, builtin,
-        created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `,
-    ).run(
-      id,
-      requireNonEmpty(input.name, "Preset name"),
-      requireNonEmpty(input.providerId, "Preset providerId"),
-      requireNonEmpty(input.modelId, "Preset modelId"),
-      requireNonEmpty(input.reasoningLevel, "Preset reasoningLevel"),
-      input.serviceTier,
-      requireNonEmpty(input.permissionMode, "Preset permissionMode"),
-      environment.environmentKind,
-      environment.baseBranch,
-      environment.machineId,
-      input.instructions,
-      input.builtin ? 1 : 0,
-      nowIso(),
-    );
-    return requirePreset(id);
-  }
-
-  function listPresets(): Preset[] {
-    return db
-      .prepare<
-        [],
-        PresetRow
-      >("SELECT * FROM presets ORDER BY builtin DESC, name COLLATE NOCASE, id")
-      .all()
-      .map(presetFromRow);
-  }
-
-  function updatePreset(id: string, input: UpdatePresetInput): Preset {
-    const current = requirePreset(id);
-    const environment = validatePresetEnvironment({
-      environmentKind: input.environmentKind ?? current.environmentKind,
-      baseBranch:
-        input.baseBranch === undefined ? current.baseBranch : input.baseBranch,
-      machineId:
-        input.machineId === undefined ? current.machineId : input.machineId,
-    });
-    db.prepare<
-      [
-        string,
-        string,
-        string,
-        string,
-        string | null,
-        string,
-        PresetEnvironmentKind,
-        string | null,
-        string | null,
-        string,
-        number,
-        string,
-      ]
-    >(
-      `
-      UPDATE presets SET
-        name = ?, provider_id = ?, model_id = ?, reasoning_level = ?,
-        service_tier = ?, permission_mode = ?, environment_kind = ?, base_branch = ?,
-        machine_id = ?, instructions = ?, builtin = ?
-      WHERE id = ?
-    `,
-    ).run(
-      input.name === undefined
-        ? current.name
-        : requireNonEmpty(input.name, "Preset name"),
-      input.providerId === undefined
-        ? current.providerId
-        : requireNonEmpty(input.providerId, "Preset providerId"),
-      input.modelId === undefined
-        ? current.modelId
-        : requireNonEmpty(input.modelId, "Preset modelId"),
-      input.reasoningLevel === undefined
-        ? current.reasoningLevel
-        : requireNonEmpty(input.reasoningLevel, "Preset reasoningLevel"),
-      input.serviceTier === undefined ? current.serviceTier : input.serviceTier,
-      input.permissionMode === undefined
-        ? current.permissionMode
-        : requireNonEmpty(input.permissionMode, "Preset permissionMode"),
-      environment.environmentKind,
-      environment.baseBranch,
-      environment.machineId,
-      input.instructions ?? current.instructions,
-      (input.builtin ?? current.builtin) ? 1 : 0,
-      id,
-    );
-    return requirePreset(id);
-  }
-
-  function deletePreset(id: string): boolean {
-    return (
-      db.prepare<[string]>("DELETE FROM presets WHERE id = ?").run(id).changes >
-      0
-    );
-  }
-
   type Sequence = { projectId: string; name: string; next: number; format: string };
   type Claim = { id: number; projectId: string; name: string; value: number; rendered: string; taskId: string | null; taskKey: string; prUrl: string | null; threadId: string | null; claimedAt: string; state: "active" | "released"; releasedAt: string | null; reason: string | null };
   const sequenceSelect = `SELECT project_id AS projectId, name, next, format FROM sequences`;
@@ -3283,11 +3075,6 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     retireTaskThread: atomic(retireTaskThread),
     listRetiredLeads,
     listRetiredLeadsForProject,
-    createPreset,
-    getPreset,
-    listPresets,
-    updatePreset,
-    deletePreset,
   };
 }
 

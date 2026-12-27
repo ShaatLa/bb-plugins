@@ -171,8 +171,8 @@ function SessionRow({ thread, ctx, current, nested }: { thread: LinkedThread; ct
         </span>
       </div>
       <div data-session-line="detail" className="flex min-w-0 items-center gap-1.5">
-        {/* While the model is unread or unreadable, the preset's name stands in; it claims nothing about the current model. */}
-        <span className="min-w-0 max-w-[60%] shrink-0 truncate text-muted-foreground" title={model ? model : "Preset"}>{model ?? thread.presetName}</span>
+        {/* While the model is unread or unreadable, the session's stored label stands in; it claims nothing about the current model. */}
+        <span className="min-w-0 max-w-[60%] shrink-0 truncate text-muted-foreground" title={model ? model : "Label"}>{model ?? thread.presetName}</span>
         <Tooltip>
           <TooltipTrigger asChild>
             <button type="button" aria-label={`Open thread ${title}`} className="min-w-0 flex-auto truncate text-left font-medium hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring" onClick={() => openThread(thread.threadId)}>{shown}</button>

@@ -55,7 +55,6 @@ function renderList() {
     rpc: {
       listProjects: () => ({ projects: [project] }),
       listFolders: () => ({ folders: [] }),
-      listPresets: () => ({ presets: [] }),
       sidebarSummary: () => ({ projects: [] }),
       listLabels: () => ({ labels: [] }),
       listTasks: () => ({ tasks }),
@@ -71,7 +70,6 @@ describe("list scroll restoration with a day filter", () => {
       rpc: {
         listProjects: () => ({ projects: [project] }),
         listFolders: () => ({ folders: [] }),
-        listPresets: () => ({ presets: [] }),
         sidebarSummary: () => ({ projects: [] }),
         listLabels: () => ({ labels: [] }),
         listTasks: () => ({ tasks }),

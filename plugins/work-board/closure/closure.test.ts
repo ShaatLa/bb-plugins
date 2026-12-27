@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { closureFixture, gate, type ClosureFixture } from "./fixture";
+import { spawnOnCard } from "../delegate/dispatch-fixture";
 
 const fixtures: ClosureFixture[] = [];
 afterEach(async () => {
@@ -16,9 +17,8 @@ describe("which linked sessions a close archives", () => {
     const f = await setup();
     const task = f.card();
     // Preset delegate: the real writer.
-    const preset = f.store.tasks.createPreset({ name: "Worker", providerId: "claude-code", modelId: "m", reasoningLevel: "high", serviceTier: null, permissionMode: "full", environmentKind: "project-default", baseBranch: null, machineId: null, instructions: "", builtin: false });
     f.harness.sdk.stub("threads.spawn", async () => ({ id: "thr_spawned" }));
-    await f.harness.callRpc("delegate", { taskId: task.id, presetId: preset.id });
+    await spawnOnCard(f.bb, f.store, { taskId: task.id });
     expect(f.origin(task.id, "thr_spawned")).toEqual({ created_for_task: 1, link_origin: "delegate_spawn" });
     // Existing thread, manual attach, title discovery and legacy (no origin) links.
     f.harness.sdk.stub("threads.send", async () => ({ delivery: "sent" }));
@@ -141,9 +141,8 @@ describe("snapshot", () => {
 
     // A spawn link written after the close gets its own row and is settled.
     f.world.getGate = null;
-    const preset = f.store.tasks.createPreset({ name: "Late", providerId: "claude-code", modelId: "m", reasoningLevel: "high", serviceTier: null, permissionMode: "full", environmentKind: "project-default", baseBranch: null, machineId: null, instructions: "", builtin: false });
     f.harness.sdk.stub("threads.spawn", async () => ({ id: "thr_late" }));
-    await f.harness.callRpc("delegate", { taskId: task.id, presetId: preset.id });
+    await spawnOnCard(f.bb, f.store, { taskId: task.id });
     expect(f.row(id, "thr_late")?.action).toBe("on_idle");
   });
 
@@ -157,9 +156,8 @@ describe("snapshot", () => {
     const found = f.link(task, "thr_found", { spawned: false, origin: "discovery", presetName: "Auto attached", liveStatus: "working" });
     f.store.tasks.closures.addLate(task.id, { id: found.id, threadId: "thr_found", liveStatus: "working", spawned: false, origin: "discovery" });
     expect(f.row(closure, "thr_found")).toMatchObject({ action: "kept", reason: "attached after the close" });
-    const preset = f.store.tasks.createPreset({ name: "Spawn", providerId: "claude-code", modelId: "m", reasoningLevel: "high", serviceTier: null, permissionMode: "full", environmentKind: "project-default", baseBranch: null, machineId: null, instructions: "", builtin: false });
     f.harness.sdk.stub("threads.spawn", async () => ({ id: "thr_found" }));
-    await f.harness.callRpc("delegate", { taskId: task.id, presetId: preset.id });
+    await spawnOnCard(f.bb, f.store, { taskId: task.id });
     expect(f.store.tasks.closures.rows(closure)).toHaveLength(1);
     expect(f.row(closure, "thr_found")?.action).toBe("on_idle");
   });

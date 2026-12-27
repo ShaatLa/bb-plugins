@@ -21,6 +21,7 @@ import plugin from "../server";
 import { legacyBoard } from "../db/legacy-schedule-fixture";
 import { registerTasksCli } from "./index";
 import { prStatusPlugin } from "../test-fixtures.js";
+import { PRESETS_REMOVED } from "../shared/contract";
 
 vi.mock("../attachments", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../attachments")>();
@@ -1593,232 +1594,18 @@ describe("bb work-board CLI", () => {
     }
   });
 
-  it("creates, updates, lists, and deletes delegation presets", async () => {
-    const { bb, harness } = createFakePluginHost({
-      pluginId: "work-board",
-      sdk: {
-        hosts: {
-          list: async () => [
-            { id: "host_air", name: "Sawyer Air" },
-            { id: "host_box", name: "Build box" },
-          ],
-        },
-      },
-    });
-    await plugin(bb);
-
-    const created = JSON.parse(
-      stdout(
-        await harness.runCli([
-          "preset",
-          "create",
-          "--name",
-          "CLI worker",
-          "--provider",
-          "codex",
-          "--model",
-          "gpt-5.6-sol",
-          "--reasoning",
-          "high",
-          "--service-tier",
-          "none",
-          "--permission",
-          "accept-edits",
-          "--environment",
-          "worktree",
-          "--base-branch",
-          "main",
-          "--machine",
-          "Sawyer Air",
-          "--instructions",
-          "Start with the failing test.",
-          "--json",
-        ]),
-      ),
-    ).preset;
-    expect(created).toMatchObject({
-      name: "CLI worker",
-      providerId: "codex",
-      modelId: "gpt-5.6-sol",
-      reasoningLevel: "high",
-      serviceTier: "none",
-      permissionMode: "accept-edits",
-      environmentKind: "new-worktree",
-      baseBranch: "main",
-      machineId: "host_air",
-      builtin: false,
-    });
-    const shown = stdout(
-      await harness.runCli(["preset", "show", "CLI worker"]),
-    );
-    expect(shown).toContain("Environment   worktree");
-    expect(shown).toContain("Base branch   main");
-    expect(shown).toContain("Machine       host_air");
-    expect(shown).toContain("Service tier  none");
-
-    const updated = JSON.parse(
-      stdout(
-        await harness.runCli([
-          "preset",
-          "update",
-          "CLI worker",
-          "--reasoning",
-          "ultra",
-          "--clear-service-tier",
-          "--name",
-          "CLI reviewer",
-          "--environment",
-          "project-default",
-          "--json",
-        ]),
-      ),
-    ).preset;
-    expect(updated).toMatchObject({
-      id: created.id,
-      name: "CLI reviewer",
-      reasoningLevel: "ultra",
-      serviceTier: null,
-      environmentKind: "project-default",
-      baseBranch: null,
-      machineId: null,
-    });
-
-    const listTable = stdout(await harness.runCli(["preset", "list"]));
-    expect(listTable).toContain("ENVIRONMENT");
-    expect(listTable).toContain("BASE BRANCH");
-    expect(listTable).toContain("MACHINE");
-    expect(listTable).toContain("SERVICE TIER");
-
-    const listed = JSON.parse(
-      stdout(await harness.runCli(["preset", "list", "--json"])),
-    ).presets;
-    expect(listed).toEqual([
-      expect.objectContaining({ id: created.id, name: "CLI reviewer" }),
-    ]);
-
-    expect(
-      JSON.parse(
-        stdout(
-          await harness.runCli(["preset", "delete", "CLI reviewer", "--json"]),
-        ),
-      ),
-    ).toMatchObject({ deleted: true, preset: { id: created.id } });
-
-    await harness.dispose();
-  });
-
-  it("reports friendly preset target validation errors", async () => {
+  it("refuses the removed preset commands and dispatch --preset, saying what to use instead", async () => {
     const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
     await plugin(bb);
-    const required = [
-      "preset",
-      "create",
-      "--name",
-      "Invalid target",
-      "--provider",
-      "codex",
-      "--model",
-      "gpt-5.6-sol",
-      "--reasoning",
-      "high",
-      "--permission",
-      "full",
-    ];
 
-    const invalidEnvironment = await harness.runCli([
-      ...required,
-      "--environment",
-      "branch",
-    ]);
-    expect(invalidEnvironment.exitCode).toBe(1);
-    expect(invalidEnvironment.stderr).toContain(
-      "invalid value 'branch' for --environment. Expected one of: project-default, worktree",
-    );
-    await expect(
-      harness.runCli([...required, "--base-branch", "main"]),
-    ).resolves.toMatchObject({
-      exitCode: 1,
-      stderr: "--base-branch requires --environment worktree\n",
-    });
-    await expect(
-      harness.runCli([...required, "--machine", "missing"]),
-    ).resolves.toMatchObject({
-      exitCode: 1,
-      stderr: "--machine requires --environment worktree\n",
-    });
-
-    await harness.dispose();
-  });
-
-  it("dispatch --preset parents the new thread to the invoking thread", async () => {
-    const { bb, harness } = createFakePluginHost({
-      pluginId: "work-board",
-      sdk: { threads: { spawn: async () => ({ id: "thr_child" }) } },
-    });
-    await plugin(bb);
-    stdout(
-      await harness.runCli([
-        "project",
-        "create",
-        "--name",
-        "Hier",
-        "--prefix",
-        "HIER",
-        "--link-bb-project",
-        "proj_bb",
-      ]),
-    );
-    stdout(
-      await harness.runCli(["create", "--project", "HIER", "--title", "Child"]),
-    );
-    stdout(
-      await harness.runCli([
-        "preset",
-        "create",
-        "--name",
-        "Hier worker",
-        "--provider",
-        "codex",
-        "--model",
-        "gpt-5.6-sol",
-        "--reasoning",
-        "high",
-        "--permission",
-        "full",
-      ]),
-    );
-    const lead = { threadId: "thr_lead", projectId: "proj_bb" };
-    const dispatch = (...extra: string[]) =>
-      harness.runCli(["dispatch", "HIER-1", "--preset", "Hier worker", ...extra], lead);
-
-    const previousThreadId = process.env.BB_THREAD_ID;
-    delete process.env.BB_THREAD_ID;
-    try {
-      stdout(await dispatch());
-      stdout(await dispatch("--parent-notifications", "stuck"));
-      stdout(await dispatch("--no-parent"));
-      expect((await dispatch("--no-parent", "--parent-notifications", "off")).exitCode).not.toBe(0);
-      // A person without an invoking thread keeps the unparented behaviour.
-      stdout(
-        await harness.runCli(["dispatch", "HIER-1", "--preset", "Hier worker"]),
-      );
-    } finally {
-      if (previousThreadId !== undefined)
-        process.env.BB_THREAD_ID = previousThreadId;
+    for (const argv of [["preset"], ["preset", "list"], ["preset", "create", "--name", "Old"], ["preset", "bogus", "--help"], ["help", "preset"], ["dispatch", "OLD-1", "--preset", "Old"], ["delegate", "OLD-1", "--preset=Old", "--no-parent"]]) {
+      expect(await harness.runCli(argv), argv.join(" ")).toEqual({ exitCode: 1, stdout: "", stderr: `${PRESETS_REMOVED}\n` });
     }
-
-    const calls = harness.sdk
-      .callsTo("threads.spawn")
-      .map(([args]) => args as Record<string, unknown>);
-    expect(calls).toHaveLength(4);
-    expect(calls[0]).toMatchObject({ parentThreadId: "thr_lead" });
-    expect(calls[0]).not.toHaveProperty("parentNotifications");
-    expect(calls[1]).toMatchObject({
-      parentThreadId: "thr_lead",
-      parentNotifications: "stuck",
-    });
-    expect(calls[2]).not.toHaveProperty("parentThreadId");
-    expect(calls[3]).not.toHaveProperty("parentThreadId");
+    const json = await harness.runCli(["preset", "list", "--json"]);
+    expect(JSON.parse(json.stdout)).toMatchObject({ ok: false, error: { code: "preset_removed", message: PRESETS_REMOVED } });
+    expect((await harness.runCli(["--help"])).stdout).not.toMatch(/preset/i);
+    expect((await harness.runCli(["dispatch", "--help"])).stdout).not.toMatch(/preset/i);
+    expect(harness.sdk.callsTo("threads.spawn")).toEqual([]);
 
     await harness.dispose();
   });
@@ -2737,70 +2524,6 @@ describe("bb work-board CLI", () => {
     await harness.dispose();
   });
 
-  it("returns a friendly dispatch error when the task project is not linked", async () => {
-    const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
-    await plugin(bb);
-    stdout(
-      await harness.runCli([
-        "project",
-        "create",
-        "--name",
-        "Unlinked CLI",
-        "--prefix",
-        "UNL",
-      ]),
-    );
-    stdout(
-      await harness.runCli([
-        "create",
-        "--project",
-        "UNL",
-        "--title",
-        "Cannot dispatch yet",
-      ]),
-    );
-    stdout(
-      await harness.runCli([
-        "preset",
-        "create",
-        "--name",
-        "CLI worker",
-        "--provider",
-        "codex",
-        "--model",
-        "gpt-5.6-sol",
-        "--reasoning",
-        "high",
-        "--permission",
-        "full",
-      ]),
-    );
-
-    const result = await harness.runCli([
-      "dispatch",
-      "UNL-1",
-      "--preset",
-      "CLI worker",
-    ]);
-    expect(result).toEqual({
-      exitCode: 1,
-      stdout: "",
-      stderr: 'Task project "Unlinked CLI" is not linked to a bb project\n',
-    });
-    const aliased = await harness.runCli([
-      "delegate",
-      "UNL-1",
-      "--preset",
-      "CLI worker",
-    ]);
-    expect(aliased.stderr).toBe(
-      'Task project "Unlinked CLI" is not linked to a bb project\n',
-    );
-    expect(harness.sdk.callsTo("threads.spawn")).toEqual([]);
-
-    await harness.dispose();
-  });
-
   it("prints help at every level and never runs a command for it", async () => {
     const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
     await plugin(bb);
@@ -2832,34 +2555,28 @@ describe("bb work-board CLI", () => {
       expect(questionHelp).toContain("Optionally record what you ran and observed");
     }
 
-    const groupHelp = stdout(await harness.runCli(["preset", "--help"]));
-    expect(groupHelp).toContain("bb work-board preset list");
-    expect(groupHelp).toContain("bb work-board preset delete");
+    const groupHelp = stdout(await harness.runCli(["label", "--help"]));
+    expect(groupHelp).toContain("bb work-board label list");
+    expect(groupHelp).toContain("bb work-board label delete");
 
     for (const group of [
       "project",
       "folder",
       "label",
       "attachment",
-      "preset",
     ]) {
       const help = await harness.runCli([group, "--help"]);
       expect(help.exitCode, group).toBe(0);
       expect(help.stdout, group).toContain(`bb work-board ${group} `);
     }
 
-    const bareGroup = await harness.runCli(["preset"]);
+    const bareGroup = await harness.runCli(["label"]);
     expect(bareGroup.exitCode).toBe(1);
-    expect(bareGroup.stdout).toContain("bb work-board preset show");
+    expect(bareGroup.stdout).toContain("bb work-board label create");
 
-    const unknownSubcommand = await harness.runCli(["preset", "bogus"]);
+    const unknownSubcommand = await harness.runCli(["label", "bogus"]);
     expect(unknownSubcommand.exitCode).toBe(1);
-    expect(unknownSubcommand.stderr).toContain("unknown command: preset bogus");
-
-    expect(
-      JSON.parse(stdout(await harness.runCli(["preset", "list", "--json"])))
-        .presets,
-    ).toEqual([]);
+    expect(unknownSubcommand.stderr).toContain("unknown command: label bogus");
 
     await harness.dispose();
   });
@@ -2913,22 +2630,22 @@ describe("bb work-board CLI", () => {
     const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
     await plugin(bb);
 
-    const missing = await harness.runCli(["preset", "create"]);
+    const missing = await harness.runCli(["dispatch"]);
     expect(missing).toMatchObject({ exitCode: 1, stdout: "" });
     expect(missing.stderr).toContain(
-      "missing required options: --name, --provider, --model, --reasoning, --permission",
+      "missing required arguments: <key-or-id>; missing required options: --thread",
     );
 
-    const envelope = await harness.runCli(["preset", "create", "--json"]);
+    const envelope = await harness.runCli(["dispatch", "--json"]);
     expect(envelope.exitCode).toBe(1);
     expect(JSON.parse(envelope.stdout)).toMatchObject({
       ok: false,
       error: {
         code: "missing_required",
-        message: expect.stringContaining("--name, --provider"),
+        message: expect.stringContaining("<key-or-id>; missing required options: --thread"),
       },
     });
-    expect(envelope.stderr).toContain("missing required options:");
+    expect(envelope.stderr).toContain("missing required arguments:");
 
     const missingKey = await harness.runCli(["attach"]);
     expect(missingKey.exitCode).toBe(1);

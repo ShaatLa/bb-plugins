@@ -7,32 +7,9 @@ import {
 import { describe, expect, it } from "vitest";
 import { createStore } from "../api";
 import type { Comment, Project, Task } from "../db";
-import { delegationRpcContract } from "./contract";
 import { buildSeedPrompt, registerDelegation } from ".";
 import { writeLimit } from "../active-limit/store";
-
-function createTestPreset(
-  store: ReturnType<typeof createStore>,
-  overrides: Partial<{
-    environmentKind: "project-default" | "new-worktree";
-    baseBranch: string | null;
-    machineId: string | null;
-  }> = {},
-) {
-  return store.tasks.createPreset({
-    name: "Test worker",
-    providerId: "claude-code",
-    modelId: "claude-sonnet-5",
-    reasoningLevel: "high",
-    serviceTier: "fast",
-    permissionMode: "full",
-    environmentKind: overrides.environmentKind ?? "project-default",
-    baseBranch: overrides.baseBranch ?? null,
-    machineId: overrides.machineId ?? null,
-    instructions: "",
-    builtin: false,
-  });
-}
+import { spawnOnCard } from "./dispatch-fixture";
 
 describe("task delegation", () => {
   it("keeps a successful spawn when the workflow makes its move a blocked completion", async () => {
@@ -50,8 +27,7 @@ describe("task delegation", () => {
       const task = store.tasks.createTask({ projectId: project.id, title: "Task", status: "todo", dodItems: ["finish"] });
       changeWorkflow = () => { store.tasks.updateProject(project.id, { workflowPolicy: { ...getWorkflowPolicy(project), closedStatuses: ["in_progress", "done", "canceled"] } }); };
       registerDelegation(bb, store);
-      const preset = createTestPreset(store);
-      await harness.callRpc("delegate", { taskId: task.id, presetId: preset.id });
+      await spawnOnCard(bb, store, { taskId: task.id });
       expect(store.tasks.getTask(task.id)?.status).toBe("todo");
       expect(store.tasks.listTaskThreads(task.id)).toHaveLength(1);
       expect(store.tasks.listComments(task.id).some(comment => comment.body.includes("Automatic status move skipped") && comment.body.includes("finish"))).toBe(true);
@@ -61,7 +37,7 @@ describe("task delegation", () => {
       expect(JSON.stringify(harness.sdk.callsTo("threads.send"))).toContain("Automatic status move skipped");
     } finally { await harness.dispose(); }
   });
-  it("spawns from a preset, attaches the thread, advances status, comments, and invalidates", async () => {
+  it("spawns an agent, attaches the thread, advances status, comments, and invalidates", async () => {
     const { bb, harness } = createFakePluginHost({
       pluginId: "work-board",
       sdk: {
@@ -86,15 +62,8 @@ describe("task delegation", () => {
       status: "todo",
     });
     registerDelegation(bb, store);
-    const preset = createTestPreset(store);
 
-    const result = delegationRpcContract.delegate.output.parse(
-      await harness.callRpc("delegate", {
-        taskId: task.id,
-        presetId: preset.id,
-        extraInstructions: "Run the focused tests before reporting back.",
-      }),
-    );
+    const result = await spawnOnCard(bb, store, { taskId: task.id, extraInstructions: "Run the focused tests before reporting back." });
 
     expect(result).toEqual({ threadId: "thr_delegated" });
     expect(harness.sdk.callsTo("threads.spawn")).toEqual([
@@ -177,12 +146,8 @@ describe("task delegation", () => {
       title: "Transition during spawn",
     });
     registerDelegation(bb, store);
-    const preset = createTestPreset(store);
 
-    await harness.callRpc("delegate", {
-      taskId: task.id,
-      presetId: preset.id,
-    });
+    await spawnOnCard(bb, store, { taskId: task.id });
 
     expect(harness.sdk.callsTo("threads.get")).toEqual([
       [{ threadId: "thr_fast" }],
@@ -220,174 +185,13 @@ describe("task delegation", () => {
       title: "调".repeat(100),
     });
     registerDelegation(bb, store);
-    const preset = createTestPreset(store);
 
-    await harness.callRpc("delegate", {
-      taskId: task.id,
-      presetId: preset.id,
-    });
+    await spawnOnCard(bb, store, { taskId: task.id });
 
     const title = `TASK-1 · ${"调".repeat(55)}`;
     expect(harness.sdk.callsTo("threads.spawn")).toEqual([
       [expect.objectContaining({ title })],
     ]);
-
-    await harness.dispose();
-  });
-
-  it("spawns a new worktree from the configured branch on the configured machine", async () => {
-    const { bb, harness } = createFakePluginHost({
-      pluginId: "work-board",
-      sdk: {
-        threads: {
-          spawn: async () => ({ id: "thr_worktree" }),
-          get: async () =>
-            makeThreadResponse({ id: "thr_worktree", status: "starting" }),
-        },
-      },
-    });
-    const store = createStore(bb);
-    const project = store.tasks.createProject({
-      name: "Worktree delegation",
-      prefix: "WT",
-      color: "blue",
-      linkedBbProjectId: "proj_demo",
-    });
-    const task = store.tasks.createTask({
-      projectId: project.id,
-      title: "Use a fresh checkout",
-    });
-    registerDelegation(bb, store);
-    const preset = createTestPreset(store, {
-      environmentKind: "new-worktree",
-      baseBranch: "release/next",
-      machineId: "host_remote",
-    });
-
-    await harness.callRpc("delegate", {
-      taskId: task.id,
-      presetId: preset.id,
-    });
-
-    expect(harness.sdk.callsTo("threads.spawn")).toEqual([
-      [
-        expect.objectContaining({
-          environment: {
-            type: "host",
-            hostId: "host_remote",
-            workspace: {
-              type: "managed-worktree",
-              baseBranch: { kind: "named", name: "release/next" },
-            },
-          },
-        }),
-      ],
-    ]);
-    expect(harness.sdk.callsTo("system.config")).toEqual([]);
-
-    await harness.dispose();
-  });
-
-  it("resolves the default machine and default branch for a worktree preset", async () => {
-    const { bb, harness } = createFakePluginHost({
-      pluginId: "work-board",
-      sdk: {
-        system: {
-          config: async () => ({ primaryHostId: "host_primary" }),
-        },
-        threads: {
-          spawn: async () => ({ id: "thr_default_worktree" }),
-          get: async () =>
-            makeThreadResponse({
-              id: "thr_default_worktree",
-              status: "starting",
-            }),
-        },
-      },
-    });
-    const store = createStore(bb);
-    const project = store.tasks.createProject({
-      name: "Default worktree target",
-      prefix: "DWT",
-      color: "blue",
-      linkedBbProjectId: "proj_demo",
-    });
-    const task = store.tasks.createTask({
-      projectId: project.id,
-      title: "Use default worktree target",
-    });
-    registerDelegation(bb, store);
-    const preset = createTestPreset(store, {
-      environmentKind: "new-worktree",
-    });
-
-    await harness.callRpc("delegate", {
-      taskId: task.id,
-      presetId: preset.id,
-    });
-
-    expect(harness.sdk.callsTo("system.config")).toEqual([[]]);
-    expect(harness.sdk.callsTo("threads.spawn")).toEqual([
-      [
-        expect.objectContaining({
-          environment: {
-            type: "host",
-            hostId: "host_primary",
-            workspace: {
-              type: "managed-worktree",
-              baseBranch: { kind: "default" },
-            },
-          },
-        }),
-      ],
-    ]);
-
-    await harness.dispose();
-  });
-
-  it("maps a rejected worktree target to a friendly typed delegation error", async () => {
-    const spawnError = Object.assign(new Error("HTTP 404: Host not found"), {
-      code: "host_not_found",
-      status: 404,
-    });
-    const { bb, harness } = createFakePluginHost({
-      pluginId: "work-board",
-      sdk: {
-        threads: {
-          spawn: async () => {
-            throw spawnError;
-          },
-        },
-      },
-    });
-    const store = createStore(bb);
-    const project = store.tasks.createProject({
-      name: "Invalid target",
-      prefix: "BAD",
-      color: "blue",
-      linkedBbProjectId: "proj_demo",
-    });
-    const task = store.tasks.createTask({
-      projectId: project.id,
-      title: "Reject bad machine",
-    });
-    registerDelegation(bb, store);
-    const preset = createTestPreset(store, {
-      environmentKind: "new-worktree",
-      baseBranch: "missing-branch",
-      machineId: "host_missing",
-    });
-
-    await expect(
-      harness.callRpc("delegate", {
-        taskId: task.id,
-        presetId: preset.id,
-      }),
-    ).rejects.toMatchObject({
-      code: "handler_error",
-      message:
-        "Could not create a worktree on host_missing from missing-branch: Host not found",
-    });
 
     await harness.dispose();
   });
@@ -551,7 +355,7 @@ describe("delegation seed prompt", () => {
       progressUpdatedAt: null,
       progressUpdatedBy: null,
       description:
-        "Implement **preset-driven** delegation.\n\nKeep the prompt useful.",
+        "Implement **agent-driven** delegation.\n\nKeep the prompt useful.",
       status: "todo",
       priority: "high",
       dueDate: null,
@@ -608,7 +412,6 @@ describe("delegation seed prompt", () => {
           },
         ],
         recentComments: comments,
-        presetInstructions: "Prefer focused changes.",
         extraInstructions: "Run the backend gates.",
       }),
     ).toMatchInlineSnapshot(`
@@ -617,7 +420,7 @@ describe("delegation seed prompt", () => {
 
       ## Description
 
-      Implement **preset-driven** delegation.
+      Implement **agent-driven** delegation.
 
       Keep the prompt useful.
 
@@ -653,19 +456,15 @@ describe("delegation seed prompt", () => {
 
       You are working on task TASK-1; this thread is attached to it and activity is tracked automatically. Keep Current state up to date with bb work-board update TASK-1 --progress "..." (done, next, waiting for): the owner reads it on the card. Post results and evidence as comments (bb work-board comment TASK-1 --body ...) and attach artifacts. When you need the owner, ask on the task with bb work-board question add TASK-1 --kind decision|check (steps in --step), not in chat or a comment. When done, move the task to In Review (bb work-board update TASK-1 --status in_review). If this thread has a parent thread, report through the queue with bb work-board report TASK-1 --kind ready|question|blocker --body "...". Use ready for handoff, question or blocker with --need "<what the parent must decide or do>". For example, after approval use bb work-board report TASK-1 --kind ready --body "Approved; ready for release." INFO is accepted but not delivered. Routine status belongs in Current state and wakes nobody.
 
-      ## Preset instructions
-
-      Prefer focused changes.
-
       ## Additional instructions
 
       Run the backend gates.
       "
     `);
     const statuses = [...DEFAULT_TASK_STATUSES, { id: "code_review", name: "Code review" }];
-    const custom = buildSeedPrompt({ task, project: { ...project, statuses, workflowPolicy: getWorkflowPolicy({ workflowPolicy: { reviewStatus: "code_review" } }) }, subtasks: [], attachments: [], recentComments: [], presetInstructions: "" });
+    const custom = buildSeedPrompt({ task, project: { ...project, statuses, workflowPolicy: getWorkflowPolicy({ workflowPolicy: { reviewStatus: "code_review" } }) }, subtasks: [], attachments: [], recentComments: [] });
     expect(custom).toContain("When done, move the task to Code review (bb work-board update TASK-1 --status code_review).");
-    const noReview = buildSeedPrompt({ task, project: { ...project, statuses, workflowPolicy: getWorkflowPolicy({ workflowPolicy: { reviewStatus: null } }) }, subtasks: [], attachments: [], recentComments: [], presetInstructions: "" });
+    const noReview = buildSeedPrompt({ task, project: { ...project, statuses, workflowPolicy: getWorkflowPolicy({ workflowPolicy: { reviewStatus: null } }) }, subtasks: [], attachments: [], recentComments: [] });
     expect(noReview).toContain("--status <id>; ids: backlog, todo, in_progress, in_review, done, canceled, code_review).");
   });
 
@@ -688,31 +487,14 @@ describe("delegation seed prompt", () => {
       status: "todo",
     });
     registerDelegation(bb, store);
-    const preset = createTestPreset(store);
 
-    await harness.callRpc("delegate", { taskId: task.id, presetId: preset.id });
-    await harness.callRpc("delegate", {
-      taskId: task.id,
-      presetId: preset.id,
-      parentThreadId: "thr_lead",
-    });
-    await harness.callRpc("delegate", {
-      taskId: task.id,
-      presetId: preset.id,
-      parentThreadId: "thr_lead",
-      parentNotifications: "stuck",
-    });
+    await spawnOnCard(bb, store, { taskId: task.id });
+    await spawnOnCard(bb, store, { taskId: task.id, parentThreadId: "thr_lead" });
 
-    const [ui, parented, quiet] = harness.sdk
+    const [ui, parented] = harness.sdk
       .callsTo("threads.spawn")
       .map(([args]) => args as Record<string, unknown>);
     expect(ui).not.toHaveProperty("parentThreadId");
-    expect(ui).not.toHaveProperty("parentNotifications");
     expect(parented).toMatchObject({ parentThreadId: "thr_lead" });
-    expect(parented).not.toHaveProperty("parentNotifications");
-    expect(quiet).toMatchObject({
-      parentThreadId: "thr_lead",
-      parentNotifications: "stuck",
-    });
   });
 });

@@ -46,7 +46,7 @@ it("refreshes the unattached row advisory on a policy signal without polling", a
   let olderDone = false;
   const slot = renderSlot(app.navPanels[0]!, { subPath: "all" }, { rpc: {
     listProjects: () => ({ projects: [project, { ...project, id: otherProject, prefix: "OTH" }] }), listFolders: () => ({ folders: [] }),
-    listPresets: () => ({ presets: [] }), sidebarSummary: () => ({ projects: [] }),
+    sidebarSummary: () => ({ projects: [] }),
     listLabels: () => ({ labels: [] }), listTasks: () => ({ tasks: [task, other] }), listQuestions: () => ({ questions: [] }),
     listTaskCardMeta: async (input: unknown) => {
       const ids = rpcInput(input).taskIds as string[];
@@ -104,7 +104,7 @@ it("only refreshes displayed rows in a filtered mixed-project list and loads a r
   const reads: string[][] = [];
   const slot = renderSlot(app.navPanels[0]!, { subPath: "all" }, { rpc: {
     listProjects: () => ({ projects: [project, { ...project, id: otherProject, prefix: "OTH" }] }),
-    listFolders: () => ({ folders: [] }), listPresets: () => ({ presets: [] }), sidebarSummary: () => ({ projects: [] }),
+    listFolders: () => ({ folders: [] }), sidebarSummary: () => ({ projects: [] }),
     listLabels: () => ({ labels: [] }), listTasks: () => ({ tasks: [task, hidden, other] }), listQuestions: () => ({ questions: [] }),
     questionCounts: () => ({ counts: [task, hidden, other].map((item) => ({ taskId: item.id, unanswered: item.id === hidden.id ? 0 : 1 })) }),
     listTaskCardMeta: (input: unknown) => {
@@ -135,7 +135,6 @@ it("marks only failed tasks in the list", async () => {
   const slot = renderSlot(app.navPanels[0]!, { subPath: PROJECT_ID }, { rpc: {
     listProjects: () => ({ projects: [project] }),
     listFolders: () => ({ folders: [] }),
-    listPresets: () => ({ presets: [] }),
     sidebarSummary: () => ({ projects: [] }),
     listLabels: () => ({ labels: [] }),
     listTasks: () => ({ tasks: [failed, quiet] }),
@@ -156,7 +155,7 @@ it("renders activity on a list row", async () => {
   const task = makeTask({ id: "01HZT4", projectId: PROJECT_ID, number: 4, key: "TSK-4", title: "Queued task", position: 1 });
   const slot = renderSlot(app.navPanels[0]!, { subPath: PROJECT_ID }, { rpc: {
     listProjects: () => ({ projects: [project] }), listFolders: () => ({ folders: [] }),
-    listPresets: () => ({ presets: [] }), sidebarSummary: () => ({ projects: [] }),
+    sidebarSummary: () => ({ projects: [] }),
     listLabels: () => ({ labels: [] }), listTasks: () => ({ tasks: [task] }), listQuestions: () => ({ questions: [] }),
     listTaskCardMeta: () => ({ metadata: [{ taskId: task.id, attachmentCount: 0, taskThreads: [], threadHealth: { failed: [] }, activity: { state: "queued", workingCount: 0, attachedCount: 1, sessions: [{ threadId: "t", title: "Worker", role: "worker", state: "queued" }], terminalWarning: false, hasFailure: false } }] }),
   } });
@@ -171,7 +170,7 @@ it("shows one state on a paused list row: Paused wins over Working", async () =>
   const activity = (state: string, workingCount: number) => ({ state, workingCount, attachedCount: workingCount, sessions: workingCount ? [{ threadId: "t", title: "Worker", role: "worker", state: "working" }] : [], terminalWarning: false, hasFailure: false });
   const slot = renderSlot(app.navPanels[0]!, { subPath: PROJECT_ID }, { rpc: {
     listProjects: () => ({ projects: [project] }), listFolders: () => ({ folders: [] }),
-    listPresets: () => ({ presets: [] }), sidebarSummary: () => ({ projects: [] }),
+    sidebarSummary: () => ({ projects: [] }),
     listLabels: () => ({ labels: [] }), listTasks: () => ({ tasks: [paused, working] }), listQuestions: () => ({ questions: [] }),
     listTaskCardMeta: () => ({ metadata: [
       { taskId: paused.id, attachmentCount: 0, taskThreads: [], threadHealth: { failed: [] }, activity: activity("paused", 0), pauses },
@@ -195,7 +194,7 @@ it("recovers a failed metadata read with a scoped project signal", async () => {
   let failed = false;
   const first = new Promise<void>((_, reject) => { rejectFirst = () => { failed = true; reject(new Error("offline")); }; });
   const slot = renderSlot(app.navPanels[0]!, { subPath: "all" }, { rpc: {
-    listProjects: () => ({ projects: [project, { ...project, id: otherProject, prefix: "OTH" }] }), listFolders: () => ({ folders: [] }), listPresets: () => ({ presets: [] }), sidebarSummary: () => ({ projects: [] }), listLabels: () => ({ labels: [] }), listTasks: () => ({ tasks: [task, other] }), listQuestions: () => ({ questions: [] }),
+    listProjects: () => ({ projects: [project, { ...project, id: otherProject, prefix: "OTH" }] }), listFolders: () => ({ folders: [] }), sidebarSummary: () => ({ projects: [] }), listLabels: () => ({ labels: [] }), listTasks: () => ({ tasks: [task, other] }), listQuestions: () => ({ questions: [] }),
     listTaskCardMeta: async (input: unknown) => {
       const ids = rpcInput(input).taskIds as string[];
       reads.push(ids);

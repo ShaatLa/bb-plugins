@@ -212,12 +212,12 @@ it.each([false, true])("creates a project directly in settings (existing project
     await waitFor(() => expect(settings.getByRole("combobox", { name: "Settings project" }).textContent).toContain(project.name));
     expect(settings.navigateCalls).toHaveLength(0);
     expect(settings.queryByRole("dialog")).toBeNull();
-    fireEvent.click(settings.getByRole("button", { name: "Manage labels and presets" }));
+    fireEvent.click(settings.getByRole("button", { name: "Manage labels" }));
     expect(settings.navigateCalls).toContainEqual({
       method: "toPluginPanel", path: "work-board", options: { subPath: "manage" },
     });
     // The footer no longer repeats it.
-    expect(settings.getAllByRole("button", { name: "Manage labels and presets" })).toHaveLength(1);
+    expect(settings.getAllByRole("button", { name: "Manage labels" })).toHaveLength(1);
   } finally {
     cleanup();
     await harness.dispose();
@@ -245,7 +245,6 @@ it("saves a project workflow in compact settings and uses it in the list, board 
       "listProjects",
       "updateProject",
       "listFolders",
-      "listPresets",
       "sidebarSummary",
       "listTasks",
       "listLabels",
@@ -800,14 +799,14 @@ it("shows a compact status order and opens the full editor only on Edit", async 
   } finally { cleanup(); await harness.dispose(); }
 });
 
-it.each([false, true])("offers Manage labels and presets above the project sections (existing project: %s)", async (hasProject) => {
+it.each([false, true])("offers Manage labels above the project sections (existing project: %s)", async (hasProject) => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
     if (hasProject) store.tasks.createProject({ name: "Alpha", prefix: "A", color: "blue" });
     registerTasksApi(bb, store);
     const settings = renderSlot(app.settingsSections[0]!, {}, { rpc: Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)])) });
-    const manage = await settings.findByRole("button", { name: "Manage labels and presets" });
+    const manage = await settings.findByRole("button", { name: "Manage labels" });
     if (hasProject) await settings.findByRole("region", { name: "Planning" });
     else await settings.findByText("Create a project to configure its workflow.");
     const sections = settings.queryByTestId("project-settings");

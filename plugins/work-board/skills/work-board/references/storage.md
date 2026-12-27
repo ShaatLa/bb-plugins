@@ -10,7 +10,7 @@ Export includes project/folder/label metadata, task and epic fields, Markdown de
 
 Use a dedicated output directory: export replaces its previous snapshot and refuses unrelated files. Import validates the snapshot and attachment hashes and commits database changes atomically.
 New records merge by ID; conflicting existing values require explicit `--overwrite`. Missing records never imply deletion. Imported task label assignments are replaced only after conflict checks.
-Pull and import repository changes before exporting BB changes. Neither command commits or pushes Git changes, runs agents, nor restores full BB chats, external PR contents, global presets or account settings.
+Pull and import repository changes before exporting BB changes. Neither command commits or pushes Git changes, runs agents, nor restores full BB chats, external PR contents or account settings.
 Paths target the invoking thread's machine, otherwise the server; `--machine <id-or-name>` selects another enrolled host. Add `--json` for a bounded machine-readable result.
 
 Watched commits (`bb work-board commit watch`) and their messages are local to this machine: exports, imports and task archives leave them out, and the archive format is unchanged. Moving, archiving or closing a card stops its watch; deleting the card removes it.

@@ -31,9 +31,6 @@ if (!window.matchMedia) {
 
 const app = await loadPluginApp(() => import("../../app"));
 const { derivePrefix } = await import("./shared.js");
-const { describePresetEnvironment, savePresetDraft } = await import(
-  "./preset-dialog.js"
-);
 
 afterEach(() => {
   cleanup();
@@ -64,235 +61,6 @@ describe("derivePrefix", () => {
   });
 });
 
-const MACHINES = [{ id: "mach_1", name: "Sawyer Air" }];
-
-function presetRow(overrides: Record<string, unknown> = {}) {
-  return {
-    id: "01HZZZZZZZZZZZZZZZZZZZZZE1",
-    name: "FB3 BE live worktree",
-    providerId: "claude-code",
-    modelId: "claude-sonnet-5",
-    reasoningLevel: "medium",
-    serviceTier: null,
-    permissionMode: "accept-edits",
-    environmentKind: "new-worktree",
-    baseBranch: "main",
-    machineId: "mach_1",
-    instructions: "",
-    builtin: false,
-    createdAt: "2026-07-15T00:00:00.000Z",
-    ...overrides,
-  };
-}
-
-describe("describePresetEnvironment", () => {
-  it("summarizes worktree presets and falls back to defaults and raw ids", () => {
-    expect(describePresetEnvironment(presetRow() as never, MACHINES)).toBe(
-      "Worktree · main · Sawyer Air",
-    );
-    expect(
-      describePresetEnvironment(
-        presetRow({ baseBranch: null, machineId: null }) as never,
-        MACHINES,
-      ),
-    ).toBe("Worktree · default · default");
-    expect(
-      describePresetEnvironment(
-        presetRow({ machineId: "mach_gone" }) as never,
-        MACHINES,
-      ),
-    ).toBe("Worktree · main · mach_gone");
-    expect(
-      describePresetEnvironment(
-        presetRow({ environmentKind: "project-default" }) as never,
-        MACHINES,
-      ),
-    ).toBe("Project default");
-  });
-});
-
-describe("savePresetDraft", () => {
-  const draft = {
-    name: "FB3",
-    providerId: "claude-code",
-    modelId: "claude-sonnet-5",
-    reasoningLevel: "medium",
-    serviceTier: undefined,
-    permissionMode: "accept-edits",
-    environmentKind: "new-worktree",
-    baseBranch: " main ",
-    machineId: "mach_1",
-    instructions: "",
-  } as const;
-
-  function captureRpc() {
-    const calls: Array<{ method: string; input: unknown }> = [];
-    const rpc = {
-      call: (method: string, input: unknown) => {
-        calls.push({ method, input });
-        return Promise.resolve({});
-      },
-    };
-    return { calls, rpc: rpc as never };
-  }
-
-  it("sends trimmed worktree targets on create", async () => {
-    const { calls, rpc } = captureRpc();
-    await savePresetDraft(rpc, null, draft);
-    expect(calls).toHaveLength(1);
-    expect(calls[0]!.method).toBe("createPreset");
-    expect(calls[0]!.input).toMatchObject({
-      environmentKind: "new-worktree",
-      baseBranch: "main",
-      machineId: "mach_1",
-    });
-  });
-
-  it("nulls stale targets when the kind is project-default", async () => {
-    const { calls, rpc } = captureRpc();
-    await savePresetDraft(rpc, presetRow() as never, {
-      ...draft,
-      environmentKind: "project-default",
-    });
-    expect(calls[0]!.method).toBe("updatePreset");
-    expect(calls[0]!.input).toMatchObject({
-      presetId: presetRow().id,
-      environmentKind: "project-default",
-      baseBranch: null,
-      machineId: null,
-    });
-  });
-
-  it("maps empty worktree targets to nulls (defaults)", async () => {
-    const { calls, rpc } = captureRpc();
-    await savePresetDraft(rpc, null, {
-      ...draft,
-      baseBranch: "",
-      machineId: "",
-    });
-    expect(calls[0]!.input).toMatchObject({
-      environmentKind: "new-worktree",
-      baseBranch: null,
-      machineId: null,
-    });
-  });
-});
-
-describe("PresetDialog environment section", () => {
-  function renderManagePresets(
-    presets: unknown[],
-    rpcOverrides: Record<string, unknown> = {},
-  ) {
-    return renderSlot(
-      app.navPanels[0]!,
-      { subPath: "manage" },
-      {
-        rpc: {
-          "config.get": (raw: unknown) => ({ projectId: rpcInput(raw).projectId, values: { dodEnabled: "off" } }),
-          listProjects: () => ({ projects: [project] }),
-          listFolders: () => ({ folders: [] }),
-          listPresets: () => ({ presets }),
-          sidebarSummary: () => ({ projects: [] }),
-          listTasks: () => ({ tasks: [] }),
-          listLabels: () => ({ labels: [] }),
-          listMachines: () => ({ machines: MACHINES }),
-          ...rpcOverrides,
-        },
-      },
-    );
-  }
-
-  it("shows the environment column and hydrates a worktree preset", async () => {
-    const slot = renderManagePresets([presetRow({ reasoningLevel: "ultra" })]);
-    fireEvent.mouseDown(await slot.findByRole("tab", { name: "Presets" }));
-    await slot.findByText("Worktree · main · Sawyer Air");
-    fireEvent.click(
-      slot.getByRole("button", { name: "Edit preset FB3 BE live worktree" }),
-    );
-    const branch = (await slot.findByLabelText(
-      "Base branch",
-    )) as HTMLInputElement;
-    expect(branch.value).toBe("main");
-    expect(branch.placeholder).toMatch(/default base/i);
-    expect(slot.getByLabelText("Machine")).toBeDefined();
-    await waitFor(() =>
-      expect(
-        (slot.getByLabelText("Reasoning level") as HTMLInputElement).value,
-      ).toBe("ultra"),
-    );
-    expect(
-      slot.getByTestId("bb-provider-model-picker").dataset.routingKind,
-    ).toBe("host");
-    expect(slot.getByTestId("bb-provider-model-picker").dataset.routingId).toBe(
-      "mach_1",
-    );
-    expect(slot.getByTestId("bb-permission-mode-picker").dataset.align).toBe(
-      "start",
-    );
-  });
-
-  it("hides worktree fields for project-default presets", async () => {
-    const slot = renderManagePresets([
-      presetRow({
-        name: "Default env",
-        environmentKind: "project-default",
-        baseBranch: null,
-        machineId: null,
-      }),
-    ]);
-    fireEvent.mouseDown(await slot.findByRole("tab", { name: "Presets" }));
-    await slot.findByText("Project default");
-    fireEvent.click(
-      slot.getByRole("button", { name: "Edit preset Default env" }),
-    );
-    await slot.findByLabelText("Execution environment");
-    expect(slot.queryByLabelText("Base branch")).toBeNull();
-    expect(slot.queryByLabelText("Machine")).toBeNull();
-  });
-
-  it("saves the host picker's provider, model, reasoning, and tier together", async () => {
-    const updates: Array<Record<string, unknown>> = [];
-    const slot = renderManagePresets([presetRow()], {
-      updatePreset: (raw: unknown) => {
-        const input = rpcInput(raw);
-        updates.push(input);
-        return { preset: { ...presetRow(), ...input } };
-      },
-    });
-    fireEvent.mouseDown(await slot.findByRole("tab", { name: "Presets" }));
-    fireEvent.click(
-      await slot.findByRole("button", {
-        name: "Edit preset FB3 BE live worktree",
-      }),
-    );
-
-    fireEvent.change(await slot.findByLabelText("Provider ID"), {
-      target: { value: "codex" },
-    });
-    fireEvent.change(slot.getByLabelText("Model"), {
-      target: { value: "gpt-5.6-sol" },
-    });
-    fireEvent.change(slot.getByLabelText("Reasoning level"), {
-      target: { value: "high" },
-    });
-    fireEvent.change(slot.getByLabelText("Service tier"), {
-      target: { value: "fast" },
-    });
-    fireEvent.click(
-      slot.getByRole("button", { name: "Apply execution selection" }),
-    );
-    fireEvent.click(slot.getByRole("button", { name: "Save preset" }));
-
-    await waitFor(() => expect(updates).toHaveLength(1));
-    expect(updates[0]).toMatchObject({
-      providerId: "codex",
-      modelId: "gpt-5.6-sol",
-      reasoningLevel: "high",
-      serviceTier: "fast",
-    });
-  });
-});
-
 describe("Manage folders", () => {
   const parentFolder = {
     id: "01HZZZZZZZZZZZZZZZZZZZZZF1",
@@ -318,7 +86,6 @@ describe("Manage folders", () => {
             projects: [{ ...project, folderId: parentFolder.id }],
           }),
           listFolders: () => ({ folders: [parentFolder, childFolder] }),
-          listPresets: () => ({ presets: [] }),
           sidebarSummary: () => ({ projects: [] }),
           listTasks: () => ({ tasks: [] }),
           listLabels: () => ({ labels: [] }),
@@ -487,6 +254,22 @@ describe("Manage folders", () => {
   });
 });
 
+describe("Manage and the sidebar without agent presets", () => {
+  it("offers Projects, Labels and Folders in Manage", async () => {
+    const slot = renderSlot(app.navPanels[0]!, { subPath: "manage" }, {
+      rpc: {
+        "config.get": (raw: unknown) => ({ projectId: rpcInput(raw).projectId, values: { dodEnabled: "off" } }),
+        listProjects: () => ({ projects: [project] }),
+        listFolders: () => ({ folders: [] }),
+        listLabels: () => ({ labels: [] }),
+      },
+    });
+    await slot.findByRole("tab", { name: "Labels" });
+    expect(slot.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Projects", "Labels", "Folders"]);
+    expect(slot.container.textContent).not.toMatch(/preset/i);
+  });
+});
+
 describe("Manage projects", () => {
   async function renderProjects(overrides: Record<string, unknown> = {}) {
     const slot = renderSlot(app.navPanels[0]!, { subPath: "manage" }, {
@@ -494,7 +277,6 @@ describe("Manage projects", () => {
           "config.get": (raw: unknown) => ({ projectId: rpcInput(raw).projectId, values: { dodEnabled: "off" } }),
         listProjects: () => ({ projects: [project] }),
         listFolders: () => ({ folders: [] }),
-        listPresets: () => ({ presets: [] }),
         listLabels: () => ({ labels: [] }),
         listBbProjects: () => ({ bbProjects: [] }),
         ...overrides,
@@ -554,7 +336,6 @@ describe("NewProjectDialog", () => {
           "config.get": (raw: unknown) => ({ projectId: rpcInput(raw).projectId, values: { dodEnabled: "off" } }),
           listProjects: () => ({ projects: [] }),
           listFolders: () => ({ folders: [] }),
-          listPresets: () => ({ presets: [] }),
           sidebarSummary: () => ({ projects: [] }),
           listTasks: () => ({ tasks: [] }),
           ...overrides,

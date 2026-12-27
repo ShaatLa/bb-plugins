@@ -7,7 +7,6 @@ import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { describe, expect, it } from "vitest";
 import {
   createTasksStore,
-  type CreatePresetInput,
   TasksPageCursorError,
 } from "./db";
 
@@ -222,29 +221,23 @@ describe("tasks storage", () => {
     }
   });
 
-  it("keeps a preset's fast tier and accepts other provider tiers after opening the tier column", async () => {
-    const { db, harness } = setup();
+  it("drops the preset table and keeps cards, comments and sessions with the labels presets gave them", async () => {
+    const { db, harness, store } = setup();
     try {
-      db.exec(`
-        INSERT INTO presets (
-          id, name, provider_id, model_id, reasoning_level, service_tier,
-          permission_mode, instructions, builtin, created_at
-        ) VALUES (
-          '01J00000000000000000000003', 'Legacy fast', 'codex', 'gpt-5',
-          'high', 'fast', 'auto', '', 0, '2026-07-15T00:00:00.000Z'
-        );
-      `);
+      const project = createProject(store, "PRE");
+      const task = store.createTask({ projectId: project.id, title: "Kept" });
+      store.createComment({ taskId: task.id, kind: "system", authorName: "Work Board", presetName: "Night worker", threadId: "thr_old", body: "Dispatched to Night worker" });
+      store.upsertTaskThread({ taskId: task.id, threadId: "thr_old", presetName: "Night worker", title: "Old session", liveStatus: "idle" });
+      // The database as the release before this one left it: a preset table with a row, and the last migration not yet applied.
+      db.exec("CREATE TABLE presets (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE); INSERT INTO presets VALUES ('01J00000000000000000000003', 'Night worker')");
+      db.prepare("DELETE FROM schema_version WHERE version = ?").run(BASELINE_VERSION + MIGRATIONS.length);
+      const rows = () => ["tasks", "comments", "task_threads"].map((table) => db.prepare(`SELECT * FROM ${table} ORDER BY id`).all());
+      const before = rows();
 
-      const store = createTasksStore(db);
+      createTasksStore(db);
 
-      expect(store.getPreset("01J00000000000000000000003")).toMatchObject({
-        serviceTier: "fast",
-      });
-      expect(
-        store.updatePreset("01J00000000000000000000003", {
-          serviceTier: "ultrafast",
-        }),
-      ).toMatchObject({ serviceTier: "ultrafast" });
+      expect(db.prepare("SELECT name FROM sqlite_master WHERE name = 'presets'").get()).toBeUndefined();
+      expect(rows()).toEqual(before);
     } finally {
       await harness.dispose();
     }
@@ -935,29 +928,6 @@ describe("tasks storage", () => {
     }
   });
 
-  it("rejects duplicate preset names", async () => {
-    const { harness, store } = setup();
-    try {
-      const preset: CreatePresetInput = {
-        name: "Default",
-        providerId: "openai",
-        modelId: "gpt-5",
-        reasoningLevel: "high",
-        serviceTier: null,
-        permissionMode: "accept-edits",
-        environmentKind: "project-default",
-        baseBranch: null,
-        machineId: null,
-        instructions: "Work the task.",
-      };
-      store.createPreset(preset);
-      expect(() => store.createPreset(preset)).toThrow(
-        /UNIQUE constraint failed: presets.name/,
-      );
-    } finally {
-      await harness.dispose();
-    }
-  });
 });
 
 it("creates current tables without obsolete settings and tables", async () => {

@@ -1,10 +1,9 @@
 import { useMemo, useState } from "react";
-import type { Folder, Label, Preset } from "../../shared/contract.js";
+import type { Folder, Label } from "../../shared/contract.js";
 import { errorMessage } from "../../shared/errors.js";
 import {
   listAllTasks,
   useFolders,
-  usePresets,
   useProjects,
   useTasksQuery,
   useTasksRpc,
@@ -26,13 +25,6 @@ import {
   ConfirmDeleteDialog,
   ConfirmDeleteDialogContent,
 } from "@/components/ui/confirm-delete-dialog";
-import {
-  PERMISSION_LABELS,
-  PresetDialog,
-  describePresetEnvironment,
-  savePresetDraft,
-  type PresetDraft,
-} from "./preset-dialog.js";
 import { ColorSwatchPicker, DEFAULT_COLOR } from "./shared.js";
 import { NewProjectDialog } from "./new-project-dialog.js";
 import { useTasksNavigation } from "../../shell/routes.js";
@@ -333,162 +325,6 @@ function LabelsSection() {
   );
 }
 
-function PresetsSection() {
-  const rpc = useTasksRpc();
-  const presets = usePresets();
-  const machines = useTasksQuery(
-    async (rpc) => (await rpc.call("listMachines", {})).machines,
-    [],
-  );
-  const [dialog, setDialog] = useState<{
-    key: number;
-    editing: Preset | null;
-  } | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  const save = async (editing: Preset | null, draft: PresetDraft) => {
-    await savePresetDraft(rpc, editing, draft);
-    presets.refresh();
-  };
-
-  return (
-    <div className="space-y-3">
-      <div className="flex items-center justify-between">
-        <p className="text-sm text-muted-foreground">
-          Presets available when dispatching a task to an agent.
-        </p>
-        <Button
-          size="sm"
-          className="h-7"
-          onClick={() => setDialog({ key: Date.now(), editing: null })}
-        >
-          <Icon name="Plus" className="size-3.5" />
-          New preset
-        </Button>
-      </div>
-      <div className="overflow-x-auto rounded-md border border-border">
-        <table className="w-full text-left text-sm">
-          <thead>
-            <tr className="border-b border-border-hairline text-xs text-muted-foreground">
-              <th className="px-3 py-2 font-medium">Name</th>
-              <th className="px-3 py-2 font-medium">Provider</th>
-              <th className="px-3 py-2 font-medium">Model</th>
-              <th className="px-3 py-2 font-medium">Reasoning</th>
-              <th className="px-3 py-2 font-medium">Tier</th>
-              <th className="px-3 py-2 font-medium">Permissions</th>
-              <th className="px-3 py-2 font-medium">Environment</th>
-              <th className="px-3 py-2 font-medium">Instructions</th>
-              <th className="px-3 py-2" />
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-border-hairline">
-            {(presets.data ?? []).map((preset) => (
-              <tr key={preset.id} className="group">
-                <td className="px-3 py-2">
-                  <span className="flex items-center gap-2">
-                    <Icon
-                      name="Bot"
-                      className="size-3.5 text-muted-foreground"
-                    />
-                    {preset.name}
-                  </span>
-                </td>
-                <td className="px-3 py-2 text-muted-foreground">
-                  {preset.providerId}
-                </td>
-                <td className="px-3 py-2 font-mono text-xs text-muted-foreground">
-                  {preset.modelId}
-                </td>
-                <td className="px-3 py-2 text-muted-foreground">
-                  {preset.reasoningLevel}
-                </td>
-                <td className="px-3 py-2 text-muted-foreground">
-                  {preset.serviceTier ?? "—"}
-                </td>
-                <td className="px-3 py-2 text-muted-foreground">
-                  {PERMISSION_LABELS[preset.permissionMode]}
-                </td>
-                <td className="whitespace-nowrap px-3 py-2 text-muted-foreground">
-                  {describePresetEnvironment(preset, machines.data ?? [])}
-                </td>
-                <td
-                  className="max-w-48 truncate px-3 py-2 text-xs text-muted-foreground"
-                  title={preset.instructions}
-                >
-                  {preset.instructions === "" ? "—" : preset.instructions}
-                </td>
-                <td className="px-3 py-2">
-                  <span
-                    className={cn(
-                      "flex items-center justify-end gap-1 opacity-0 group-hover:opacity-100",
-                      HOVER_REVEAL_NO_HOVER_VISIBLE_CLASS,
-                    )}
-                  >
-                    <Button
-                      size="icon"
-                      variant="ghost"
-                      className="size-6 text-muted-foreground"
-                      aria-label={`Edit preset ${preset.name}`}
-                      onClick={() =>
-                        setDialog({ key: Date.now(), editing: preset })
-                      }
-                    >
-                      <Icon name="Edit" className="size-3.5" />
-                    </Button>
-                    <Button
-                      size="icon"
-                      variant="ghost"
-                      className="size-6 text-muted-foreground hover:text-destructive"
-                      aria-label={`Delete preset ${preset.name}`}
-                      onClick={() => {
-                        setError(null);
-                        rpc
-                          .call("deletePreset", { presetId: preset.id })
-                          .then(() => presets.refresh())
-                          .catch((deleteError: unknown) =>
-                            setError(errorMessage(deleteError)),
-                          );
-                      }}
-                    >
-                      <Icon name="Trash2" className="size-3.5" />
-                    </Button>
-                  </span>
-                </td>
-              </tr>
-            ))}
-            {(presets.data ?? []).length === 0 ? (
-              <tr>
-                <td
-                  colSpan={8}
-                  className="px-3 py-3 text-sm text-muted-foreground"
-                >
-                  No presets yet.
-                </td>
-              </tr>
-            ) : null}
-          </tbody>
-        </table>
-      </div>
-      {error ? (
-        <p role="alert" className="text-xs text-destructive">
-          {error}
-        </p>
-      ) : null}
-      {dialog ? (
-        <PresetDialog
-          key={dialog.key}
-          open
-          onOpenChange={(open) => {
-            if (!open) setDialog(null);
-          }}
-          editing={dialog.editing}
-          onSave={(draft) => save(dialog.editing, draft)}
-        />
-      ) : null}
-    </div>
-  );
-}
-
 const ROOT_PARENT = "__root__";
 
 function FolderRow({
@@ -727,7 +563,6 @@ export function ManagePanel() {
         <TabsList>
           <TabsTrigger value="projects">Projects</TabsTrigger>
           <TabsTrigger value="labels">Labels</TabsTrigger>
-          <TabsTrigger value="presets">Presets</TabsTrigger>
           <TabsTrigger value="folders">Folders</TabsTrigger>
         </TabsList>
         <TabsContent value="projects" className="pt-3">
@@ -735,9 +570,6 @@ export function ManagePanel() {
         </TabsContent>
         <TabsContent value="labels" className="pt-3">
           <LabelsSection />
-        </TabsContent>
-        <TabsContent value="presets" className="pt-3">
-          <PresetsSection />
         </TabsContent>
         <TabsContent value="folders" className="pt-3">
           <FoldersSection />
