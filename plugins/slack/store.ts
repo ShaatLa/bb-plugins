@@ -327,6 +327,13 @@ export class Store {
       );
     })();
   }
+  /** Give the message to the project manager. The dialogue and the job that carries it change together. */
+  handover(job: Job, talk?: Talk) {
+    this.db.transaction(() => {
+      if (talk) this.setTalk(job.source ?? job.id, talk);
+      this.reroute(job, 0);
+    })();
+  }
   fail(id: string, cancelled = false) {
     this.db.transaction(() => {
       const job = this.job(id);

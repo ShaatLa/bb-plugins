@@ -9,6 +9,8 @@ import type { Job, Row, Store } from "./store";
 
 const receiptGrace = 60_000;
 const active = "state IN ('queued','sent','read')";
+// Why the manager gets a message the session left undecided.
+const overdue = "The Slack session did not decide in time.";
 
 // Keep a plain object at the schema root for provider bridges.
 const toolInput = z
@@ -221,8 +223,10 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
       }
       if (recipient.projectId !== ctx.projectId) return "No matching question.";
       if (job.state !== "queued" && job.deadline <= Date.now()) {
-        store.fail(job.id);
-        if (session) sessions.end(job.project, "gone");
+        if (session) {
+          await sessions.drop(job, overdue);
+          await sessions.end(job.project, "gone", true, overdue);
+        } else store.fail(job.id);
         wake();
         return "Question expired.";
       }
@@ -241,11 +245,7 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
         const asked = ask && talk.asks.length < 2;
         if (asked) talk.asks.push({ question: input.text! });
         else if (input.text) talk.reason = input.text;
-        // The dialogue and the job that carries it change together.
-        store.db.transaction(() => {
-          if (input.text) store.setTalk(source, talk);
-          store.reroute(job, 0);
-        })();
+        store.handover(job, input.text ? talk : undefined);
         wake();
         if (asked) return "Asked the project manager. The message comes back with the reply.";
         return ask
@@ -319,13 +319,14 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
       }
       if (item.session === 1 && event.outcome === "failed") {
         // A start that failed before reading its first message must not start the next one in a loop.
-        if (item.id === own?.job && item.state !== "read") sessions.revoke(item, true, 0);
+        if (item.state === "read") await sessions.drop(item, "The Slack session's turn failed.");
+        else if (item.id === own?.job) sessions.revoke(item, true, 0);
         else sessions.revoke(item, item.state === "queued");
         continue;
       }
       if (item.state === "queued" && (event.outcome === "completed" || event.outcome === "failed")) continue;
       if (item.session === 1) {
-        store.fail(item.id);
+        await sessions.drop(item, "The Slack session ended its turn without a decision.");
         continue;
       }
       try {
@@ -338,7 +339,7 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
         bb.log.warn("Could not verify Slack manager at turn end. Will reconcile.");
       }
     }
-    if (own && event.outcome === "failed") sessions.end(own.project, "gone");
+    if (own && event.outcome === "failed") await sessions.end(own.project, "gone");
     if (unfinished.length) wake();
     void capture(bb, store, id).catch(() => bb.log.warn("Could not attribute a Slack turn."));
   });
@@ -398,7 +399,7 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
         error instanceof Error &&
         (error.message === "thread_not_found" || ("code" in error && error.code === "thread_not_found"))
       ) {
-        if (session) sessions.end(job.project, "gone", false);
+        if (session) await sessions.end(job.project, "gone", false);
         else unavailable(job.id);
       } else {
         store.run(
@@ -437,12 +438,14 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
           const session = job.session === 1;
           if (job.manager !== (session ? live?.id : manager?.id)) revoke(job, session || !!manager);
           else if (job.deadline <= Date.now()) {
-            if (job.state === "queued") await checkReceipt(job);
+            const delivered = job.state !== "queued";
+            if (!delivered) await checkReceipt(job);
+            else if (session) await sessions.drop(job, overdue);
             else unavailable(job.id);
-            if (session && store.job(job.id)?.state === "failed") stuck = true;
+            if (session && (delivered || store.job(job.id)?.state === "failed")) stuck = true;
           }
         }
-        if (stuck) sessions.end(project, "gone");
+        if (stuck) await sessions.end(project, "gone");
         // The session first: a message it cannot take falls to the manager in this same pass.
         if (sessions.get(project).mode === "session") await toSession(project);
         const eligible = waiting(project, false);

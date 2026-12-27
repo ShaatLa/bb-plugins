@@ -96,7 +96,7 @@ export class Sessions {
     if (before[column] === value) return;
     // An unconfirmed launch and its reason outlive a settings change.
     this.update(project, { [column]: value, ...(before.attemptJob ? {} : { problem: "" }) });
-    this.end(project, "reconfigured");
+    void this.end(project, "reconfigured");
     this.wake();
   }
   revoke(job: Job, reroute: boolean, session?: number | null) {
@@ -107,6 +107,26 @@ export class Sessions {
         .delete({ threadId: job.manager, queuedMessageId: job.entry })
         .catch(() => {});
   }
+  /**
+   * The session leaves a message undecided. One it has read goes to the project manager, so no session gets
+   * it again. Without a manager it fails, as does one it has not read.
+   */
+  async drop(job: Job, reason: string) {
+    // A failed lookup keeps the message: dispatch fails it later if there is no manager.
+    const manager = job.state === "read" && (await this.board.manager(job.project).then(Boolean, () => true));
+    // It may have been decided or routed meanwhile.
+    if (this.store.job(job.id)?.state !== job.state) return;
+    if (manager) this.store.handover(job, { ...this.store.talk(job.source ?? job.id), reason });
+    else this.store.fail(job.id);
+    this.wake();
+  }
+  private undecided(project: string, thread: string) {
+    return this.store.all<Job>(
+      "SELECT * FROM jobs WHERE project=? AND session=1 AND manager=? AND state IN ('queued','sent','read')",
+      project,
+      thread,
+    );
+  }
   private archive(threadId: string) {
     return this.bb.sdk.threads
       .archive({ threadId })
@@ -114,17 +134,20 @@ export class Sessions {
   }
   /**
    * Forget the live session and archive it. After a settings change every unanswered message is routed
-   * again. A session that is gone keeps no read message, and its first message, if unread, goes to the manager.
+   * again. A session that is gone drops its read messages, and its first message, if unread, goes to the
+   * manager.
    */
-  end(project: string, why: "reconfigured" | "gone", archive = true) {
+  async end(project: string, why: "reconfigured" | "gone", archive = true, reason = "The Slack session is gone.") {
+    // Read messages leave first, while the session is still recorded: nothing can give them to a session meanwhile.
+    const stored = this.get(project).thread;
+    if (why === "gone" && stored)
+      for (const job of this.undecided(project, stored))
+        if (job.state === "read") await this.drop(job, reason);
     const { thread, job: first } = this.get(project);
-    if (!thread) return;
+    // Another session may have replaced the stored one during those lookups.
+    if (!thread || thread !== stored) return;
     this.update(project, { thread: null, job: null, used: 0 });
-    for (const job of this.store.all<Job>(
-      "SELECT * FROM jobs WHERE project=? AND session=1 AND manager=? AND state IN ('queued','sent','read')",
-      project,
-      thread,
-    )) {
+    for (const job of this.undecided(project, thread)) {
       if (why === "reconfigured") this.revoke(job, true, null);
       else this.revoke(job, job.state !== "read", job.id === first ? 0 : null);
     }
@@ -143,7 +166,7 @@ export class Sessions {
     if (this.get(project).thread !== threadId) return null;
     const closed = !thread || !!thread.archivedAt || !!thread.deletedAt;
     if (!thread || closed || thread.status === "error" || thread.projectId !== linked) {
-      this.end(project, "gone", !closed);
+      await this.end(project, "gone", !closed);
       return null;
     }
     return thread;
@@ -331,7 +354,7 @@ export class Sessions {
           row.project,
         );
         if (open) this.update(row.project, { used: Date.now() });
-        else if (Date.now() - this.get(row.project).used >= idleLimit) this.end(row.project, "gone");
+        else if (Date.now() - this.get(row.project).used >= idleLimit) await this.end(row.project, "gone");
       } catch {
         this.bb.log.warn("Could not reconcile a Slack session. Will retry.");
       }

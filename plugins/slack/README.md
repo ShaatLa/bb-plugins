@@ -43,6 +43,8 @@ Each Work Board project chooses one answerer for all its channels: the **project
 
 The plugin starts the session through Spawn Gate (`roles.start.v1`) on the first message, reuses it for later ones and archives it after 30 minutes without messages. A session that was archived, deleted or failed is replaced on the next message. A project has one live session. No card is created, the session is not bound as manager, and no Spawn Gate setting changes. Changing who answers, the role or the model archives the session and routes its unanswered messages again.
 
+A message the session has fetched and leaves undecided goes to the project manager as after `handover`, whatever the cause: its turn ended or failed, the session is gone, or the response deadline passed. `handoverReason` names the cause. The manager has a new deadline, and no session gets the message again, so the thread gets one answer at most. This covers discussion messages and alerts. With no manager it fails as other messages do (below). A message the session never fetched, one routed again after a settings change and one the manager itself leaves undecided follow the usual rules.
+
 If the session cannot start, the message goes to the manager, and settings and the plugin log show why. With no manager the usual failure notice is posted. A start that neither returns nor fails within 60 seconds is unconfirmed: the manager answers, and no replacement starts until the call returns or the minute job finds its thread by the message marker. If the plugin restarts during a start that never created a thread, the project stays with the manager; `config set answerer manager` still works.
 
 ### Set up the role

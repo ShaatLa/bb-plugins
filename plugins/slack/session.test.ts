@@ -271,12 +271,11 @@ it("does not loop when the first turn fails before reading its message", async (
   expect(f.store.job(first.id)?.state).toBe("rerouted");
 });
 
-it("fails a read message with its session and starts anew for the next one", async () => {
+it("starts a new session for the next message after a failed one", async () => {
   const f = setup();
   const first = await f.ask();
   await f.call("fetch", first.id, "thr_session1");
   await f.fail("thr_session1");
-  expect(f.store.job(first.id)?.state).toBe("failed");
   await f.ask();
   expect(f.row().thread).toBe("thr_session2");
 });
@@ -791,4 +790,99 @@ it("shows both sides what the thread got after a message with a question", async
   const back = current(f, first.id);
   const reply = await read(f, back.id, "thr_session1");
   expect(reply.untrustedMessages[0]).toMatchObject(thread);
+});
+
+const settle = (f: ReturnType<typeof setup>, threadId: string) =>
+  f.harness.emitThreadEvent("experimental_thread.settled", {
+    outcome: "completed",
+    thread: f.thread(threadId),
+    lastAssistantText: "private",
+  });
+/** Two direct messages of one thread, both fetched by the session and neither decided. */
+async function readTwo() {
+  const f = setup();
+  const first = await f.ask("<@UBOT> Где отчёт?");
+  const second = await f.ask("<@UBOT> И PDF?", first.root);
+  await f.call("fetch", first.id, "thr_session1");
+  return { f, first, second };
+}
+
+it.each([
+  ["the turn ended", "ended its turn without a decision", (f, _) => settle(f, "thr_session1")],
+  ["the turn failed", "turn failed", (f, _) => f.fail("thr_session1")],
+  ["the session is gone", "session is gone", (f, _) => void f.threads.set("thr_session1", { archivedAt: 1 })],
+  ["the deadline passed", "did not decide in time", (f, _) => void f.store.run("UPDATE jobs SET deadline=1")],
+  [
+    "a late call",
+    "did not decide in time",
+    async (f, id) => {
+      f.store.run("UPDATE jobs SET deadline=1");
+      expect(await f.call("answer", id, "thr_session1", "late")).toBe("Question expired.");
+    },
+  ],
+] as [string, string, (f: ReturnType<typeof setup>, id: string) => unknown][])(
+  "gives read messages to the manager when %s",
+  async (_, reason, lose) => {
+    const { f, first, second } = await readTwo();
+    await lose(f, first.id);
+    await pass(f);
+    const handed = [first, second].map(({ id }) => current(f, id));
+    for (const job of handed) expect(job).toMatchObject({ session: 0, notify: 1 });
+    expect(handed[0]).toMatchObject({ state: "sent", manager: f.state.manager });
+    expect(handed[0].deadline).toBeGreaterThan(Date.now());
+    const payload = await read(f, handed[0].id, f.state.manager);
+    expect(payload.untrustedMessages.map((m: { id: string }) => m.id)).toEqual(handed.map((job) => job.id));
+    expect(payload.projectDialogue).toEqual(
+      handed.map(({ id }) => ({ id, questions: [], handoverReason: expect.stringContaining(reason) })),
+    );
+    // Neither the old session nor a new one gets them, and each thread message is answered once.
+    for (const id of [first.id, second.id, handed[0].id])
+      expect(await f.call("answer", id, "thr_session1", "late")).not.toContain("queued");
+    for (const job of handed) await f.call("answer", job.id, f.state.manager, "Ответ");
+    await pass(f);
+    await pass(f);
+    expect(posts(f)).toEqual(["Ответ", "Ответ"]);
+    expect(f.gate.start).toHaveBeenCalledOnce();
+  },
+);
+
+it("gives a read alert to the manager", async () => {
+  const f = setup();
+  f.store.bind(identity.team, "CALERTS", project.id, 10, { purpose: "alerts", delay: 0 });
+  const bot = { type: "message", subtype: "bot_message", bot_id: "BOTHER", text: "Disk is full", ts: "30.000001" };
+  f.store.ingest(f.store.find(identity.team, "CALERTS")!, bot, identity);
+  await pass(f);
+  const job = f.store.one<Job>("SELECT * FROM jobs")!;
+  await f.call("fetch", job.id, "thr_session1");
+  await settle(f, "thr_session1");
+  await pass(f);
+  const handed = current(f, job.id);
+  expect(handed).toMatchObject({ state: "sent", session: 0, manager: f.state.manager });
+  const payload = await read(f, handed.id, f.state.manager);
+  expect(payload.instructions).toContain("An alert item is a bot's message");
+  expect(payload.projectDialogue[0].handoverReason).toContain("without a decision");
+  expect(posts(f)).toEqual([]);
+});
+
+it("fails read messages as before with no manager", async () => {
+  const { f, first, second } = await readTwo();
+  f.state.manager = "";
+  await settle(f, "thr_session1");
+  await pass(f);
+  expect([first, second].map(({ id }) => current(f, id).state)).toEqual(["failed", "failed"]);
+  expect(posts(f)).toEqual(["Сейчас не могу ответить. Попробуй ещё раз чуть позже."]);
+  expect(f.send).not.toHaveBeenCalled();
+});
+
+it("fails a message the manager leaves undecided, without passing it on again", async () => {
+  const { f, first, second } = await readTwo();
+  await settle(f, "thr_session1");
+  await pass(f);
+  await f.call("fetch", current(f, first.id).id, f.state.manager);
+  await settle(f, f.state.manager);
+  await pass(f);
+  expect([first, second].map(({ id }) => current(f, id).state)).toEqual(["failed", "failed"]);
+  expect(posts(f)).toEqual(["Сейчас не могу ответить. Попробуй ещё раз чуть позже."]);
+  expect(f.send).toHaveBeenCalledOnce();
+  expect(f.gate.start).toHaveBeenCalledOnce();
 });
