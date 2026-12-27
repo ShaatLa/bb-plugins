@@ -19,7 +19,7 @@ function harness(overrides: Partial<Settings> = {}) {
     return result;
   };
   const request = (threadId: string, priority: "urgent" | "high" | "normal" = "normal", pool: "heavy" | "local-model" | "service" = "heavy", hostId = "h") =>
-    send({ type: "request", threadId, hostId, pool, priority, job: `${threadId} tests`, estMs: minute });
+    send({ type: "request", threadId, hostId, pool, priority, job: `${threadId} tests`, estMs: 10 * minute });
   const sample = (memFreePct = 20, load1 = 17.9, hostId = "h") => send({ type: "gateSample", hostId, memFreePct, load1, at: now });
   const open = (hostId = "h") => { sample(50, 1, hostId); now += 15_000; return sample(50, 1, hostId); };
   return { send, request, sample, open, settings, get state() { return state; }, get now() { return now; }, set now(n: number) { now = n; } };
@@ -35,7 +35,7 @@ describe("Slots deterministic engine", () => {
     };
     applySample("observe", 75);
     applySample("observe", 75);
-    const acquire = { type: "acquire", threadId: "current", hostId: "h", pool: "heavy", job: "Existing use", estMs: minute } as const;
+    const acquire = { type: "acquire", threadId: "current", hostId: "h", pool: "heavy", job: "Existing use", estMs: 10 * minute } as const;
     h.send(acquire);
     h.open();
     const existing = h.state.leases[0];
@@ -592,7 +592,7 @@ it.each(["gate", "capacity", "manual"])("sends no notice for a request that wait
 
 it("tracks independent uses through grant, renewal, completion and grace", () => {
   const h = harness();
-  const acquire = () => h.send({ type: "acquire", hostId: "h", pool: "heavy", threadId: "a", job: "test", estMs: minute });
+  const acquire = () => h.send({ type: "acquire", hostId: "h", pool: "heavy", threadId: "a", job: "test", estMs: 10 * minute });
   acquire(); const first = h.state.requests[0].uses![0].id;
   acquire(); const second = h.state.requests[0].uses![1].id;
   expect(h.send({ type: "done", threadId: "b", useId: first }).result).toMatchObject({ ok: false, error: { code: "forbidden" } });
@@ -922,7 +922,7 @@ describe("heavy run placement", () => {
     h.sample(50, 1, "r"); h.open(); return h;
   };
   const acquire = (h: ReturnType<typeof harness>, threadId: string, extra: Record<string, unknown> = {}) =>
-    h.send({ type: "acquire", threadId, hostId: "h", pool: "heavy", job: `${threadId} suite`, estMs: minute, ...extra } as Input);
+    h.send({ type: "acquire", threadId, hostId: "h", pool: "heavy", job: `${threadId} suite`, estMs: 10 * minute, ...extra } as Input);
   /** A local request waits for this Mac's check: two passing samples grant it; the effects of all three steps. */
   const queued = (h: ReturnType<typeof harness>, threadId: string, extra: Record<string, unknown> = {}, ask = () => acquire(h, threadId, { place: "local", ...extra })): Transition => {
     const steps = [ask(), h.sample(50, 1), (h.now += 15_000, h.sample(50, 1))];
@@ -1273,7 +1273,7 @@ describe("heavy run placement", () => {
 
     it("keeps the project of a request that waits in the queue", () => {
       const h = setup();
-      h.send({ type: "request", threadId: "p", hostId: "h", pool: "heavy", job: "dev server", estMs: minute, projectId: "proj_a" });
+      h.send({ type: "request", threadId: "p", hostId: "h", pool: "heavy", job: "dev server", estMs: 10 * minute, projectId: "proj_a" });
       expect(h.state.requests).toMatchObject([{ projectId: "proj_a" }]);
       const waiting = acquire(h, "b", { place: "local", why: "flag", projectId: "proj_b" });
       expect(h.state.requests).toMatchObject([{ projectId: "proj_a" }, { projectId: "proj_b", uses: [{ projectId: "proj_b" }] }]);
@@ -1633,7 +1633,7 @@ describe("Docker health hold on another machine", () => {
     health: evaluateDocker(h.state.hosts[hostId]?.dockerHealth, mode, { files: { used, limit: 100 }, containers: [] }, 70, 60, new Set(), 0, true),
   });
   const targeted = (h: ReturnType<typeof setup>, threadId: string) =>
-    h.send({ type: "acquire", threadId, hostId: "h", targetHostId: "r", pool: "heavy", job: "suite", estMs: minute });
+    h.send({ type: "acquire", threadId, hostId: "h", targetHostId: "r", pool: "heavy", job: "suite", estMs: 10 * minute });
 
   it("holds new work on that machine only, keeps its queue order and live uses, and releases after two good readings", () => {
     const h = setup();
@@ -1728,7 +1728,7 @@ describe("tools no machine of the request lists", () => {
     const h = harness({ observerThreadId: "manager", primaryHostId: "h", machineTools: { h: homeTools } });
     h.settings.hosts = { m: { ...structuredClone(DEFAULT_SETTINGS), gated: false, connected: false, tools: otherTools } };
     const ask = (threadId: string, needs: string[], extra: Record<string, unknown> = {}) =>
-      h.send({ type: "acquire", threadId, hostId: "h", pool: "heavy", job: "browser", estMs: minute, needs, ...extra } as Input).result;
+      h.send({ type: "acquire", threadId, hostId: "h", pool: "heavy", job: "browser", estMs: 10 * minute, needs, ...extra } as Input).result;
     const waits = () => statusSnapshot(h.state, { now: h.now, settings: h.settings }, ["h", "m"]).pools.flatMap(p => p.queue);
     return { h, ask, waits };
   };

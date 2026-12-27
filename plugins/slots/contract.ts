@@ -8,6 +8,8 @@ export const SLOTS_CHANGED = "slots.changed";
 export const POOLS = ["heavy", "local-model", "service"] as const;
 export const SERVICE_MAX = 64;
 export const LOCAL_MODEL_MAX = 16;
+/** A heavy run declared this long or shorter is short, and its lease counts as short that long. */
+export const SHORT_MS = 300_000;
 export type PoolName = (typeof POOLS)[number];
 export type Priority = "urgent" | "high" | "normal";
 export const OBSERVER_EVENTS = ["warn", "expire", "revoke", "gate-hold", "grant", "release", "transfer", "capacity", "unleased-load", "idle-lease", "avoidable-local", "clock-resync", "placement-digest"] as const;
@@ -131,6 +133,8 @@ export function placeReasonText(reason: PlaceReason, prefer = "the preferred mac
 }
 export interface Use extends PlacementEvidence { id: string; job?: string; threadId: string; startedAt: number; expiresAt: number; why?: UseWhy; retryOf?: string; placeReason?: PlaceReason;
   localReason?: string; commandName?: string;
+  /** This run's declared estimate; uses saved before the field have the lease's. */
+  estMs?: number;
   /** `pending` from its clockBegin until its own clockEnd passes (`done`): its command has not started. */
   clock?: "pending" | "done" }
 export const CLOCK_RESULTS = ["in-range", "synced", "still-skewed", "failed", "skipped", "unconfirmed", "confirmed", "released"] as const;
@@ -172,9 +176,17 @@ export interface Lease {
   explicitHost?: true;
   /** Granted above the ordinary heavy capacity while the owner was away. */
   away?: true;
+  /** Granted to a short run. */
+  short?: true;
   /** Heavy only: relative to the thread's machine, with the reason and the preferred host at grant time. */
   placement?: "local" | "remote"; placeReason?: PlaceReason; preferHost?: string;
 }
+/** A short run goes before long ones in the queue; a machine with one heavy slot or none has no short rule. */
+export const isShortRequest = (request: { pool: PoolName; estMs: number }, heavyCapacity: number) => request.pool === "heavy" && heavyCapacity > 1 && request.estMs <= SHORT_MS;
+/** Whether a lease counts as short now; one that overran `SHORT_MS` counts as long. */
+export const runsShort = (lease: Lease, now: number) => lease.short === true && now - lease.grantedAt <= SHORT_MS;
+/** A short run's machine check of one reading: free memory, and a load under 5/3 of the limit; no good-reading streak. */
+export const shortPasses = (reading: { memFreePct: number; load1: number }, memFreeMinPct: number, loadMax: number) => reading.memFreePct >= memFreeMinPct && reading.load1 < loadMax * 5 / 3;
 export interface GateReadings { memFreePct: number; load1: number; at: number }
 export interface GateState {
   latest: (GateReadings & { passed: boolean }) | null;
@@ -192,6 +204,8 @@ export interface AuditEvent extends PlacementEvidence {
   placement?: "local" | "remote"; placeReason?: PlaceReason; preferHost?: string; avoidable?: true; useId?: string; retryOf?: string;
   /** Optional per-use metadata on a place event. */
   localReason?: string; commandName?: string;
+  /** `place` only: the declared estimate, and whether the run started as a short one. */
+  estMs?: number; short?: true;
   /** Whether this place event has per-use completion tracking. */
   timed?: true;
   outcome?: string;
@@ -264,6 +278,8 @@ export interface PlacementSummary {
     outcomes: Record<string, number>;
   };
   time?: PlacementTime;
+  /** Short runs, and those of them that lasted longer than `SHORT_MS`; only from the `placement` report. */
+  short?: { runs: number; overran: number };
   /** Carried inputs in the window (`slots-run --input`); present once any `input` event exists. */
   inputTransport?: InputTransportSummary;
   /** Only with a project filter: every count above is that project's; `unknown` is what has no recorded project, in the same window. */
@@ -583,5 +599,7 @@ export type EngineOutput = UseOutcome | { kind: "queued"; position: number } | R
 export const DISK_RECLAIM_RESULTS = ["ok", "nothing", "skipped-df", "failed"] as const;
 export type DiskReclaimResult = (typeof DISK_RECLAIM_RESULTS)[number];
 /** `hostNames`: display names of other machines (for notices); an id without a name shows as its id. */
-export interface Context { now: number; settings: Settings; hostNames?: Record<string, string | null>; away?: { samples: Record<string, number>; clock: () => number } }
+export interface Context { now: number; settings: Settings; hostNames?: Record<string, string | null>; away?: { samples: Record<string, number>; clock: () => number };
+  /** The away reading for a `request` or `acquire`: only short starts read it, so ordinary grants wait for a tick. */
+  shortAway?: Context["away"] }
 export interface Transition { state: State; effects: Effect[]; result: Result<EngineOutput> }

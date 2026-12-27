@@ -381,7 +381,8 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   }
   async function transition(input: Input, manualSample = false, verified = new Set<string>(), pending: Extract<Effect, { type: "notify" }>[] = [], away?: Record<string, number>) {
     if (input.type === "threadEnded") titles.delete(input.threadId);
-    const { routed, change } = await routedApply(input, routed => apply(state, input, { now: runtime.now(), settings: manualSample ? { ...routed, grantMode: "manual" } : routed, hostNames: hostNames(), ...(away ? { away: { samples: away, clock: runtime.monotonic } } : {}) }));
+    const shortAway = Object.fromEntries([...presence].flatMap(([hostId, reading]) => reading.away ? [[hostId, reading.at]] : []));
+    const { routed, change } = await routedApply(input, routed => apply(state, input, { now: runtime.now(), settings: manualSample ? { ...routed, grantMode: "manual" } : routed, hostNames: hostNames(), ...(away ? { away: { samples: away, clock: runtime.monotonic } } : {}), shortAway: { samples: shortAway, clock: runtime.monotonic } }));
     const signature = routeSignature();
     if (!change.result.ok) return change.result;
     const serialized = JSON.stringify(change.state);
@@ -820,7 +821,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     await initialize(); settings = await getSettings();
     const { requestId, hostId } = raw as { requestId?: string; hostId?: string };
     const host = hostId === localHostId ? settings : hostId !== undefined && Object.hasOwn(settings.hosts, hostId) ? settings.hosts[hostId] : undefined;
-    return { ok: true, data: { ...(requestId === undefined ? {} : waitStatus(state, requestId)), ...(host ? { heartbeatIntervalMs: host.heartbeatIntervalMs } : {}) } };
+    return { ok: true, data: { ...(requestId === undefined ? {} : waitStatus(state, requestId, settings)), ...(host ? { heartbeatIntervalMs: host.heartbeatIntervalMs } : {}) } };
   });
   const invoke: Invoke = async (method, raw, defaultHost = false, client, signal, caller) => {
     if (method === "waitStatus") return waitView(raw);
@@ -1007,7 +1008,8 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
         const now = runtime.now(), events = await store.read(now, p.summary ? ["place", "place-end"] : ["place", "place-end", "input"]);
         const since = p.since ?? now - DAY, until = p.until ?? now + 1;
         const { unknownProject, ...time } = placementTime(events, state.leases, since, until, now, p.projectId);
-        const summary = placementSummary(events, since, until, voidedRuns(events), p.projectId);
+        const live = new Set(state.leases.flatMap(l => [l.id, ...(l.uses ?? []).map(u => u.id)]));
+        const summary = placementSummary(events, since, until, voidedRuns(events), p.projectId, { ids: live, now });
         if (summary.project && unknownProject) Object.assign(summary.project.unknown, unknownProject);
         if (p.summary) return { ok: true, data: placementBrief(summary, time, localHostId) };
         const carried = inputTransportSummary(events, since, until, inputRecords, p.projectId, now);

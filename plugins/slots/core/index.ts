@@ -2,7 +2,7 @@ import { dockerHealthReasons } from "../docker-health.js";
 import { duration as minutes } from "../lib/duration.js";
 import { updateWatch } from "./watch.js";
 import {
-  DEFAULT_SETTINGS, OBSERVER_EVENTS, POOLS, THIS_MAC, INPUT_REFUSALS, INPUT_PRESENT_CODES, type InputRecord, type InputRefusal, type InputTransportSummary, placeReasonText, voidedRuns, acceptedLocalReason, isAvoidablePlace, visiblePlaceEvent,
+  DEFAULT_SETTINGS, OBSERVER_EVENTS, POOLS, SHORT_MS, isShortRequest, runsShort, shortPasses, THIS_MAC, INPUT_REFUSALS, INPUT_PRESENT_CODES, type InputRecord, type InputRefusal, type InputTransportSummary, placeReasonText, voidedRuns, acceptedLocalReason, isAvoidablePlace, visiblePlaceEvent,
   type AuditEvent, type AuditType, type Context, type Effect, type EngineOutput, type NotificationMessage,
   type HostState, type DeviceInfo, type ObserverEvent, type ObserverVia, type GateState, type HostSettings, type PoolName, type Input, type Lease, type LogParams,
   type Priority, type Result, type Settings, type SlotsError, type State, type PlaceReason, type PlacementSummary, type Use, type ClockRecord, CLOCK_RESULTS, STEP_STATES,
@@ -59,8 +59,11 @@ export function observerRecipient(settings: HostSettings, event: ObserverEvent):
 }
 const priority = (value: unknown): value is Priority => value === "urgent" || value === "high" || value === "normal";
 const rank = { urgent: 0, high: 1, normal: 2 };
-const sorted = (state: State) => state.requests.map((request, index) => ({ request, index }))
-  .sort((a, b) => rank[a.request.priority] - rank[b.request.priority] ||
+const isShort = (request: { pool: PoolName; estMs: number }, settings: Settings, hostId: string) =>
+  isShortRequest(request, settingsFor(settings, hostId).capacities.heavy);
+/** Queue order: urgent, then short runs, then the rest; inside each group priority, then age. Short by the run's own machine, or by `hostId`. */
+const sorted = (state: State, settings: Settings, hostId?: string) => state.requests.map((request, index) => ({ request, index, group: request.priority === "urgent" ? 0 : isShort(request, settings, hostId ?? request.hostId) ? 1 : 2 }))
+  .sort((a, b) => a.group - b.group || rank[a.request.priority] - rank[b.request.priority] ||
     a.request.createdAt - b.request.createdAt || a.index - b.index).map(x => x.request);
 const emptyGate = (): GateState => ({ latest: null, streak: 0, awayStreak: 0, lastCountedAt: null });
 const modelHost = (hostId: string, device: string | undefined, settings: Settings): string | undefined =>
@@ -161,6 +164,15 @@ export function gateOpen(gate: GateState, settings: HostSettings, away = false):
 export const AWAY_SAMPLE_MS = 5_000;
 /** Another machine's probe reading counts this long; with none newer the machine works as before presence probing (no check, no extra). */
 export const REMOTE_READING_MS = 60_000;
+/** This Mac's reading must be this fresh for a short start; its idle sampling step is 60 s. */
+const SHORT_READING_MS = 120_000;
+/** The machine check of a short start: `shortPasses` of a recent reading, under the limit in force. */
+function shortGateOpen(gate: GateState, settings: HostSettings, now: number, away: boolean): boolean {
+  const r = gate.latest, remote = settings.gated === false;
+  // Another machine with no reading for a minute has no check, as for long runs; this Mac needs one.
+  if (!r || now - r.at > (remote ? REMOTE_READING_MS : SHORT_READING_MS)) return remote;
+  return shortPasses(r, settings.memFreeMinPct, away ? settings.loadMaxAway ?? settings.loadMax : settings.loadMax);
+}
 /** The local model runs on the GPU, so its pool checks only free (shared) memory in the latest reading. */
 export function poolGateOpen(gate: GateState, settings: HostSettings, pool: PoolName, manual = false, now = 0, away = false): boolean {
   if (pool === "service") return true; // a light server: capacity is its only limit
@@ -169,8 +181,9 @@ export function poolGateOpen(gate: GateState, settings: HostSettings, pool: Pool
   return passes(gate, settings, away) && (manual || gateOpen(gate, settings, away));
 }
 /** The machine check of grant() for one candidate, from stored readings only: why it holds the request, or null. A registered device has none. */
-function machineCheck(gate: GateState, settings: Settings, request: { pool: PoolName; targetOriginHostId?: string }, hostId: string, device: string | undefined, manual: boolean, now: number, away: boolean): "stale" | "closed" | null {
+function machineCheck(gate: GateState, settings: Settings, request: { pool: PoolName; targetOriginHostId?: string }, hostId: string, device: string | undefined, manual: boolean, now: number, away: boolean, short = false): "stale" | "closed" | null {
   if (request.targetOriginHostId && hostId !== settings.primaryHostId && (!gate.latest || now - gate.latest.at > REMOTE_READING_MS)) return "stale";
+  if (short) return shortGateOpen(gate, settingsFor(settings, hostId), now, away) ? null : "closed";
   // This Mac's readings say nothing about another device.
   return device === undefined && !poolGateOpen(gate, settingsFor(settings, hostId), request.pool, manual, now, away) ? "closed" : null;
 }
@@ -188,7 +201,7 @@ export function logSince(state: State, filter: LogParams = {}): AuditEvent[] {
 }
 export { voidedRuns };
 /** With `projectId`, counts only that project's runs and reports the runs with no recorded project as `project.unknown.runs`; replaced attempts are still found across the whole log. */
-export function placementSummary(events: AuditEvent[], since: number, until: number, voided: ReadonlySet<string>, projectId?: string): PlacementSummary {
+export function placementSummary(events: AuditEvent[], since: number, until: number, voided: ReadonlySet<string>, projectId?: string, live?: { ids: ReadonlySet<string>; now: number }): PlacementSummary {
   const summary: PlacementSummary = { since, until, total: 0, avoidable: 0, hosts: {}, avoidableByHost: {}, localReasonByHost: Object.create(null), reasons: {}, byHost: {}, avoidableByThread: [], outsidePaths: [] };
   if (projectId !== undefined) summary.project = { id: projectId, unknown: { runs: 0, slotMs: 0, unmeasuredStarts: 0 } };
   const threads = new Map<string, PlacementSummary["avoidableByThread"][number]>();
@@ -203,6 +216,11 @@ export function placementSummary(events: AuditEvent[], since: number, until: num
     const key = id(e);
     return e.type === "place-end" && key && e.outcome ? [[key, e.outcome] as const] : [];
   }));
+  const endedAt = new Map(events.flatMap(e => {
+    const key = id(e);
+    return e.type === "place-end" && key ? [[key, e.at] as const] : [];
+  }));
+  if (live) summary.short = { runs: 0, overran: 0 };
   const increment = (counts: Record<string, number>, key: string) => {
     counts[key] = (counts[key] ?? 0) + 1;
   };
@@ -217,6 +235,11 @@ export function placementSummary(events: AuditEvent[], since: number, until: num
     prefers.add(e.preferHost ?? "");
     increment(diagnostics.shadow, e.placementShadow ?? "unknown");
     const runId = id(e);
+    if (live && e.short) {
+      summary.short!.runs++;
+      const end = runId ? endedAt.get(runId) ?? (live.ids.has(runId) ? Math.min(until, live.now) : undefined) : undefined;
+      if (end !== undefined && end - e.at > SHORT_MS) summary.short!.overran++;
+    }
     increment(diagnostics.outcomes, (runId ? ends.get(runId) : undefined) ?? "unknown");
     if (e.localReasonStatus || e.placeReason === "flag") {
       increment(diagnostics.localReasonStatus, e.localReasonStatus ?? (e.localReason ? "accepted" : "unknown"));
@@ -286,7 +309,7 @@ const FIX: Partial<Record<PlaceReason, string>> = {
 };
 export function statusSnapshot(state: State, ctx: Context, hostId?: string | string[]): StatusSnapshot {
   const hosts = hostId === undefined ? [...new Set([...Object.keys(state.hosts), ...Object.keys(ctx.settings.hosts)])].sort() : [hostId].flat();
-  const queue = sorted(state);
+  const queue = sorted(state, ctx.settings);
   return structuredClone({
     at: ctx.now,
     // local-model splits per device: this Mac, registered devices, then unregistered ones still in use.
@@ -314,12 +337,12 @@ export function statusSnapshot(state: State, ctx: Context, hostId?: string | str
 }
 
 /** One request's lease, or its queued record and place among the requests of its host, pool and device; empty once it is gone. */
-export function waitStatus(state: State, requestId: string): Omit<WaitStatus, "heartbeatIntervalMs"> {
+export function waitStatus(state: State, requestId: string, settings: Settings): Omit<WaitStatus, "heartbeatIntervalMs"> {
   const lease = state.leases.find(l => l.requestId === requestId);
   if (lease) return { lease: structuredClone(lease) };
   const request = state.requests.find(r => r.id === requestId);
   if (!request) return {};
-  return { request: structuredClone(request), position: sorted(state).filter(r => same(r, request.hostId, request.pool, group(request))).findIndex(r => r.id === requestId) + 1 };
+  return { request: structuredClone(request), position: sorted(state, settings).filter(r => same(r, request.hostId, request.pool, group(request))).findIndex(r => r.id === requestId) + 1 };
 }
 
 /** Whether Slots would grant a new local-model lease on exactly this device now. Never persists or notifies: callers use only the result. */
@@ -368,7 +391,7 @@ function storedWaits(state: State, ctx: Context, request: State["requests"][numb
   // This Mac's check holds a model request only when no registered device has a free slot for it.
   const devices = request.pool === "local-model" ? modelCandidates(state, request) : [undefined];
   if (devices.includes(undefined) && devices.every(device => device === undefined || !freeModelSlot(state, hostId, device, ctx.settings))) {
-    const check = machineCheck(host?.gate ?? emptyGate(), ctx.settings, request, hostId, undefined, false, ctx.now, away);
+    const check = machineCheck(host?.gate ?? emptyGate(), ctx.settings, request, hostId, undefined, false, ctx.now, away, isShort(request, ctx.settings, hostId));
     if (check) facts.push(check === "stale" ? "waiting for a fresh machine check" : "machine check closed");
   }
   return facts.join(" / ") || null;
@@ -398,7 +421,7 @@ export function mineStatus(state: State, ctx: Context, threadId: string, options
     ...place(l), state: "leased", requestId: l.requestId, leaseId: l.id, owner: l.ownerThreadId === threadId, holder: l.holderThreadId === threadId,
     expiresAt: l.expiresAt, ...(l.graceUntil == null ? {} : { graceUntil: l.graceUntil }), ...uses(l.uses),
   }));
-  const queue = sorted(state);
+  const queue = sorted(state, ctx.settings);
   const queued = queue.filter(r => mine([r.threadId], r.uses)).map((r): MineItem => {
     const ahead = queue.filter(x => same(x, r.hostId, r.pool, group(r)));
     const away = options.away?.(r.hostId) ?? false;
@@ -498,7 +521,10 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
   const extra = new Set<string>();
   /** Set by a scoped tick: only these machines may take a grant in this pass. */
   let scope: Set<string> | undefined;
-  const freshAway = (hostId: string) => ctx.away !== undefined && Object.hasOwn(ctx.away.samples, hostId) && ctx.away.clock() - ctx.away.samples[hostId] <= AWAY_SAMPLE_MS;
+  const fresh = (away: Context["away"], hostId: string) => away !== undefined && Object.hasOwn(away.samples, hostId) && away.clock() - away.samples[hostId] <= AWAY_SAMPLE_MS;
+  const freshAway = (hostId: string) => fresh(ctx.away, hostId);
+  /** The away reading a short run is judged by: the tick's, or the latest cached one. */
+  const freshShortAway = (hostId: string) => freshAway(hostId) || fresh(ctx.shortAway, hostId);
   /** Free heavy slots on the preferred host now, by the same checks as grant(); 0 when it could not take the job. */
   const room = (needs: string[] = []) => {
     if (preferBlock(needs) !== null) return 0;
@@ -515,7 +541,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       : lease.hostId === prefer || room(needs) > 0 ? "preferred-candidate"
       : "preferred-unavailable";
     const threadId = use?.threadId ?? lease.holderThreadId;
-    const event = audit("place", { ...fields(lease), threadId, timed: true, placementShadow, placement: lease.placement, placeReason: reason, ...(prefer ? { preferHost: prefer } : {}), ...(spare ? { avoidable: true as const, job: (use?.job ?? lease.job).slice(0, 200), preferFree: spare } : {}),
+    const event = audit("place", { ...fields(lease), threadId, timed: true, estMs: use?.estMs ?? lease.estMs, ...(runsShort(lease, ctx.now) ? { short: true as const } : {}), placementShadow, placement: lease.placement, placeReason: reason, ...(prefer ? { preferHost: prefer } : {}), ...(spare ? { avoidable: true as const, job: (use?.job ?? lease.job).slice(0, 200), preferFree: spare } : {}),
       ...(projectId ? { projectId } : {}),
       ...(use ? { useId: use.id, ...(use.retryOf ? { retryOf: use.retryOf } : {}) } : {}),
       ...(use?.localReason ? { localReason: use.localReason } : {}),
@@ -552,40 +578,68 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
     clockAudit(hostId, hold.threadId, hold.useId, { result: "unconfirmed", token: hold.token, detail },
       `New heavy work skips \`${hostId}\` until a \`slots-run --check-docker-clock\` run closes token \`${hold.token}\` in its VM. If that VM is gone, check by hand, then \`bb slots clock release --host ${hostId} --reason "…"\`.`);
   };
-  const grant = (requestId: string, manual: boolean): Result<Lease> | { ok: false; error: SlotsError; reason: DenyReason } => {
+  /** What keeps a request off one candidate besides its capacity and machine check, or null. */
+  const held = (request: State["requests"][number], hostId: string, device: string | undefined): [DenyReason, SlotsError["code"], string] | null => {
+    const { pool } = request;
+    if (request.targetOriginHostId && pool === "heavy" && diskHeld(state.hosts[hostId])) return ["capacity", "capacity", "Disk space low on host"];
+    if (request.targetOriginHostId && !targetAvailable(hostId)) return ["capacity", "capacity", "Selected host is unavailable"];
+    if (pool === "heavy" && state.leases.some(lease => same(lease, hostId, pool, device) &&
+      ownedOrHeld(lease, request.threadId) && (request.targetOriginHostId || optedIn(lease)))) return ["capacity", "capacity", "Thread already has a heavy slot on this host"];
+    if (scope && !scope.has(hostId)) return ["gate_closed", "gate-closed", "Waiting for the machine check of that machine"];
+    const machine = pool === "local-model" ? modelHost(hostId, device, ctx.settings) : hostId;
+    if (pool === "heavy" && blockedDevice(state, hostId, ctx.settings)) return ["capacity", "capacity", "Local model queued on this machine"];
+    if (pool === "local-model" && machine && heavyDrain(state, machine, ctx.settings)) return ["heavy_drain", "capacity", "Waiting for heavy jobs to finish"];
+    if (pool === "heavy" && dockerHeld(state.hosts[hostId])) return ["capacity", "capacity", "Docker health hold"];
+    if (pool === "heavy" && diskHeld(state.hosts[hostId])) return ["capacity", "capacity", "Disk space low on host"];
+    if (pool === "heavy" && clockHeld(state.hosts[hostId], request, hostId)) return ["capacity", "capacity", "Docker clock check in progress"];
+    return null;
+  };
+  /** Whether a queued heavy run could take a slot of `hostId` but for the machine check. */
+  const couldTake = (request: State["requests"][number], hostId: string) => request.pool === "heavy" &&
+    settingsFor(ctx.settings, request.hostId).grantMode === "auto" && candidates(request).some(c => c.hostId === hostId && !held(request, hostId, c.device)) &&
+    state.leases.filter(l => same(l, hostId, "heavy", undefined)).length < capacityFor(state, hostId, "heavy", ctx.settings, undefined, ctx.now, freshShortAway(hostId));
+  /** An urgent long run queued ahead of this one, waiting only for the machine check: a short run does not jump it. */
+  const urgentAhead = (request: State["requests"][number], hostId: string) => {
+    const queue = sorted(state, ctx.settings);
+    return queue.slice(0, queue.findIndex(r => r.id === request.id)).some(r => r.priority === "urgent" && !isShort(r, ctx.settings, hostId) && couldTake(r, hostId));
+  };
+  /** The queue ranks a run by its own machine, a slot goes by the rank on the machine that has it: the two differ only between machines with and without the short rule. */
+  const outranked = (request: State["requests"][number], hostId: string) => {
+    const here = sorted(state, ctx.settings, hostId), queue = sorted(state, ctx.settings);
+    const shortsFull = () => state.leases.filter(l => same(l, hostId, "heavy", undefined) && runsShort(l, ctx.now)).length >= capacityFor(state, hostId, "heavy", ctx.settings, undefined, ctx.now, freshShortAway(hostId)) - 1;
+    return here.slice(0, here.indexOf(request)).some(r => queue.indexOf(r) > queue.indexOf(request) && couldTake(r, hostId) && !(isShort(r, ctx.settings, hostId) && shortsFull()));
+  };
+  /** `shortOnly` is the arrival attempt of a short run: it starts without the pause or not at all. */
+  const grant = (requestId: string, manual: boolean, shortOnly = false): Result<Lease> | { ok: false; error: SlotsError; reason: DenyReason } => {
     const request = state.requests.find(r => r.id === requestId);
     if (!request) return { ok: false, error: { code: "not-found", message: "Request not found" } };
     const { pool } = request;
     let failure: SlotsError | null = null, why: DenyReason = "capacity";
     const deny = (reason: DenyReason, code: SlotsError["code"], message: string, readings?: SlotsError["readings"]) => { failure = { code, message, ...(readings ? { readings } : {}) }; why = reason; };
-    let hostId = request.hostId, device: string | undefined, index = 0, aboveBase = false;
+    let hostId = request.hostId, device: string | undefined, index = 0, aboveBase = false, skipped = false;
     // An unpinned local-model request takes the first free registered device, then this Mac; a spilled heavy one its own host, then other machines.
     const options = candidates(request);
     if (!options.length) deny("capacity", "capacity", "No connected machine lists the required tools");
     for ({ hostId, device } of options) {
-      if (request.targetOriginHostId && pool === "heavy" && diskHeld(state.hosts[hostId])) { deny("capacity", "capacity", "Disk space low on host"); continue; }
-      if (request.targetOriginHostId && !targetAvailable(hostId)) {
-        deny("capacity", "capacity", "Selected host is unavailable");
-        continue;
-      }
-      if (pool === "heavy" && state.leases.some(lease => same(lease, hostId, pool, device) &&
-        ownedOrHeld(lease, request.threadId) && (request.targetOriginHostId || optedIn(lease)))) {
-        deny("capacity", "capacity", "Thread already has a heavy slot on this host");
-        continue;
-      }
-      if (scope && !scope.has(hostId)) { deny("gate_closed", "gate-closed", "Waiting for the machine check of that machine"); continue; }
-      const machine = pool === "local-model" ? modelHost(hostId, device, ctx.settings) : hostId;
-      if (pool === "heavy" && blockedDevice(state, hostId, ctx.settings)) { deny("capacity", "capacity", "Local model queued on this machine"); continue; }
-      if (pool === "local-model" && machine && heavyDrain(state, machine, ctx.settings)) { deny("heavy_drain", "capacity", "Waiting for heavy jobs to finish"); continue; }
-      if (pool === "heavy" && dockerHeld(state.hosts[hostId])) { deny("capacity", "capacity", "Docker health hold"); continue; }
-      if (pool === "heavy" && diskHeld(state.hosts[hostId])) { deny("capacity", "capacity", "Disk space low on host"); continue; }
-      if (pool === "heavy" && clockHeld(state.hosts[hostId], request, hostId)) { deny("capacity", "capacity", "Docker clock check in progress"); continue; }
+      const hold = held(request, hostId, device);
+      if (hold) { deny(...hold); continue; }
+      if (!manual && pool === "heavy" && outranked(request, hostId)) { deny("capacity", "capacity", "Waiting behind a run ranked first on this machine"); continue; }
       const gate = host(hostId).gate;
-      const check = machineCheck(gate, ctx.settings, request, hostId, device, manual, ctx.now, freshAway(hostId));
+      const capacity = capacityFor(state, hostId, pool, ctx.settings, device, ctx.now);
+      // The short rule: not with a manual grant, nor while a local model lowers the capacity.
+      const short = !manual && isShort(request, ctx.settings, hostId) && capacity >= settingsFor(ctx.settings, hostId).capacities.heavy;
+      // A short start skips the pause between grants, unless that would jump an urgent long run.
+      const skip = short && !urgentAhead(request, hostId);
+      if (shortOnly && !skip) { deny("gate_closed", "gate-closed", "Waiting for a scheduling pass"); continue; }
+      const check = machineCheck(gate, ctx.settings, request, hostId, device, manual, ctx.now, skip ? freshShortAway(hostId) : freshAway(hostId), skip);
       if (check === "stale") { deny("gate_closed", "gate-closed", "Selected host is waiting for a fresh machine check"); continue; }
       if (check === "closed") { deny("gate_closed", "gate-closed", "Host gate is closed", gate.latest ?? undefined); continue; }
-      const capacity = capacityFor(state, hostId, pool, ctx.settings, device, ctx.now);
       const leases = state.leases.filter(l => same(l, hostId, pool, device));
+      // Short runs leave one slot to the others.
+      if (short && leases.filter(l => runsShort(l, ctx.now)).length >= capacityFor(state, hostId, pool, ctx.settings, device, ctx.now, freshShortAway(hostId)) - 1) {
+        deny("capacity", "capacity", "Short runs hold all but one slot"); continue;
+      }
+      skipped = skip;
       index = 0;
       while (leases.some(l => l.slotIndex === index)) index++;
       if (leases.length < capacity && index < capacity) { failure = null; break; }
@@ -601,7 +655,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
     const lease: Lease = { id: `lease-${state.nextId++}`, requestId, hostId, pool, slotIndex: index,
       ownerThreadId: request.threadId, holderThreadId: request.threadId, job: request.job, estMs: request.estMs,
       grantedAt: ctx.now, lastHeartbeatAt: ctx.now, expiresAt: 0, warnedAt: null,
-      uses: request.uses ?? [], autoRelease: request.autoRelease ?? false, graceUntil: request.graceUntil ?? null, ...(device === undefined ? {} : { device }), ...(hostId === originHostId ? {} : { homeHostId: originHostId }), ...(request.targetOriginHostId ? { explicitHost: true } : {}), ...(aboveBase ? { away: true } : {}) };
+      uses: request.uses ?? [], autoRelease: request.autoRelease ?? false, graceUntil: request.graceUntil ?? null, ...(device === undefined ? {} : { device }), ...(hostId === originHostId ? {} : { homeHostId: originHostId }), ...(request.targetOriginHostId ? { explicitHost: true } : {}), ...(aboveBase ? { away: true } : {}), ...(isShort(request, ctx.settings, hostId) ? { short: true } : {}) };
     refresh(lease);
     // Per run: the preferred host first, then the use's own local reason, then an auto run kept local by another run of the request, then why the preferred host was not taken.
     const auto = request.place === "auto" || !!request.spill;
@@ -613,7 +667,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
     state.leases.push(lease);
     if (pool === "heavy" || pool === "service") host(hostId).lastDockerLeaseGrant = state.nextId;
     state.requests = state.requests.filter(r => r.id !== requestId);
-    if (device === undefined && pool !== "service" && !gateless(hostId)) reset(hostId); // a grant on another device or machine leaves this Mac's streak alone
+    if (device === undefined && pool !== "service" && !skipped && !gateless(hostId)) reset(hostId); // a grant on another device or machine, or a short start, leaves this Mac's streak alone
     audit("grant", { ...fields(lease), manual, ...(lease.placement ? { placement: lease.placement, placeReason: lease.placeReason, ...(prefer ? { preferHost: prefer } : {}) } : {}) });
     // A plain request is a run of its own, and so is each use that joined it; an acquire lease whose waiters all detached has no run yet (its waiter's return is the run).
     if (pool === "heavy") for (const use of [...(lease.autoRelease ? [] : [undefined]), ...(lease.uses ?? [])]) recordPlace(lease, use?.placeReason ?? lease.placeReason!, request.needs, use, use ? use.projectId : request.projectId);
@@ -623,8 +677,13 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
     observer(hostId, "grant", message, lease.holderThreadId);
     return { ok: true, data: lease };
   };
+  /** A new short run does not wait for a scheduling pass: the queued short runs are tried at once, in order. */
+  const arrive = (request: State["requests"][number]) => {
+    const short = (r: State["requests"][number]) => isShort(r, ctx.settings, r.hostId) && settingsFor(ctx.settings, r.hostId).grantMode === "auto";
+    if (short(request)) for (const queued of sorted(state, ctx.settings).filter(short)) grant(queued.id, false, true);
+  };
   const schedule = () => {
-    for (const request of sorted(state).sort((a, b) => Number(a.pool === "heavy") - Number(b.pool === "heavy"))) {
+    for (const request of sorted(state, ctx.settings).sort((a, b) => Number(a.pool === "heavy") - Number(b.pool === "heavy"))) {
       if (settingsFor(ctx.settings, request.hostId).grantMode === "auto") grant(request.id, false);
     }
   };
@@ -733,6 +792,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       state.requests.push(request);
       audit("request", { hostId: request.hostId, pool: request.pool, threadId: request.threadId, requestId: request.id });
       if (request.pool !== "heavy" || gateless(request.hostId)) schedule();
+      else arrive(request);
       const granted = state.leases.find(l => l.requestId === request.id);
       data = granted ? { kind: "leased", lease: granted } : { kind: "queued", request }; break;
     }
@@ -782,7 +842,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       });
       const booking = lease ?? request!;
       const why = input.pool === "heavy" && place === "local" ? input.why ?? "direct" : undefined;
-      const use: Use = { id: `use-${state.nextId++}`, threadId: input.threadId, startedAt: ctx.now,
+      const use: Use = { id: `use-${state.nextId++}`, threadId: input.threadId, startedAt: ctx.now, estMs: input.estMs,
         expiresAt: ctx.now + settingsFor(ctx.settings, requestedHost).heartbeatIntervalMs, ...(target ? { job: input.job } : {}), ...(why ? { why } : {}), ...(input.pool === "heavy" && input.retryOf ? { retryOf: input.retryOf } : {}),
         ...(input.projectId ? { projectId: input.projectId } : {}),
         ...(input.localReason ? { localReason: input.localReason } : {}),
@@ -791,8 +851,9 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
         ...(input.gitRootLookup ? { gitRootLookup: input.gitRootLookup } : {}),
         ...(input.localReasonStatus ? { localReasonStatus: input.localReasonStatus } : {}) };
       (booking.uses ??= []).push(use); booking.graceUntil = null;
-      if (!lease && (booking.pool !== "heavy" || request!.place === "auto" || request!.spill || gateless(booking.hostId))) {
-        schedule();
+      if (!lease) {
+        if (booking.pool !== "heavy" || request!.place === "auto" || request!.spill || gateless(booking.hostId)) schedule();
+        else arrive(request!);
         const granted = state.leases.find(l => l.requestId === booking.id);
         if (granted) { data = { kind: "leased", lease: granted, useId: use.id }; break; }
       }
@@ -823,7 +884,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
           else if (lease) free(lease, "release", "last use completed", input.threadId);
           else release(input.threadId, target.id, "last use completed");
         }
-        if (input.type === "detach") data = { kind: "queued", position: sorted(state).filter(r => same(r, target.hostId, target.pool, group(target))).findIndex(r => r.id === target.id) + 1 };
+        if (input.type === "detach") data = { kind: "queued", position: sorted(state, ctx.settings).filter(r => same(r, target.hostId, target.pool, group(target))).findIndex(r => r.id === target.id) + 1 };
       }
       break;
     }

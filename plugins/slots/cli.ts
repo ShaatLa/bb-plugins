@@ -10,7 +10,7 @@ import type { OrphanReport } from "./orphans.js";
 import type { WindowResult } from "./window-check.js";
 import { summarizeCpu, type CpuRecord, type CpuSummary } from "./cpu-series.js";
 import type { CpuView, ExplainReport, LocalModelReadiness, PlacementBrief, PlacementSummary, Result, SettingsFormView, SettingView, ObserverView, RpcMethods, RequestOutcome, UseOutcome, StatusView, GateOutcome, HostSettings, Lease, AuditEvent, ReleaseOutcome, SlotRequest, MineItem, MineStatus, WaitStatus, PoolSnapshot } from "./contract.js";
-import { dockerHostLine, LOCAL_OVERRIDE_REASONS, openSlots, overText, presenceText, SETUP_STEPS, isSetupError, WRAPPER_REASONS } from "./contract.js";
+import { dockerHostLine, isShortRequest, LOCAL_OVERRIDE_REASONS, openSlots, overText, presenceText, runsShort, SETUP_STEPS, isSetupError, WRAPPER_REASONS } from "./contract.js";
 import { plural } from "./lib/plural.js";
 import { duration } from "./lib/duration.js";
 import { parseSince } from "./runtime.js";
@@ -50,7 +50,7 @@ function loadLines(view: StatusView, { hostId, presence }: PoolSnapshot) {
   if (!settings || !latest || (settings.gated === false && view.at - latest.at > REMOTE_READING_MS)) return [];
   // While away, a fresh away check judges load by the away limit and every other check by the normal one.
   const { loadMax, memFreeMinPct } = settings, awayMax = presence?.away ? settings.loadMaxAway ?? loadMax : loadMax;
-  const load = (label: string, limit: number) => latest.load1 >= limit ? [`  ${label}: load ${latest.load1} (must be below ${limit})`] : [];
+  const load = (label: string, limit: number) => latest.load1 >= limit ? [`  ${label}: load ${Math.round(latest.load1 * 100) / 100} (must be below ${limit})`] : [];
   return [
     ...(latest.memFreePct < memFreeMinPct ? [`  New heavy runs closed: memory free ${latest.memFreePct}% (minimum ${memFreeMinPct}%)`] : []),
     ...(awayMax === loadMax ? load("New heavy runs closed", loadMax) : [...load("Normal load check fails", loadMax), ...load("Away load check fails", awayMax)]),
@@ -97,11 +97,12 @@ export function cpuEndpoint(value: string): number | undefined {
 }
 const cpuSummaryLine = (h: CpuHostSummary) => `${h.hostId}${h.local ? " (this Mac)" : ""} · ${h.records} records · ${h.valid} valid${h.validShare === null ? "" : ` (${(h.validShare * 100).toFixed(2)}%)`} · flags: ${Object.entries(h.flags).map(([flag, n]) => `${flag} ${n}`).join(", ") || "none"}${h.skipped ? ` · ${h.skipped} stored lines unreadable` : ""}`;
 const line = (text: string) => text.replace(/\s+/g, " ").slice(0, 200);
-const leaseLine = (lease: Lease) => `${lease.id} ${lease.pool}${lease.device ? ` ${lease.device}` : ""} #${lease.slotIndex} · ${lease.holderThreadId} · ${line(lease.job)} · expires ${new Date(lease.expiresAt).toISOString()}${lease.placement ? ` · ${lease.placement}: ${lease.placeReason}` : ""}`;
+const leaseLine = (lease: Lease, now?: number) => `${lease.id} ${lease.pool}${lease.device ? ` ${lease.device}` : ""} #${lease.slotIndex}${now !== undefined && runsShort(lease, now) ? " short" : ""} · ${lease.holderThreadId} · ${line(lease.job)} · expires ${new Date(lease.expiresAt).toISOString()}${lease.placement ? ` · ${lease.placement}: ${lease.placeReason}` : ""}`;
 /** e.g. `heavy 24h · This Mac 27 (79%) · M1 7 (21%) · reasons: held-lease 8, preferred 7 · avoidable 14` */
 export const placementLine = (summary: PlacementSummary, name: (hostId: string) => string, label = "heavy 24h") => summary.total === 0 ? `${label} · no heavy runs` : [label,
   ...Object.entries(summary.hosts).sort((a, b) => b[1] - a[1]).map(([host, n]) => `${name(host)} ${n} (${Math.round(n / summary.total * 100)}%)`),
-  `reasons: ${Object.entries(summary.reasons).sort((a, b) => b[1]! - a[1]!).map(([reason, n]) => `${reason} ${n}`).join(", ")}`, `avoidable ${summary.avoidable}`].join(" · ");
+  `reasons: ${Object.entries(summary.reasons).sort((a, b) => b[1]! - a[1]!).map(([reason, n]) => `${reason} ${n}`).join(", ")}`, `avoidable ${summary.avoidable}`,
+  ...(summary.short ? [`short ${summary.short.runs} (${summary.short.overran} overran)`] : [])].join(" · ");
 const iso = (at: number) => new Date(at).toISOString();
 const slotMinutes = (ms: number) => (ms / 60_000).toFixed(2);
 export function explainLines(report: ExplainReport): string[] {
@@ -153,16 +154,17 @@ function humanOutput(method: string, data: unknown): string {
     }
     case "status": {
       const view = data as StatusView;
+      const shortHeld = (leases: Lease[]) => leases.filter(l => runsShort(l, view.at)).length;
       return [...(view.settingsWarnings ?? []).map(message => `Warning: ${message}`), ...view.pools.flatMap(p => [
-        `${p.pool}${p.hostId !== view.localHostId ? ` · ${view.leaseHosts?.[p.hostId]?.name ?? p.hostId}` : ""}${p.pool === "local-model" ? ` · ${p.device ?? "this Mac"}` : ""} · ${p.leases.length}/${plural(openSlots(p), "slot")} held · ${p.queue.length} queued`,
+        `${p.pool}${p.hostId !== view.localHostId ? ` · ${view.leaseHosts?.[p.hostId]?.name ?? p.hostId}` : ""}${p.pool === "local-model" ? ` · ${p.device ?? "this Mac"}` : ""} · ${p.leases.length}/${plural(openSlots(p), "slot")} held${shortHeld(p.leases) ? ` · ${shortHeld(p.leases)} short` : ""} · ${p.queue.length} queued`,
         ...(p.mode ? [`  ${p.mode.reason === "model-queued" ? "No new heavy jobs: local model queued" : p.mode.reason === "model-running" ? `Local model running · with model ${p.mode.withModel} · high ${p.mode.high}` : `Model hold over · heavy back to ${p.mode.high}`}`] : []),
         ...(p.presence ? [`  ${presenceText(p.presence, p.capacity)}`] : []),
         ...(overText(p) ? [`  ${overText(p)}`] : []),
         ...(p.pool === "heavy" ? loadLines(view, p) : []),
         ...(p.pool === "heavy" ? dockerLines(view, p.hostId) : []),
         ...(p.pool === "heavy" ? diskLines(view, p.hostId) : []),
-        ...p.leases.map(l => `  ${leaseLine(l)} · ${line(view.titles[l.holderThreadId] ?? l.holderThreadId)}${(l.uses ?? []).map(u => view.mirrorWaits?.[u.id] === undefined ? "" : ` · ${u.id} waiting for the mirror since ${new Date(view.mirrorWaits[u.id]).toISOString()}`).join("")}`),
-        ...p.queue.map(r => `  queued ${r.id}${p.pool === "local-model" && r.device === undefined ? " (any device)" : ""} · ${r.priority} · ${line(view.titles[r.threadId] ?? r.threadId)} · ${line(r.job)}${r.blocked ? ` · ${r.blocked}` : ""}`),
+        ...p.leases.map(l => `  ${leaseLine(l, view.at)} · ${line(view.titles[l.holderThreadId] ?? l.holderThreadId)}${(l.uses ?? []).map(u => view.mirrorWaits?.[u.id] === undefined ? "" : ` · ${u.id} waiting for the mirror since ${new Date(view.mirrorWaits[u.id]).toISOString()}`).join("")}`),
+        ...p.queue.map(r => `  queued ${r.id}${isShortRequest(r, view.hostSettings[r.hostId]?.capacities.heavy ?? 0) ? " short" : ""}${p.pool === "local-model" && r.device === undefined ? " (any device)" : ""} · ${r.priority} · ${line(view.titles[r.threadId] ?? r.threadId)} · ${line(r.job)}${r.blocked ? ` · ${r.blocked}` : ""}`),
       ]), ...(view.orphans ? orphanLines(view.orphans) : []), ...(view.placementDay ? [placementLine(view.placementDay, host => host === view.localHostId ? "This Mac" : view.leaseHosts?.[host]?.name ?? host)] : []), ...inputStagingLines(view)].join("\n");
     }
     case "statusMine": {

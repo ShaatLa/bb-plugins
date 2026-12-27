@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-slots",
-  "version": "0.55.5",
+  "version": "0.56.0",
   "type": "module",
   "license": "MIT",
   "engines": {

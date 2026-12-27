@@ -7,7 +7,7 @@ import { LoadingSkeleton, Skeleton } from "./components/ui/skeleton";
 import { plural } from "./lib/plural";
 import { cn } from "./lib/utils";
 import type { AuditEvent, Lease, PlaceReason, PlacementSummary, PoolSnapshot, StatusView } from "./contract";
-import { DEFAULT_SETTINGS, dockerHostLine, openSlots, overText, presenceText, voidedRuns } from "./contract";
+import { DEFAULT_SETTINGS, dockerHostLine, isShortRequest, openSlots, overText, presenceText, runsShort, shortPasses, voidedRuns } from "./contract";
 import { SlotsSettings } from "./settings";
 import { useStatus } from "./use-status";
 
@@ -22,6 +22,13 @@ function ThreadLink({ id, titles }: { id: string; titles: StatusView["titles"] }
 const empty = "text-sm text-muted-foreground";
 const badge = "rounded border px-1.5 py-0.5 text-xs font-medium";
 const warning = "text-amber-700 dark:text-amber-400";
+/** Short runs share the green of long ones; stripes and the badge tell them apart. */
+const kindClass = { long: "border-emerald-600 bg-emerald-600", short: "border-emerald-600 bg-emerald-50 text-emerald-600 dark:bg-emerald-950" };
+const shortBadge = "border-emerald-600 text-emerald-600";
+const stripes = { backgroundImage: "repeating-linear-gradient(135deg, currentColor 0 3px, transparent 3px 5px)" };
+function Square({ kind }: { kind: keyof typeof kindClass }) {
+  return <span aria-hidden data-kind={kind} style={kind === "short" ? stripes : undefined} className={cn("mr-1.5 inline-block size-2.5 rounded-[3px] border", kindClass[kind])} />;
+}
 const poolName = (pool: string) => pool === "heavy" ? "Heavy jobs" : pool === "service" ? "Servers" : "Local model";
 /** Card title; local-model names its device once another device is registered. */
 const poolTitle = (pool: PoolSnapshot, split: boolean, view?: StatusView) => (pool.pool !== "local-model" ? poolName(pool.pool) : pool.device ? `Local model · ${pool.device}` : split ? "Local model · this Mac" : "Local model") +
@@ -192,7 +199,10 @@ function StatusContent({ view, now }: { view: StatusView; now: number }) {
       <Tile label="Heavy slots" value={!counted.length ? "—" : heavyCapacity === 0 && !heavyUsed ? "No slots configured" : `${heavyUsed} of ${heavyCapacity} in use`}>
         <p>{heavyWaiting} waiting</p>
         {heavyOver && <p>{heavyOver}</p>}
-        {perMachine.length > 1 && <ul className="space-y-0.5 tabular-nums">{perMachine.map(pool => <li key={pool.hostId}>{`${machine(view, pool.hostId)} · ${pool.leases.length}/${openSlots(pool)} in use`}</li>)}</ul>}
+        {perMachine.length > 1 && <ul className="space-y-0.5 tabular-nums">{perMachine.map(pool => {
+          const short = pool.leases.filter(lease => runsShort(lease, now)).length;
+          return <li key={pool.hostId}>{`${machine(view, pool.hostId)} · ${pool.leases.length}/${openSlots(pool)} in use`}{short > 0 && <> · <Square kind="short" />{short} short</>}</li>;
+        })}</ul>}
       </Tile>
       <Tile label="Local model" value={localValue}>{local?.leases.length ? local.leases.map(lease => `${view.titles[lease.holderThreadId] || "thread"}${lease.device ? ` · ${lease.device}` : ""}`).join(", ") : "No active jobs"}</Tile>
       {servers && <Tile label="Servers summary" heading="Servers" className="col-span-2 md:col-span-1" value={`${servers.leases.length} of ${servers.capacity} in use`}>
@@ -211,17 +221,27 @@ function StatusContent({ view, now }: { view: StatusView; now: number }) {
       <div className="grid gap-3">{active.pools.map(pool => {
       const idle = !pool.leases.length && !pool.queue.length && pool.mode?.admitting !== false;
       const slots = openSlots(pool), over = overText(pool);
+      const held = pool.leases.length, short = pool.leases.filter(lease => runsShort(lease, now)).length;
+      const head = pool.queue[0], shortHead = head && isShortRequest(head, view.hostSettings[pool.hostId]?.capacities.heavy ?? 0);
+      const reading = view.gates[pool.hostId]?.latest, checks = view.hostSettings[pool.hostId];
+      const shortBlocked = !!reading && !!checks && !shortPasses(reading, checks.memFreeMinPct, checks.loadMax);
+      // Short runs leave one slot to the others, unless a local model lowered the capacity below the usual one.
+      const shortCapped = !!checks && pool.capacity >= checks.capacities.heavy && short >= slots - 1;
       const free = slots === 0 ? "No slots configured" : slots === 1 ? "Slot free" : `All ${plural(slots, "slot")} free`;
       return <Card role="region" aria-label={poolTitle(pool, locals.length > 1, view)} key={`${pool.hostId}/${pool.pool}/${pool.device ?? ""}`} className="min-w-0 space-y-2 px-4 py-3 sm:px-5">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <h3 className="text-sm font-medium">{deviceHost(pool) ? `Local model · ${pool.device}` : poolName(pool.pool)}</h3>
-        <div role="img" aria-label={`${pool.leases.length} of ${plural(slots, "slot")} in use`} className="flex flex-wrap gap-1.5">{Array.from({ length: Math.max(slots, pool.leases.length) }, (_, index) => <span data-held={index < pool.leases.length} key={index} className={cn("h-2.5 w-6 rounded-sm border", index < pool.leases.length ? "border-emerald-600 bg-emerald-600" : "border-border bg-muted")} />)}</div>
-        <span className={cn(empty, "ml-auto")}>{idle ? free : `${pool.leases.length} of ${slots} in use`}</span>
+        <div role="img" aria-label={`${held} of ${plural(slots, "slot")} in use${short ? `, ${short} short` : ""}`} className="flex flex-wrap gap-1.5">{Array.from({ length: Math.max(slots, held) }, (_, index) => {
+          const kind = index < held - short ? "long" : index < held ? "short" : undefined;
+          return <span data-held={index < held} data-kind={kind} key={index} style={kind === "short" ? stripes : undefined} className={cn("h-2.5 w-6 rounded-sm border", kind ? kindClass[kind] : "border-border bg-muted")} />;
+        })}</div>
+        <span className={cn(empty, "ml-auto flex flex-wrap gap-x-3 gap-y-1")}><span>{idle ? free : `${held} of ${slots} in use`}</span>{short > 0 && <>
+          {held > short && <span><Square kind="long" />{held - short} long</span>}<span><Square kind="short" />{short} short</span></>}</span>
       </div>
       {pool.presence && <p className="text-xs text-muted-foreground">{presenceText(pool.presence, pool.capacity)}</p>}
       {over && <p className="text-xs text-muted-foreground">{over}</p>}
       {pool.pool === "heavy" && dockerHostLine(view, pool.hostId) && <p className="text-xs text-muted-foreground">{dockerHostLine(view, pool.hostId)}</p>}
-      {pool.mode && <p className="text-xs text-muted-foreground">{pool.mode.reason === "model-queued" ? "No new heavy jobs: local model queued" : pool.mode.reason === "model-running" ? `Local model running · ${pool.leases.length} of ${pool.capacity} (normally ${pool.mode.high})` : `Local model running over ${view.modelHoldMinutes ?? 60} min: back to ${plural(pool.mode.high, "heavy job")}`}</p>}
+      {pool.mode && <p className="text-xs text-muted-foreground">{pool.mode.reason === "model-queued" ? "No new heavy jobs: local model queued" : pool.mode.reason === "model-running" ? `Local model running · ${held} of ${pool.capacity} (normally ${pool.mode.high})` : `Local model running over ${view.modelHoldMinutes ?? 60} min: back to ${plural(pool.mode.high, "heavy job")}`}</p>}
       {pool.leases.length > 0 && <ul className="divide-y divide-border border-t border-border">{pool.leases.map(lease => {
         const elapsed = Math.max(0, now - lease.grantedAt), over = elapsed > lease.estMs;
         const heartbeatInterval = (view.hostSettings[lease.homeHostId ?? lease.hostId] ?? DEFAULT_SETTINGS).heartbeatIntervalMs;
@@ -234,7 +254,7 @@ function StatusContent({ view, now }: { view: StatusView; now: number }) {
         const reasons = whyHere(lease, view, now);
         return <li key={lease.id} className="space-y-1 py-2 last:pb-0 text-sm">
           <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
-            <div className="min-w-0 flex-1 basis-64 font-medium"><ThreadLink id={lease.holderThreadId} titles={view.titles} /></div>
+            <div className="flex min-w-0 flex-1 basis-64 items-center font-medium">{pool.pool === "heavy" && <Square kind={runsShort(lease, now) ? "short" : "long"} />}<ThreadLink id={lease.holderThreadId} titles={view.titles} />{runsShort(lease, now) && <span className={cn(badge, "ml-2 shrink-0", shortBadge)}>short</span>}</div>
             <div className="flex max-w-full items-center gap-2">
               <div role="progressbar" aria-label={`${lease.job} elapsed`} aria-valuemin={0} aria-valuemax={lease.estMs} aria-valuenow={Math.min(elapsed, lease.estMs)} aria-valuetext={`${duration(elapsed)} of ${duration(lease.estMs)}${over ? ", over estimate" : ""}, ${renewalText}${warned ? ", expiry warning sent" : ""}`} className="h-1.5 w-12 shrink-0 overflow-hidden rounded-full bg-muted"><div className={cn("h-full", over ? "bg-amber-500" : "bg-foreground/60")} style={{ width: `${Math.min(100, elapsed / lease.estMs * 100)}%` }} /></div>
               <p className="text-xs text-muted-foreground tabular-nums">{duration(elapsed)} of {duration(lease.estMs)} · {over && <span className={warning}>{duration(elapsed - lease.estMs)} over estimate · </span>}<span className={cn(renewalLate && warning)}>{renewalText}{warned && " · expiry warning sent"}</span></p>
@@ -255,10 +275,10 @@ function StatusContent({ view, now }: { view: StatusView; now: number }) {
       })}</ul>}
       {pool.queue.length > 0 && <div className="space-y-2 border-t border-border pt-2">
           <h4 className="text-sm font-medium">Waiting · {pool.queue.length}</h4>
-          {!pool.queue[0].blocked && <p className="text-xs text-muted-foreground">{pool.mode?.reason === "model-queued" ? `Next — local model queued on ${hostName(pool.hostId)}` : view.hostSettings[pool.hostId]?.grantMode === "manual" ? "Waiting for the manager to start it" : !pool.device && pool.pool !== "service" && !gateOpen(view, pool.hostId) ? "Next — waiting for the machine check" : "Next — waiting for a free slot"}</p>}
+          {!pool.queue[0].blocked && <p className="text-xs text-muted-foreground">{pool.mode?.reason === "model-queued" ? `Next — local model queued on ${hostName(pool.hostId)}` : view.hostSettings[pool.hostId]?.grantMode === "manual" ? "Waiting for the manager to start it" : shortHead ? `Next — a short run, ${shortCapped ? "waiting: short runs hold all but one slot" : `waiting for ${shortBlocked ? "the machine check" : "a free slot"}`}` : !pool.device && pool.pool !== "service" && !gateOpen(view, pool.hostId) ? "Next — waiting for the machine check" : "Next — waiting for a free slot"}</p>}
           {pool.pool === "heavy" && pool.hostId === view.localHostId && spare.map(host => <p key={host.hostId} className="text-xs text-muted-foreground">{hostName(host.hostId)} has {plural(host.free, "free heavy slot")}, but the jobs waiting here can only run on this Mac.</p>)}
           <ol aria-label={`${poolTitle(pool, locals.length > 1, view)} queue`} className="divide-y divide-border">{pool.queue.map((request, index) => <li key={request.id} className="space-y-1 py-2 first:pt-0 last:pb-0 text-sm">
-            <div className="flex flex-wrap items-baseline gap-2"><span className="text-xs text-muted-foreground">#{index + 1}</span><ThreadLink id={request.threadId} titles={view.titles} />{locals.length > 1 && pool.pool === "local-model" && !request.device && <span className={cn(badge, "text-muted-foreground")}>any device</span>}{request.priority !== "normal" && <span className={cn(badge, request.priority === "urgent" ? "border-destructive/30 text-destructive" : "border-amber-500/30 " + warning)}>{request.priority}</span>}</div>
+            <div className="flex flex-wrap items-baseline gap-2"><span className="text-xs text-muted-foreground">#{index + 1}</span><ThreadLink id={request.threadId} titles={view.titles} />{isShortRequest(request, view.hostSettings[pool.hostId]?.capacities.heavy ?? 0) && <span className={cn(badge, shortBadge)}>short</span>}{locals.length > 1 && pool.pool === "local-model" && !request.device && <span className={cn(badge, "text-muted-foreground")}>any device</span>}{request.priority !== "normal" && <span className={cn(badge, request.priority === "urgent" ? "border-destructive/30 text-destructive" : "border-amber-500/30 " + warning)}>{request.priority}</span>}</div>
             <p className="break-words">{request.job}</p><p className="text-xs text-muted-foreground tabular-nums">Estimate {duration(request.estMs)} · waiting {duration(now - request.createdAt)}</p>{request.blocked && <p className={cn("text-xs break-words", warning)}>{request.blocked}</p>}
           </li>)}</ol>
       </div>}

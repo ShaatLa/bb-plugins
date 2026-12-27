@@ -47,7 +47,7 @@ async function setup(dir?: string, machine = { cores: 18, totalMemory: 64 * 1024
   }
   async function view() { const result = await invoke("status", {}); if (!result.ok) throw new Error(result.error.message); return result.data as StatusView; }
   async function request(threadId = "a") {
-    return await invoke("request", { threadId, hostId: "local", pool: "heavy", job: "tests", estMs: 60000 }) as Result<RequestOutcome>;
+    return await invoke("request", { threadId, hostId: "local", pool: "heavy", job: "tests", estMs: 600_000 }) as Result<RequestOutcome>;
   }
   async function grant(threadId = "a") {
     await request(threadId); await invoke("gate", { threadId, hostId: "local" }); now += 15000; await invoke("gate", { threadId, hostId: "local" });
@@ -219,8 +219,8 @@ it("resolves titles outside the queue in parallel, shares cache entries, expires
 });
 it("renders short human CLI output while preserving JSON envelopes", async () => {
   const h = await setup();
-  const request = await h.harness.behavior.runCli(["request", "--pool", "heavy", "--job", "full suite", "--est", "5m"], { threadId: "a" });
-  expect(request.stdout).toContain("Queued req-"); expect(request.stdout).toContain("estimate 5m");
+  const request = await h.harness.behavior.runCli(["request", "--pool", "heavy", "--job", "full suite", "--est", "10m"], { threadId: "a" });
+  expect(request.stdout).toContain("Queued req-"); expect(request.stdout).toContain("estimate 10m");
   const gate = await h.harness.behavior.runCli(["gate"], { threadId: "a" });
   expect(gate.stdout).toBe("PASS memory free 75.0% (min 20%) · load 1.0 (max 18) · streak 1/2 · sampled 12:00:00.000Z");
   await h.grant();
@@ -1111,11 +1111,11 @@ it("acquires two explicit heavy targets from one thread and reports the target o
   await h.configure({ remoteHosts: "host_example=2", gateSamples: 1 });
   await h.samplerPass(async () => (await h.view()).gates.host_example?.latest?.passed === true);
   const cli = (host: string, job: string, extra: string[] = []) => h.harness.behavior.runCli(
-    ["acquire", "--direct", "--pool", "heavy", "--job", job, "--est", "1m", "--target-host", host, ...extra], { threadId: "a" },
+    ["acquire", "--direct", "--pool", "heavy", "--job", job, "--est", "10m", "--target-host", host, ...extra], { threadId: "a" },
   );
   expect((await cli("host_example", "conflict", ["--anywhere"])).exitCode).not.toBe(0);
   expect((await cli("host_unknown", "invalid")).exitCode).not.toBe(0);
-  const rpc = (params: Record<string, unknown>) => h.invoke("acquire", { hostId: "local", threadId: "a", pool: "heavy", job: "rpc", estMs: 60000, ...params });
+  const rpc = (params: Record<string, unknown>) => h.invoke("acquire", { hostId: "local", threadId: "a", pool: "heavy", job: "rpc", estMs: 600_000, ...params });
   expect(await rpc({ targetHostId: "host_unknown" })).toMatchObject({ ok: false, error: { code: "invalid-input", message: expect.stringContaining("configured") } });
   expect(await rpc({ targetHostId: "host_example", place: "project" })).toMatchObject({ ok: false, error: { code: "invalid-input" } });
   expect(await rpc({ targetHostId: "local", pool: "service" })).toMatchObject({ ok: false, error: { code: "invalid-input" } });
@@ -1411,6 +1411,23 @@ it("probes presence on the sampler tick and grants one extra heavy slot only whi
   const backStatus = (await h.harness.behavior.runCli(["status"])).stdout;
   expect(backStatus).toContain("2/1 slot held");
   expect(backStatus).toContain("Over the limit: the extra jobs started while you were away and will finish on their own");
+});
+it("judges the short cap by the cached away reading when a release frees a slot", async () => {
+  const h = await setup();
+  await h.configure({ heavyCapacity: 4, heavyCapacityAway: 5, gateSamples: 1 });
+  const run = (threadId: string, estMs: number) => h.invoke("request", { threadId, hostId: "local", pool: "heavy", job: "tests", estMs });
+  const held = async () => (await h.view()).pools[0].leases.map(lease => lease.ownerThreadId);
+  const add = (id: string) => h.threads.set(id, makeThreadResponse({ id, title: `Title ${id}`, environmentId: "env" }));
+  for (const id of ["c", "d", "fourth"]) add(id);
+  for (const id of ["a", "b", "c"]) await run(id, 180_000);
+  const long = await h.grant("d");
+  h.presence.mockResolvedValue({ idleSeconds: 700, displayAsleep: false, media: [], memFreePct: 75, load1: 1, cores: 8 });
+  h.advance(15000);
+  await h.samplerPass(async () => (await h.view()).pools[0].presence?.away === true);
+  await run("fourth", 180_000);
+  expect(await held()).not.toContain("fourth");
+  expect(await h.invoke("release", { threadId: "d", leaseId: long.id })).toMatchObject({ ok: true });
+  expect(await held()).toContain("fourth");
 });
 it("renews an active holder's expired lease before an away probe's tick can free it", async () => {
   const h = await setup(); await h.configure({ heavyCapacity: 1, heavyCapacityAway: 2, gateSamples: 1 });
@@ -3860,4 +3877,13 @@ describe("waiting calls and quiet polls", () => {
     await t.pass();
     expect(asked()).toEqual([]);
   });
+});
+it("starts a short run on arrival and reports it in placement, counting it overran while it still runs", async () => {
+  const h = await setup();
+  await h.invoke("gate", { threadId: "a", hostId: "local" });
+  const acquired = await h.invoke("acquire", { threadId: "a", hostId: "local", pool: "heavy", job: "type check", estMs: 120_000 });
+  expect(acquired).toMatchObject({ ok: true, data: { kind: "leased", lease: { short: true } } });
+  expect(await h.invoke("placement", {})).toMatchObject({ ok: true, data: { short: { runs: 1, overran: 0 } } });
+  h.advance(300_001);
+  expect(await h.invoke("placement", {})).toMatchObject({ ok: true, data: { short: { runs: 1, overran: 1 } } });
 });

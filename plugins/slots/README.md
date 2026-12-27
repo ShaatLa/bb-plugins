@@ -145,7 +145,8 @@ so it checks only free memory in the latest reading (no CPU load, no streak) and
 is granted at request time when that passes. When the last use of a
 `local-model` lease is done, the lease stays with its thread for 90 s; an
 `acquire` from that thread takes it back without a gate check, otherwise it is
-released quietly as `unclaimed`. Heavy leases free at the last `done`.
+released quietly as `unclaimed`. Heavy leases free at the last `done`. Short
+heavy runs skip the streak (see Short runs go first below).
 
 **Other machines.** The `remoteHosts` setting lists other bb machines by host id
 with their heavy capacity: `bb slots config set remoteHosts host_example=4`
@@ -915,6 +916,17 @@ A machine whose disk is nearly full makes runs fail (no space left, unpacking an
 Configure `deviceHosts` as `device=host_id` entries to link registered model devices to machines. Unmapped devices do not affect heavy capacity. Set `heavyCapacityWithModel` for this Mac and `remoteHostsWithModel` (`host_id=capacity`) for other machines; unset entries follow their ordinary heavy capacity. `bb slots capacity --host <host> --with-model 2` changes one machine's with-model capacity.
 
 A queued model blocks new heavy grants on candidate machines while their device slot is free and existing heavy work drains. Once the model starts, heavy work is capped at the with-model capacity. After `modelHoldMinutes` (default 60) from grant, heavy capacity returns to its ordinary value even if the model is still running. Existing leases are never revoked.
+
+### Short runs go first
+
+A heavy run whose estimate (`--est`) is 5 minutes or less is **short**. It takes one of the machine's ordinary heavy slots, so no more runs go at once than before.
+
+- *Queue order.* `urgent` requests first, then short ones, then the rest; inside each group priority, then age. So a freed slot goes to a waiting short run before a long one that waited longer, a `high` long run included. The machine that has the slot decides what is short: on one with a single heavy slot a run from another machine does not go first for being short.
+- *One slot stays for long runs.* Short runs together hold at most capacity − 1 slots of a machine (the capacity in force, the extra away slot included); a further short run waits. With no short run waiting, long runs take every slot. A machine with one heavy slot or none has no short rule.
+- *Start.* A new short request starts at once. It needs no good-reading streak and does not reset it, and its load limit is 5/3 of the limit in force (limit 18 gives 30). Free memory must be at least `memFreeMinPct`. This Mac needs a reading from the last 120 s; another machine with no reading for a minute has no check, as for long runs. Disk, Docker and clock holds and a queued local model stop it like any heavy run.
+- *No shortcut.* While a running local model lowers a machine's heavy capacity, a short run there starts by the ordinary check and has no cap; it still goes first in the queue. The same ordinary check applies while an `urgent` long run queued ahead waits only for the machine check, and to a manual grant, which also ignores the cap. With `grantMode` `manual` nothing is granted automatically.
+- *Underestimates.* A lease counts as short for 5 minutes from its grant, then as long: it no longer counts toward the cap. An understated estimate jumps the queue and delays the others until then, so give the true one.
+- *What shows it.* The lease has `short: true`. `bb slots status` marks short leases and queued requests `short` and adds `N short` to the pool line. The page stripes their slots, counts `N long · N short` and badges them. Each `place` event records the declared estimate (`estMs`) and `short`; `bb slots placement` adds `short N (M overran)`, where an overrun run lasted longer than 5 minutes.
 
 ### Servers: the `service` pool
 

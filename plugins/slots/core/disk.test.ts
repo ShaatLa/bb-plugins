@@ -17,8 +17,8 @@ function setup(over: Partial<Settings> = {}, hostNames?: Context["hostNames"]) {
   /** One probe of a machine: memory and load fine unless told, disk as given (undefined: the field is absent). */
   const probe = (hostId: string, disk?: number | null, load1 = 1, at = now) => send({ type: "gateSample", hostId, memFreePct: 50, load1, at, ...(disk === undefined ? {} : { diskFreeBytes: disk }) });
   const next = (ms = 15_000) => { now += ms; };
-  const pinned = (threadId: string, target = "r") => send({ type: "acquire", threadId, hostId: "h", targetHostId: target, pool: "heavy", job: "suite", estMs: minute });
-  const auto = (threadId: string) => send({ type: "acquire", threadId, hostId: "h", pool: "heavy", job: "suite", estMs: minute, place: "auto" });
+  const pinned = (threadId: string, target = "r") => send({ type: "acquire", threadId, hostId: "h", targetHostId: target, pool: "heavy", job: "suite", estMs: 10 * minute });
+  const auto = (threadId: string) => send({ type: "acquire", threadId, hostId: "h", pool: "heavy", job: "suite", estMs: 10 * minute, place: "auto" });
   const holders = () => state.leases.map(l => [l.hostId, l.holderThreadId]);
   const titles = (t: Transition) => t.effects.flatMap(e => e.type === "notify" ? [e.title] : []);
   return { send, probe, next, pinned, auto, holders, titles, settings, get state() { return state; }, get now() { return now; }, set now(n: number) { now = n; } };
@@ -49,9 +49,9 @@ describe("disk hold", () => {
     const h = setup();
     h.probe("h", 5 * GB); h.next(); h.probe("h", 5 * GB); h.next(); h.probe("h", 5 * GB);
     expect(h.state.hosts.h.diskHold).toBeDefined();
-    expect(h.send({ type: "request", threadId: "heavy", hostId: "h", pool: "heavy", job: "x", estMs: minute }).result).toMatchObject({ ok: true, data: { kind: "queued" } });
-    expect(h.send({ type: "request", threadId: "model", hostId: "h", pool: "local-model", job: "x", estMs: minute }).result).toMatchObject({ ok: true, data: { kind: "leased" } });
-    expect(h.send({ type: "request", threadId: "server", hostId: "h", pool: "service", job: "x", estMs: minute }).result).toMatchObject({ ok: true, data: { kind: "leased" } });
+    expect(h.send({ type: "request", threadId: "heavy", hostId: "h", pool: "heavy", job: "x", estMs: 10 * minute }).result).toMatchObject({ ok: true, data: { kind: "queued" } });
+    expect(h.send({ type: "request", threadId: "model", hostId: "h", pool: "local-model", job: "x", estMs: 10 * minute }).result).toMatchObject({ ok: true, data: { kind: "leased" } });
+    expect(h.send({ type: "request", threadId: "server", hostId: "h", pool: "service", job: "x", estMs: 10 * minute }).result).toMatchObject({ ok: true, data: { kind: "leased" } });
     expect(h.state.requests.map(r => r.threadId)).toEqual(["heavy"]);
     // two good readings lift it, and the queued request is granted
     h.next(); h.probe("h", 40 * GB); expect(h.state.requests).toHaveLength(1);

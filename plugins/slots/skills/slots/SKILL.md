@@ -117,6 +117,14 @@ also force local placement. Use raw `acquire` for interactive holds.
 above `maxEstimateMinutes` (default 12 h) are refused; the lease of a longer job
 stays alive through heartbeats, so give the realistic estimate.
 
+A heavy run with `--est` of 5m or less is short: it takes the next free heavy slot
+before longer runs (only `urgent` requests go ahead), without waiting for the good
+machine checks, while free memory is enough and the load is under 5/3 of the
+machine's limit. Short runs together hold at most all slots but one, so a further
+one waits. After 5 minutes a run counts as long. An understated estimate jumps the
+queue and delays others, so give the true one. `status` marks short leases and
+requests `short`, and `placement` counts short runs and how many overran.
+
 Use `--pool local-model` for LLM inference. That pool checks only free memory,
 not CPU load, and is granted on the next reading. After its last use is done the
 lease stays with the thread for 90 s, so the next turn's acquire gets it back at

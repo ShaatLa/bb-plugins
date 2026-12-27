@@ -19,8 +19,8 @@ const fixture: StatusView = {
         ownerThreadId: "owner", holderThreadId: "holder", job: "Run end-to-end suite", estMs: 120_000,
         grantedAt: at - 60_000, expiresAt: at + 60_000, lastHeartbeatAt: at, warnedAt: null }],
       queue: [
-        { id: "request-2", hostId: "laptop", pool: "heavy", threadId: "urgent", job: "Browser tests", estMs: 180_000, priority: "urgent", createdAt: at - 30_000 },
-        { id: "request-3", hostId: "laptop", pool: "heavy", threadId: "normal", job: "Build package", estMs: 60_000, priority: "normal", createdAt: at - 90_000 },
+        { id: "request-2", hostId: "laptop", pool: "heavy", threadId: "urgent", job: "Browser tests", estMs: 600_000, priority: "urgent", createdAt: at - 30_000 },
+        { id: "request-3", hostId: "laptop", pool: "heavy", threadId: "normal", job: "Build package", estMs: 600_000, priority: "normal", createdAt: at - 90_000 },
       ] },
     { hostId: "laptop", pool: "local-model", capacity: 1, leases: [], queue: [] },
   ],
@@ -63,8 +63,8 @@ test("renders summary, capacity cells, lease progress, queue and SDK thread navi
   expect(slot.inspection.navigateCalls).toContainEqual(expect.objectContaining({ method: "toThread", threadId: "owner" }));
   const queue = within(pool).getByRole("list", { name: "Heavy jobs queue" });
   expect(within(queue).getAllByRole("listitem").map(item => item.textContent)).toEqual([
-    expect.stringContaining("#1Browser testsurgentBrowser testsEstimate 3m · waiting 30s"),
-    expect.stringContaining("#2Build agentBuild packageEstimate 1m · waiting 1m"),
+    expect.stringContaining("#1Browser testsurgentBrowser testsEstimate 10m · waiting 30s"),
+    expect.stringContaining("#2Build agentBuild packageEstimate 10m · waiting 1m"),
   ]);
   expect(slot.getByText("Next — waiting for the machine check")).toBeTruthy();
   expect(slot.container.innerHTML).not.toContain("laptop");
@@ -587,7 +587,7 @@ const switchMachine = async (slot: ReturnType<typeof render>, name: string) => {
 };
 
 test("a remote machine with no fresh reading shows no machine-check reason for queued work", async () => {
-  const queued = { id: "request-r", hostId: "remote", pool: "heavy", threadId: "normal", job: "Build package", estMs: 60_000, priority: "normal", createdAt: at - 90_000 } as const;
+  const queued = { id: "request-r", hostId: "remote", pool: "heavy", threadId: "normal", job: "Build package", estMs: 600_000, priority: "normal", createdAt: at - 90_000 } as const;
   const view = machines(true);
   const data = { ...view, pools: view.pools.map(p => p.hostId === "remote" ? { ...p, queue: [queued] } : p),
     gates: { ...view.gates, remote: { streak: 0, awayStreak: 0, latest: { memFreePct: 1, load1: 99, passed: false, at: view.at - 61_000 }, lastCountedAt: view.at - 61_000 } } } as StatusView;
@@ -725,7 +725,7 @@ test("summary tiles add up every machine that can take work and every model devi
 
 test("an offline machine is not counted in the heavy tile, but its queued request still waits", async () => {
   const view = machines(false, 2);
-  const queued = { id: "request-r", hostId: "remote", pool: "heavy", threadId: "normal", job: "Build package", estMs: 60_000, priority: "normal", createdAt: at - 90_000 } as const;
+  const queued = { id: "request-r", hostId: "remote", pool: "heavy", threadId: "normal", job: "Build package", estMs: 600_000, priority: "normal", createdAt: at - 90_000 } as const;
   const data: StatusView = { ...view, pools: view.pools.map(p => p.hostId === "remote" ? { ...p, queue: [queued] } : p) };
   const slot = render(() => ({ ok: true, data }));
   await slot.findByRole("button", { name: "Build box · offline" });
@@ -792,4 +792,49 @@ test("shows the service pool as Servers with its port, and its queue never waits
   expect(pool.textContent).toContain("Port 41002");
   expect(pool.textContent).toContain("Next — waiting for a free slot");
   expect(slot.getByRole("region", { name: "Heavy slots" }).textContent).toContain("1 of 4 in use");
+});
+
+test("tells short slots from long ones by pattern, badges short runs and names a waiting one", async () => {
+  const [heavy, ...others] = fixture.pools;
+  const lease = (n: number, extra: Record<string, unknown> = {}) => ({ ...heavy!.leases[0]!, id: `lease-${n}`, slotIndex: n, grantedAt: at - 60_000, ...extra });
+  const queued = { id: "request-9", hostId: "laptop", pool: "heavy", threadId: "normal", job: "Lint", estMs: 180_000, priority: "normal", createdAt: at - 20_000 } as const;
+  const leases = [lease(0), lease(1), lease(2, { short: true }), lease(3, { short: true })];
+  const slot = render(() => ({ ok: true, data: { ...fixture, pools: [{ ...heavy!, leases, queue: [queued] }, ...others] } }));
+  const pool = await slot.findByRole("region", { name: "Heavy jobs" });
+  const cells = within(pool).getByRole("img", { name: "4 of 4 slots in use, 2 short" });
+  expect(Array.from(cells.children).map(cell => cell.getAttribute("data-kind"))).toEqual(["long", "long", "short", "short"]);
+  expect((cells.children[2] as HTMLElement).style.backgroundImage).toContain("repeating-linear-gradient");
+  expect((cells.children[0] as HTMLElement).style.backgroundImage).toBe("");
+  expect(pool.textContent).toContain("4 of 4 in use2 long2 short");
+  expect(within(pool).getAllByText("short")).toHaveLength(3); // two lease rows and the queued run
+  expect(pool.textContent).toContain("Next — a short run, waiting for a free slot");
+});
+
+test("names the cap, not a free slot, when short runs hold all but one", async () => {
+  const [heavy, ...others] = fixture.pools;
+  const leases = [0, 1, 2].map(n => ({ ...heavy!.leases[0]!, id: `lease-${n}`, slotIndex: n, grantedAt: at - 60_000, short: true as const }));
+  const queued = { id: "request-9", hostId: "laptop", pool: "heavy", threadId: "normal", job: "Lint", estMs: 180_000, priority: "normal", createdAt: at - 20_000 } as const;
+  const slot = render(() => ({ ok: true, data: { ...fixture, pools: [{ ...heavy!, leases, queue: [queued] }, ...others] } }));
+  const pool = await slot.findByRole("region", { name: "Heavy jobs" });
+  expect(pool.textContent).toContain("3 of 4 in use");
+  expect(pool.textContent).toContain("Next — a short run, waiting: short runs hold all but one slot");
+  expect(pool.textContent).not.toContain("waiting for a free slot");
+});
+
+test("counts a run older than 5 minutes as long and shows no breakdown", async () => {
+  const [heavy, ...others] = fixture.pools;
+  const old = { ...heavy!.leases[0]!, short: true as const, grantedAt: at - 300_001 };
+  const slot = render(() => ({ ok: true, data: { ...fixture, pools: [{ ...heavy!, leases: [old], queue: [] }, ...others] } }));
+  const pool = await slot.findByRole("region", { name: "Heavy jobs" });
+  expect(within(pool).getByRole("img", { name: "1 of 4 slots in use" })).toBeTruthy();
+  expect(pool.textContent).not.toContain("short");
+});
+
+test("counts short runs on each machine's line of the heavy tile", async () => {
+  const view = machines(true, 1);
+  const data = { ...view, pools: view.pools.map(p => p.hostId === "remote" ? { ...p, leases: p.leases.map(l => ({ ...l, short: true as const })) } : p) };
+  const slot = render(() => ({ ok: true, data }));
+  const tile = await slot.findByRole("region", { name: "Heavy slots" });
+  expect(tile.textContent).toContain("Build box · 1/2 in use · 1 short");
+  expect(tile.textContent).not.toContain("This Mac · 1/4 in use · ");
 });
