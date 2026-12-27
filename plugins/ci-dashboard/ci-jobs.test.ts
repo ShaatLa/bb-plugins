@@ -48,6 +48,40 @@ test("backfill respects completed attempts, budget and rate limits", async () =>
   full.enqueue("o/r", [run]); expect((await full.step(signal())).remaining).toBe(0);
 });
 
+test("a repeated enqueue asks for stored attempts in one query and never searches the queue", async () => {
+  for (const count of [500, 1000, 2000]) {
+    const { db, store } = fresh(), prepare = vi.spyOn(db, "prepare");
+    const queries = () => prepare.mock.calls.filter(([sql]) => /^SELECT .*FROM ci_attempts\b/.test(sql)).length;
+    const add = db.prepare("INSERT INTO ci_attempts (repository, run_id, attempt, completed, fetched_at) VALUES ('o/r', ?, 1, 1, 0)");
+    for (let id = 1; id <= count; id += 2) add.run(id);
+    add.run(count + 1); // stored, but not part of the input
+    const runs = Array.from({ length: count }, (_, i) => ({ ...syntheticRun().run, id: i + 1, status: "completed", run_attempt: 1 }));
+    const backfill = createBackfill({ store, request: async () => { throw new Error("offline"); } });
+    prepare.mockClear(); backfill.enqueue("o/r", runs);
+    expect(queries()).toBe(1);
+    const find = vi.spyOn(Array.prototype, "find");
+    try { backfill.enqueue("o/r", runs); expect(find).not.toHaveBeenCalled(); } finally { find.mockRestore(); }
+    expect(queries()).toBe(2);
+    expect((await backfill.step(AbortSignal.abort())).remaining).toBe(count / 2);
+    expect(store.completedAttempts("o/r", runs.map((run) => ({ runId: run.id, attempt: 1 }))).size).toBe(count / 2); // not the stored one outside the input
+  }
+});
+
+test("batch enqueue keeps one item per attempt, skips completed ones and fetches a finished failure first", async () => {
+  const { store } = fresh(), paths: string[] = [];
+  const backfill = createBackfill({ store, request: async (path) => { paths.push(path); return { body: { total_count: 0, jobs: [] }, hasNext: false }; } });
+  const run = (id: number, run_attempt = 1) => ({ ...syntheticRun().run, id, run_attempt, status: "completed", conclusion: "failure", created_at: `2026-10-0${id}T00:00:00Z` });
+  for (const attempt of [1, 3]) store.saveAttempt("o/r", 4, attempt, [], true); // the middle attempt of run 4 is missing
+  store.saveAttempt("o/r", 3, 1, [], false); // stored, but not complete
+  backfill.enqueue("o/r", [run(2), run(1)]); // already queued when the batch arrives
+  const batch = [run(1), run(2), run(3), run(4, 3), run(4, 3)];
+  backfill.enqueue("o/r", batch); backfill.enqueue("o/r", batch);
+  backfill.enqueueFinished("o/r", [run(1)]);
+  expect((await backfill.step(AbortSignal.abort())).remaining).toBe(4);
+  await backfill.step(signal());
+  expect(paths.map((path) => path.match(/runs\/(\d+)\/attempts\/(\d+)/)!.slice(1).join(":"))).toEqual(["1:1", "4:2", "3:1", "2:1"]);
+});
+
 test("runs enqueued later but created later are fetched before an older backlog", async () => {
   const { data, request, store } = setup(); const paths: string[] = [];
   const backfill = createBackfill({ store, request: async (path, init) => { paths.push(path); return request(path, init); }, maxPerStep: 1 });

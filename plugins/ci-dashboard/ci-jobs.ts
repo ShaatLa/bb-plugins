@@ -104,6 +104,12 @@ export function createJobStore(database: ReturnType<BbPluginApi["storage"]["data
     passedAtHead(repository: string, sha: string): string[] { return (database.prepare("SELECT DISTINCT json_extract(data, '$.jobName') AS name FROM ci_jobs WHERE repository = ? AND head_sha = ? AND conclusion = 'success'").all(repository, sha) as { name: string }[]).map((row) => row.name); },
     saveJob(j: JobRecord) { database.prepare("UPDATE ci_jobs SET data = ? WHERE repository = ? AND run_id = ? AND attempt = ? AND job_id = ?").run(slim(j), j.repository, j.runId, j.attempt, j.jobId); },
     hasCompletedAttempt(repository: string, runId: number, attempt: number) { return !!database.prepare("SELECT 1 FROM ci_attempts WHERE repository = ? AND run_id = ? AND attempt = ? AND completed = 1").get(repository, runId, attempt); },
+    /** Which of the named run attempts are stored as completed, as `runId#attempt`; one query for any number of them. */
+    completedAttempts(repository: string, attempts: { runId: number; attempt: number }[]): Set<string> {
+      if (!attempts.length) return new Set();
+      const rows = database.prepare("SELECT run_id, attempt FROM ci_attempts WHERE repository = ? AND completed = 1 AND (run_id, attempt) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?))").all(repository, JSON.stringify(attempts.map((item) => [item.runId, item.attempt]))) as { run_id: number; attempt: number }[];
+      return new Set(rows.map((row) => `${row.run_id}#${row.attempt}`));
+    },
     /** The jobs of the named run attempts only. */
     listAttemptJobs(repository: string, attempts: { runId: number; attempt: number }[]): JobRecord[] { return [...new Map(attempts.map((item) => [`${item.runId}:${item.attempt}`, item])).values()].flatMap(({ runId, attempt }) => attemptJobs(repository, runId, attempt)); },
     listJobs({ repository, since, until }: { repository: string; since: string; until: string }): JobRecord[] { return (database.prepare(`SELECT ${columns} FROM ci_jobs WHERE repository = ? AND created_at >= ? AND created_at <= ? ORDER BY created_at`).all(repository, since, until) as Columns[]).map(toRecord); },
@@ -314,7 +320,8 @@ const commitRow = z.object({ parents: z.array(z.object({ sha: z.string() })) });
 type Summary = { id: number; run_attempt: number; status: string; conclusion: string | null; name: string | null; event: string; head_branch: string | null; head_sha: string; pull_requests: (number | { number: number })[]; created_at: string };
 // maxPerStep bounds one step so the caller's loop (live stall detection) never waits on a full hourly burst.
 export function createBackfill({ store, request, fetchText, fetchArtifact, budgetPerHour = 1500, now = Date.now, maxPerStep = Math.ceil(budgetPerHour / 60) }: { store: ReturnType<typeof createJobStore>; request: GitHubRequest; fetchText?: FetchText; fetchArtifact?: FetchBinary; budgetPerHour?: number; now?: () => number; maxPerStep?: number }) {
-  const queue: { repository: string; run: Run; createdAt: string; /** Just finished: fetched before the history backlog. */ urgent?: boolean }[] = [], queued = new Set<string>(), failed = new Map<string, string>(), retries = new Map<string, { count: number; at: number }>(); let tokens = budgetPerHour, last = now(), pausedUntil: number | null = null;
+  type Item = { repository: string; run: Run; createdAt: string; /** Just finished: fetched before the history backlog. */ urgent?: boolean };
+  const queue: Item[] = [], queued = new Map<string, Item>(), failed = new Map<string, string>(), retries = new Map<string, { count: number; at: number }>(); let tokens = budgetPerHour, last = now(), pausedUntil: number | null = null;
   // Re-scan state: the rules version each repository is fully scanned for, jobs that failed to scan (not retried until restart) and the artifact results.
   const rescanned = new Map<string, string>(), unscannable = new Set<string>(), artifactCache = new Map<string, ZipEvidence>();
   const keyOf = (repository: string, id: number, attempt: number) => `${repository}#${id}#${attempt}`;
@@ -338,10 +345,17 @@ export function createBackfill({ store, request, fetchText, fetchArtifact, budge
   }
   // `urgent` runs (just finished) go before everything else; promoting an already queued attempt keeps a backlog from hiding it.
   function enqueue(repository: string, runs: Summary[], urgent = false) {
+    const unqueued: { r: Summary; runId: number; attempt: number; key: string }[] = [];
     for (const r of [...runs].filter(r => r.status === "completed").sort((a, b) => b.created_at.localeCompare(a.created_at))) for (let attempt = 1; attempt <= r.run_attempt; attempt++) {
-      const key = keyOf(repository, r.id, attempt);
-      if (queued.has(key)) { const item = queue.find(q => keyOf(q.repository, q.run.id, q.run.attempt) === key); if (item && urgent) item.urgent = true; }
-      else if (!failed.has(key) && !store.hasCompletedAttempt(repository, r.id, attempt)) queued.add(key), queue.push({ repository, createdAt: r.created_at, urgent: urgent || undefined, run: { id: r.id, attempt, workflowName: r.name ?? "", event: r.event, headBranch: r.head_branch, headSha: r.head_sha, pullRequests: r.pull_requests.map(p => typeof p === "number" ? p : p.number) } });
+      const key = keyOf(repository, r.id, attempt), item = queued.get(key);
+      if (item) { if (urgent) item.urgent = true; }
+      else if (!failed.has(key)) unqueued.push({ r, runId: r.id, attempt, key });
+    }
+    const stored = store.completedAttempts(repository, unqueued);
+    for (const { r, attempt, key } of unqueued) {
+      if (queued.has(key) || stored.has(`${r.id}#${attempt}`)) continue;
+      const item: Item = { repository, createdAt: r.created_at, urgent: urgent || undefined, run: { id: r.id, attempt, workflowName: r.name ?? "", event: r.event, headBranch: r.head_branch, headSha: r.head_sha, pullRequests: r.pull_requests.map(p => typeof p === "number" ? p : p.number) } };
+      queued.set(key, item); queue.push(item);
     }
     // Newest first across enqueues: a deep-history backlog must not starve runs that just finished.
     queue.sort((a, b) => Number(!!b.urgent) - Number(!!a.urgent) || b.createdAt.localeCompare(a.createdAt));
