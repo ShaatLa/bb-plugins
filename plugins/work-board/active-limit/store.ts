@@ -107,6 +107,7 @@ export function recordAudit(db: Database, entry: AuditEntry): boolean {
 const OVER_LIMIT_PATH = `${OVER_LIMIT_ACTOR}: role assigned above the limit`;
 /** The audit path of a Start now above the limit: the start took the card's slot. */
 export const OVER_LIMIT_START_PATH = `${OVER_LIMIT_ACTOR}: card started above the limit`;
+export const OVER_LIMIT_RESUME_PATH = `${OVER_LIMIT_ACTOR}: card resumed above the limit`;
 /** The cause of an overage episode that such a start opened. */
 export const OVER_LIMIT_START_OVERAGE_CAUSE = "owner_app_start_exception";
 /** How the launch audit words an attempt of a card that already held its slot: it gave the card none, so it is not the slot's origin. */

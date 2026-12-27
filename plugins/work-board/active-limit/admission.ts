@@ -10,7 +10,7 @@ import { dropEpisode, openHandoffs } from "./background-episodes";
 import { asResumed, claimedAhead, forgetReturn, returnedHolders, returnQueue, type Returner, type ReturnQueue, type ReturnKind } from "../pause/returners";
 import { isClosedIn } from "../db/status-sql";
 import { ACTIVE_CARD_LIMIT_CODE, OVER_LIMIT_ACTOR } from "../shared/active-limit";
-import { getLimit, insertReservation, openReservationOf, OVER_LIMIT_OVERAGE_CAUSE, OVER_LIMIT_PATH_HOLDER, OVER_LIMIT_PATH_NO_SLOT, OVER_LIMIT_PATH_UNVERIFIED, OVER_LIMIT_START_OVERAGE_CAUSE, OVER_LIMIT_START_PATH, recordAudit, setOverage, settleAttempt, type Reservation } from "./store";
+import { getLimit, insertReservation, openReservationOf, OVER_LIMIT_OVERAGE_CAUSE, OVER_LIMIT_PATH_HOLDER, OVER_LIMIT_PATH_NO_SLOT, OVER_LIMIT_PATH_UNVERIFIED, OVER_LIMIT_START_OVERAGE_CAUSE, OVER_LIMIT_START_PATH, OVER_LIMIT_RESUME_PATH, recordAudit, setOverage, settleAttempt, type Reservation } from "./store";
 import { livePauseSql } from "../pause/live";
 import { slotRuling, startCap } from "./started";
 import { cardComment } from "../notices/once";
@@ -164,6 +164,20 @@ function recordStartException(db: Database, taskId: string, occupied: number, li
     recordAudit(db, { ...base, path: "manual start", outcome: "overage", occupancy: occupied + 1, cause: `${OVER_LIMIT_START_OVERAGE_CAUSE}: ${holdText(occupied + 1, limit)}; later starts are held, nothing is stopped` });
   }
   cardComment(db, taskId, `Active-card limit exception on ${key}: started above the limit (${before}) by ${OVER_LIMIT_ACTOR}, Start now. New starts wait while no slot is free`, new Date().toISOString());
+}
+
+/** Records a deliberate owner-app resume when the slot is full or cannot be proven free. */
+export function recordResumeException(db: Database, taskId: string, hold: { occupied: number; limit: number; unproven?: true }): void {
+  const { project_id: projectId, key } = cardOf(db, taskId)!;
+  const base = { projectId, taskId, taskKey: key, actor: OVER_LIMIT_ACTOR, limit: hold.limit };
+  const before = holdText(hold.occupied, hold.limit, hold.unproven);
+  const detail = hold.unproven ? `slot availability unverified (${before})` : `above the limit (${before} before this resume)`;
+  recordAudit(db, { ...base, path: OVER_LIMIT_RESUME_PATH, outcome: "admitted", occupancy: hold.occupied + 1, cause: `resumed by the owner-app route (caller unverified): ${detail}` });
+  if (!hold.unproven && hold.occupied === hold.limit && getLimit(db, projectId).overageSince === null) {
+    setOverage(db, projectId, { since: new Date().toISOString(), cause: "owner_app_resume_exception" });
+    recordAudit(db, { ...base, path: "resume", outcome: "overage", occupancy: hold.occupied + 1, cause: `owner_app_resume_exception: ${holdText(hold.occupied + 1, hold.limit)}; later starts are held, nothing is stopped` });
+  }
+  cardComment(db, taskId, `Active-card limit exception on ${key}: resumed ${detail} by ${OVER_LIMIT_ACTOR}, Resume now. New starts wait while no slot is free`, new Date().toISOString());
 }
 
 /**

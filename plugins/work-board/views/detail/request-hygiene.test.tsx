@@ -95,7 +95,7 @@ it("sends Resume and Extend to the pause RPCs as the owner", async () => {
   expect(Number(extended.durationMs)).toBeLessThanOrEqual(2 * 3600000);
   await vi.waitFor(async () => expect((await slot.findByText("Resume now")).hasAttribute("disabled")).toBe(false));
   (await slot.findByText("Resume now")).click();
-  await vi.waitFor(() => expect(calls.find(call => call.method === "resumeTask")?.input).toEqual({ taskId: host.task.id, actor: "owner" }));
+  await vi.waitFor(() => expect(calls.find(call => call.method === "resumeTask")?.input).toEqual({ taskId: host.task.id, actor: "owner", ownerResumeNow: true }));
   await vi.waitFor(async () => expect(((await host.harness.callRpc("listPauses", { taskId: host.task.id })) as { pauses: unknown[] }).pauses).toEqual([]));
   expect(host.store.tasks.listComments(host.task.id).some((c) => /resumed.*owner/i.test(c.body))).toBe(true);
 });

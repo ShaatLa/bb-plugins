@@ -3,7 +3,7 @@ import { workerAttachmentSql } from "../activity/qualification";
 import { assertCardOrdinaryBudget } from "../archive/card-size";
 import { activeLimitHandlers } from "../active-limit";
 import { autoLimitHandlers } from "../active-limit/auto";
-import { diagnosticText, holdText, resumeHold, readFactsIfLimited } from "../active-limit/admission";
+import { diagnosticText, holdText, resumeHold, readFactsIfLimited, recordResumeException } from "../active-limit/admission";
 import { recordAudit } from "../active-limit/store";
 import { activeLeadOf, sessionAvailable, setPlanExemption } from "../plan-exemption/service";
 import { refreshIterationQuestionCopy } from "../plans/iteration-question-copy";
@@ -1231,7 +1231,8 @@ export function registerHandlers(
       wakeReturns(bb, store, task.projectId);
       return { ok: true as const, until: row.until! };
     },
-    resumeTask: async ({ taskId, actor }) => {
+    resumeTask: async ({ taskId, actor, ownerResumeNow }, context?: import("@get-bb/plugin-sdk").ExperimentalPluginRpcHandlerContext) => {
+      if (ownerResumeNow && (actor !== "owner" || context?.experimental_caller?.kind === "plugin")) throw new Error("Resume now above the limit is only available in the owner app");
       const db = bb.storage.database();
       // The host facts and the request belong to the tracker the card is in when they are written: a move during the host read starts over.
       for (let attempt = 1; ; attempt++) {
@@ -1253,7 +1254,7 @@ export function registerHandlers(
           // The request is written first: it is what puts the card in line, from the first time it was asked.
           const inserted = db.prepare<[string, string, string, string]>("INSERT OR IGNORE INTO task_pause_resume_requests(task_id,project_id,actor,requested_at) VALUES (?,?,?,?)").run(taskId, task.projectId, actor, new Date().toISOString()).changes > 0;
           const hold = resumeHold(db, taskId, ending, "resume", host);
-          if (hold) {
+          if (hold && !ownerResumeNow) {
             const diagnostic = `${holdText(hold.occupied, hold.limit, hold.unproven)}; ${hold.unproven ? diagnosticText(hold.blocker) : "the card resumes by itself when a slot frees"}`;
             db.prepare<[string, string]>("UPDATE task_pause_resume_requests SET diagnostic=? WHERE task_id=?").run(diagnostic, taskId);
             if (inserted) recordAudit(db, { projectId: task.projectId, taskId, taskKey: task.key, path: "resume", actor, outcome: "held", occupancy: hold.occupied, limit: hold.limit, cause: diagnostic });
@@ -1264,7 +1265,9 @@ export function registerHandlers(
           const now = new Date().toISOString();
           overdue = !!db.prepare<[string, string]>("SELECT 1 FROM task_pauses WHERE task_id=? AND signal IN ('manual','background') AND until<=? AND NOT (signal='manual' AND cleared_at IS NOT NULL)").get(taskId, now);
           messaged = !!db.prepare<[string]>("SELECT 1 FROM task_pause_resume_requests WHERE task_id=? AND held_message=1").get(taskId);
-          return { ended: resumePauses(db, taskId, actor, now, host), pending: false, diagnostic: null };
+          const ended = resumePauses(db, taskId, actor, now, hold && ownerResumeNow ? { ...host, ownerException: true } : host);
+          if (ended && hold && ownerResumeNow) recordResumeException(db, taskId, hold);
+          return { ended, pending: false, diagnostic: null };
         })();
         if (!result) {
           if (attempt < 3) continue;
@@ -1272,7 +1275,7 @@ export function registerHandlers(
         }
         if (result.ended && !overdue && !messaged) void notifyResumedLead(bb, { taskId, actor, host });
         if (result.ended || result.pending) { publishTasksChanged(bb, taskId, task.projectId); publishCommentsChanged(bb, taskId); }
-        if (result.ended) void drainPauseExpiryNotices(bb);
+        if (result.ended) { void drainPauseExpiryNotices(bb); if (messaged) void bb.experimental_hooks.recheck("message.dispatch"); }
         const asked = db.prepare<[string]>("SELECT 1 FROM task_pauses WHERE task_id=? AND signal='owner_question' AND applied=1").get(taskId)
           ? pauseTargets(db, [], [taskId]).owner_question.get(taskId) : undefined;
         if (!asked) return result;

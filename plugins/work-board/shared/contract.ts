@@ -1228,7 +1228,7 @@ export const tasksRpcContract = {
     output: z.object({ ok: z.literal(true), until: z.string() }).strict(),
   },
   resumeTask: {
-    input: z.object({ taskId: idSchema, actor: z.string().min(1) }).strict(),
+    input: z.object({ taskId: idSchema, actor: z.string().min(1), ownerResumeNow: z.literal(true).optional() }).strict(),
     /** `waiting` is set while the card is paused for open questions, which a resume does not end. */
     output: z.object({ ended: z.number().int().nonnegative(), pending: z.boolean(), diagnostic: z.string().nullable(), waiting: z.object({ message: z.string(), questions: z.array(z.object({ questionId: z.string(), label: z.string() }).strict()) }).strict().optional() }).strict(),
   },

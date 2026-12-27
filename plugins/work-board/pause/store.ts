@@ -35,10 +35,10 @@ function comment(db: Database, taskId: string, body: string, at: string) {
  * No manual or background pause is left: nothing waits for this card to come back. A resume that had to wait is recorded once it goes through; a close or a replacement only drops it.
  * A held message's request is recorded only when the card `returned` from the line into a new slot: it is also made for a card that needs none.
  */
-function endReturnWaits(db: Database, taskId: string, task: { project_id: string; key: string }, reason: PauseEndReason, actor: string, returned: boolean): void {
+function endReturnWaits(db: Database, taskId: string, task: { project_id: string; key: string }, reason: PauseEndReason, actor: string, returned: boolean, exception = false): void {
   const request = db.prepare<[string], { diagnostic: string | null; held_message: number }>("SELECT diagnostic, held_message FROM task_pause_resume_requests WHERE task_id=?").get(taskId);
   db.prepare<[string]>("DELETE FROM task_pause_resume_requests WHERE task_id=?").run(taskId);
-  if (!(request?.diagnostic || (request?.held_message && returned)) || reason === "status_change" || reason === "replaced") return;
+  if (exception || !(request?.diagnostic || (request?.held_message && returned)) || reason === "status_change" || reason === "replaced") return;
   const last = db.prepare<[string], { outcome: string }>("SELECT outcome FROM active_card_audit WHERE task_id=? ORDER BY id DESC LIMIT 1").get(taskId);
   if (last?.outcome !== "resumed") recordAudit(db, { projectId: task.project_id, taskId, taskKey: task.key, path: "resume", actor, outcome: "resumed", occupancy: null, limit: getLimit(db, task.project_id).limit, cause: slotRuling(db, task.project_id, taskId)("a slot freed: the requested resume went through") });
 }
@@ -69,7 +69,7 @@ function returnsWhole(db: Database, projectId: string, all: readonly PauseRow[],
   return rows.some(ordinary) && (toPass || all.some(row => !ending.has(row.id) && ordinary(row) && (row.cleared_at != null || (row.until !== null && row.until <= now))));
 }
 /** The host facts read before the write. `judged` is what a return pass already decided for the cards in line: they are not counted again. */
-export interface PauseHost { facts?: WorkFacts; verified?: boolean; judged?: ReadonlyMap<string, ReturnVerdict> }
+export interface PauseHost { facts?: WorkFacts; verified?: boolean; judged?: ReadonlyMap<string, ReturnVerdict>; ownerException?: boolean }
 /**
  * The pause log otherwise shows a background pause's start and deadline only: one row per clear says the card now waits for a slot, and since when. A clear that did not come from the
  * command ending (the session was detached) is worded as such: the command may still run.
@@ -102,7 +102,7 @@ export function endPauses(db: Database, taskId: string, reason: PauseEndReason, 
   }
   // A card that would resume without a free project slot stays paused until ordinary admission (a manual resume is remembered by its caller).
   const judged = host?.judged?.get(taskId);
-  const hold = !rows.some(row => row.applied && row.signal !== "held") ? null : judged ? judged.hold : resumeHold(db, taskId, rows.map(row => row.id), reason, host);
+  const hold = host?.ownerException || !rows.some(row => row.applied && row.signal !== "held") ? null : judged ? judged.hold : resumeHold(db, taskId, rows.map(row => row.id), reason, host);
   if (hold) {
     // The signal is gone but the card waits for a slot: it is in line for one from now.
     if (reason === "signal_cleared") markCleared();
@@ -116,10 +116,10 @@ export function endPauses(db: Database, taskId: string, reason: PauseEndReason, 
   const at = new Date().toISOString();
   const leaves = reason === "status_change" || reason === "replaced";
   // Read while the pause rows and the request still say why the card waited.
-  const back = leaves ? null : judged ? judged.back : returnedFrom(db, taskId, task.project_id, rows, host);
+  const back = leaves || host?.ownerException ? null : judged ? judged.back : returnedFrom(db, taskId, task.project_id, rows, host);
   // A resume into a free slot has no line to come from and takes a new slot all the same; a background pause may have kept it. The count is read only where the line does not
   // already say so. `noteReturned` has written the ends that bypass admission.
-  if (!returned && !leaves && rows.some(row => row.applied && row.signal !== "held")) {
+  if (!host?.ownerException && !returned && !leaves && rows.some(row => row.applied && row.signal !== "held")) {
     const kept = rows.some(row => row.signal === "background");
     noteResume(db, taskId, null, (!kept && back !== null) || ((kept || !judged) && slotAfter(db, taskId, task.project_id, rows, {}, host)));
   }
@@ -142,7 +142,7 @@ export function endPauses(db: Database, taskId: string, reason: PauseEndReason, 
     const happened = row.signal === "manual" && row.cleared_at != null && (why === "signal_cleared" || why === "turn_started");
     if (row.applied && row.source !== "auto") comment(db, taskId, happened ? `Resumed: the awaited event happened (pause: ${row.reason})` : resumedBody(why, by, row.reason), at);
   }
-  if (!db.prepare<[string]>("SELECT 1 FROM task_pauses WHERE task_id=? AND signal IN ('manual','background') LIMIT 1").get(taskId)) endReturnWaits(db, taskId, task, reason, actor, back !== null);
+  if (!db.prepare<[string]>("SELECT 1 FROM task_pauses WHERE task_id=? AND signal IN ('manual','background') LIMIT 1").get(taskId)) endReturnWaits(db, taskId, task, reason, actor, back !== null, host?.ownerException);
   if (back) recordReturn(db, task.project_id, taskId, back, at);
   return rows.length;
 }
@@ -168,7 +168,7 @@ export function recordExpiredManualPause(db: Database, pause: PauseRow, expiredA
     .run(pause.id, task.project_id, pause.task_id, task.key, pause.thread_id, pause.reason, pause.started_at, pause.until, expiredAt);
 }
 /** A `resume`, asked now or remembered. A manual pause already past its deadline ends by expiry too, so the notice it owes is written with it. Call inside a transaction and drain the notices after the commit. */
-export function resumePauses(db: Database, taskId: string, actor: string, now: string, host?: { facts?: WorkFacts; verified?: boolean }): number {
+export function resumePauses(db: Database, taskId: string, actor: string, now: string, host?: PauseHost): number {
   const overdue = db.prepare<[string, string], PauseRow>("SELECT * FROM task_pauses WHERE task_id=? AND signal='manual' AND until<=? AND cleared_at IS NULL").all(taskId, now);
   const ended = endPauses(db, taskId, "resume", actor, undefined, undefined, host);
   if (ended) for (const row of overdue) recordExpiredManualPause(db, row, now);

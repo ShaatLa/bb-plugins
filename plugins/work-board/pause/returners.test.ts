@@ -511,6 +511,57 @@ function turnSetup() {
   return { f, send, begin, row };
 }
 
+describe("owner app Resume now", () => {
+  it.each([false, true])("immediately resumes at the limit, previous request: %s", async (previous) => {
+    const { f, a } = full();
+    if (previous) await resume(f, a.id);
+    expect(await f.call("resumeTask", { taskId: a.id, actor: "owner", ownerResumeNow: true })).toMatchObject({ ended: 1, pending: false });
+    expect(isPaused(f, a.id)).toBe(false);
+    expect(request(f, a.id)).toBeUndefined();
+    expect(audit(f)).toEqual(expect.arrayContaining([expect.objectContaining({ actor: expect.stringContaining("owner"), outcome: "admitted", cause: expect.stringContaining("resumed") })]));
+    expect(f.db.prepare<[string], { body: string }>("SELECT body FROM comments WHERE task_id=? AND body LIKE '%Active-card limit exception%'").get(a.id)?.body).toContain("Resume now");
+  });
+
+  it("does not write an exception when a slot is free", async () => {
+    const { f, a, h } = full();
+    done(f, h.id);
+    expect(await f.call("resumeTask", { taskId: a.id, actor: "owner", ownerResumeNow: true })).toMatchObject({ ended: 1 });
+    expect(audit(f).filter(row => row.path.includes("resumed above the limit"))).toEqual([]);
+  });
+
+  it("resumes when the host cannot establish occupancy", async () => {
+    const { f, a, h } = full();
+    done(f, h.id);
+    f.harness.sdk.stub("threads.list", async () => { throw new Error("activity unavailable"); });
+    const busy = active(f, "Busy", LEAD_C);
+    f.db.prepare("UPDATE task_threads SET role='executor', live_status='working' WHERE task_id=?").run(busy.id);
+    f.limit(2);
+    expect(await f.call("resumeTask", { taskId: a.id, actor: "owner", ownerResumeNow: true })).toMatchObject({ ended: 1 });
+    expect(isPaused(f, a.id)).toBe(false);
+  });
+
+  it("refuses the exception for a plugin or an agent", async () => {
+    const { f, a } = full();
+    await expect(f.call("resumeTask", { taskId: a.id, actor: "owner", ownerResumeNow: true }, { kind: "plugin", pluginId: "example" })).rejects.toThrow("only available in the owner app");
+    await expect(f.call("resumeTask", { taskId: a.id, actor: LEAD_A, ownerResumeNow: true })).rejects.toThrow("only available in the owner app");
+    expect(isPaused(f, a.id)).toBe(true);
+  });
+
+  it("allows the held lead message through after the owner resumes", async () => {
+    const s = turnSetup();
+    const a = active(s.f, "A", LEAD_A);
+    active(s.f, "H", HOLDER);
+    pause(s.f, a.id);
+    s.f.limit(1);
+    const message = s.row(LEAD_A);
+    expect(await s.send(LEAD_A, message.id)).toMatchObject({ action: "wait" });
+    expect(await s.f.call("resumeTask", { taskId: a.id, actor: "owner", ownerResumeNow: true })).toMatchObject({ ended: 1 });
+    expect(await s.send(LEAD_A, message.id)).toEqual({ action: "proceed" });
+    await s.begin(LEAD_A, message.id);
+    expect(isPaused(s.f, a.id)).toBe(false);
+  });
+});
+
 describe("a turn that would take an expired card back", () => {
   it("waits while the only slot is taken, although the card's deadline has passed", async () => {
     const s = turnSetup();
@@ -1135,6 +1186,13 @@ describe("the lead is told its card's pause was lifted", () => {
   }
   const told = (f: F) => f.sendBodies(LEAD_A).filter((body) => body.includes("work-board-pause-resumed:"));
   const resumeBy = (f: F, taskId: string, actor: string) => f.call("resumeTask", { taskId, actor });
+
+  it("notifies the lead when the owner resumes above the limit without a held message", async () => {
+    const { f, a } = full();
+    runState(f);
+    expect(await f.call("resumeTask", { taskId: a.id, actor: "owner", ownerResumeNow: true })).toMatchObject({ ended: 1 });
+    await vi.waitFor(() => expect(told(f)).toHaveLength(1));
+  });
 
   it("only when a deferred resume brings the card back, and once", async () => {
     const { f, a, h } = full();
