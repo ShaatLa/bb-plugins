@@ -19,10 +19,12 @@ Tokenomos counts tokens and API-equivalent spend across BB threads: what the sam
 ```sh
 bb tokenomos wake-cost <threadId> [--json]
 bb tokenomos status [--json]
-bb tokenomos summary [--range day|week|month|3m] [--json]
+bb tokenomos summary [--range day|week|month|3m] [--json] [--brief]
 bb tokenomos limits [--json]
 bb tokenomos preferred [--host <id>] [--json]
 ```
+
+To compare the totals of a range with the period before it, run `bb tokenomos summary --range week --brief`. It prints JSON from one calculation: `{ range, from, to, current, previous, localSavings, compactionSavings, backfill }`, where `current` and `previous` are `{ usd, estimated, partial, calls, tokens }` and `previous` is `null` when history does not reach that far. Use the full report for providers, models, buckets or the other KPIs. The brief answer does not report the import progress (`backfill: "not_reported_by_summary"`): run `status` if completeness matters.
 
 `status` (plain output):
 
@@ -103,6 +105,8 @@ Before sending work to a thread idle longer than its cache TTL, run `bb tokenomo
 ## Delivery economics
 
 Run `bb tokenomos delivery-economics --project TRACKER_ID --from ISO --to ISO --json` for an elapsed period and its predecessor. `TRACKER_ID` is the Work Board tracker, not the linked bb project. Other plugins can call public `delivery.economics.v1` with `{ projectId, from, to }`. The answer includes card and PR costs, role statistics, quality, project spend and coordination. Respect coverage, `partial`, `estimated` and null amounts. Manager intervals take precedence over card sessions and coordination. Work Board omits cards that never left Backlog or Todo; other session spend on them is coordination. Older Work Board versions without manager history retain the previous allocation.
+
+For the most expensive task and the role whose cost grew the most, run `bb tokenomos delivery-economics --project TRACKER_ID --from ISO --to ISO --brief`. It prints JSON: `trackerId`, `priceVersion`, `sharedSpendPool`, the bounds, availability and coverage of `current` and `previous`, `tasks` (`count`, `unpriced`, `incomplete`, `highestKnownWholeTask` `{ key, cost, coverage }`; the cost is the whole life of the task, epics excluded) and `roleComparison` (`omittedRoles`: missing in one period or unpriced; `partial`; `largestKnownIncrease`: `null` when no role grew). `tasks` is `null` when the current period is unavailable, `roleComparison` when either period is. It has no titles and no card list: use `--json` for other aggregates and `delivery-export` for other questions.
 
 `cardTime.shares` (`work`, `ownerWait`, `pause`, `other`; fractions of a closed task's cycle, equal task weights, `samples` tasks) and `cards[].timeSplit` (the same parts in ms) never overlap. `other` is time with no recorded cause, CI waits and unrecorded work included; do not call it idle. `prs` and `prSummary` give the merged PRs' open-to-merge time, size, CI build time (machine wait included), machine wait and reruns. `null` is unknown, not zero; `ciPartial` and `partial` mean the value may be incomplete.
 

@@ -7,6 +7,7 @@ import { MIGRATIONS } from './store/schema.js';
 import { economics, exportDelivery, trend } from './delivery.js';
 import { registerRpc } from './rpc.js';
 import { registerCli } from './cli.js';
+import { deliveryBrief } from './brief.js';
 
 const D=86_400_000, now=Date.parse('2026-12-24T00:00:00Z'), iso=(n:number)=>new Date(n).toISOString();
 const settings={now,rawRetentionDays:30,overrides:{'claude-sonnet-5-5':{input:2}}};
@@ -92,6 +93,54 @@ describe('delivery economics',()=>{
   }finally{db.close();}});
   it('yields to other work while processing a normal set of cards',async()=>{const db=fixture();try {let progressed=false;const cards=Array.from({length:60},(_,i)=>({...c,key:`EXA-${i+1}`}));const source={callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[project]}:{cards,nextCursor:null}};setImmediate(()=>{progressed=true;});const result=await economics(db,sdk(source),input,settings);expect(progressed).toBe(true);expect(result.current.cards).toHaveLength(60);}finally{db.close();}});
   it('gives plugin callers and CLI the same result',async()=>{ const fake=createFakePluginHost({pluginId:'tokenomos',sdk:sdk()});const db=fake.bb.storage.database();fake.bb.storage.migrate(db,MIGRATIONS);const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},referenceModel:{type:'string',default:'claude-sonnet-5-5',label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});registerCli(fake.bb,registerRpc(fake.bb,db,configured));try {const result=await fake.harness.behavior.callRpc('delivery.economics.v1',input,{experimental_caller:{kind:'plugin',pluginId:'other'}});const cli=await fake.harness.behavior.runCli(['delivery-economics','--project','tracker','--from',input.from,'--to',input.to,'--json']);expect(JSON.parse(cli.stdout)).toEqual(result);const reversed=await fake.harness.behavior.runCli(['delivery-economics','--project','tracker','--from',input.to,'--to',input.from,'--json']);expect(reversed.exitCode).not.toBe(0);}finally{await fake.harness.lifecycle.dispose();} });
+});
+
+describe('delivery-economics --brief',()=>{
+  it('names the most expensive task and the largest role growth in one short answer',async()=>{
+    // Raw usage ages out by the clock, so it stands at the fixture's time.
+    const clock=vi.spyOn(Date,'now').mockReturnValue(now);
+    const title='HIDDEN_TITLE';
+    const source=sdk({callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[project]}:{cards:[{...c,title}],nextCursor:null}});
+    const fake=createFakePluginHost({pluginId:'tokenomos',sdk:source});const db=fake.bb.storage.database();fake.bb.storage.migrate(db,MIGRATIONS);
+    db.prepare('INSERT INTO cursor(name,value) VALUES (?,?)').run('backfill-progress',JSON.stringify({processedThreads:1,totalThreads:1,done:true,startedAt:now}));
+    const insert=db.prepare('INSERT INTO usage_raw(key,ts,thread_id,project_id,provider,model,fresh_in) VALUES (?,?,?,?,?,?,?)');
+    for(const [key,at,millions] of [['before',now-D*1.75,1],['during',now-D*.75,3]] as const) insert.run(key,at,'thr_a','proj_example','claude-code','claude-sonnet-5-5',millions*1_000_000);
+    const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},referenceModel:{type:'string',default:'claude-sonnet-5-5',label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});
+    registerCli(fake.bb,registerRpc(fake.bb,db,configured));
+    try {
+      const args=['delivery-economics','--project','tracker','--from',input.from,'--to',input.to];
+      const full=JSON.parse((await fake.harness.behavior.runCli([...args,'--json'])).stdout);
+      const short=await fake.harness.behavior.runCli([...args,'--brief']);
+      expect(short.exitCode).toBe(0);
+      expect((await fake.harness.behavior.runCli([...args,'--brief','--json'])).stdout).toBe(short.stdout);
+      expect(Buffer.byteLength(short.stdout)).toBeLessThanOrEqual(1024);
+      expect(short.stdout).not.toContain(title);
+      const view=JSON.parse(short.stdout);
+      expect(view).toMatchObject({trackerId:'tracker',priceVersion:full.priceVersion,sharedSpendPool:false,
+        current:{from:full.current.from,to:full.current.to,available:true},previous:{from:full.previous.from,to:full.previous.to,available:true},
+        tasks:{count:1,unpriced:0,highestKnownWholeTask:{key:'EXA-1',cost:{usd:full.current.cards[0].directCost.usd}}},
+        roleComparison:{omittedRoles:[],largestKnownIncrease:{role:'executor',deltaUsd:4,previous:{usd:2},current:{usd:6},sessions:[1,1]}}});
+      expect(view.current.coverage).toEqual(full.current.coverage);
+    } finally {await fake.harness.lifecycle.dispose();clock.mockRestore();}
+  });
+  it('keeps gaps explicit: absent role, unknown price, zero, no growth and an unavailable period',async()=>{
+    const db=fixture();
+    try {
+      const r=await economics(db,sdk(),input,settings);
+      const task=r.current.cards[0]!, role=r.current.roles[0]!;
+      const cost=(usd:number|null)=>({...role.total,usd,partial:usd===null});
+      const costed=(name:string,usd:number|null)=>({...role,role:name,total:cost(usd)});
+      const data={...r,
+        current:{...r.current,cards:[{...task,key:'EXA-1',directCost:cost(null)},{...task,key:'EXA-2',directCost:cost(0)},{...task,key:'EXA-3',type:'epic' as const,directCost:cost(9)}],roles:[costed('review',4),costed('lead',3),costed('new',5),costed('idle',0)]},
+        previous:{...r.previous,roles:[costed('review',null),costed('lead',4),costed('old',1),costed('idle',0)]}};
+      const view=deliveryBrief(data);
+      expect(view.tasks).toMatchObject({count:2,unpriced:1,highestKnownWholeTask:{key:'EXA-2',cost:{usd:0}}});
+      expect(view.roleComparison).toMatchObject({partial:true,largestKnownIncrease:null});
+      expect([...view.roleComparison!.omittedRoles].sort()).toEqual(['new','old','review']);
+      expect(deliveryBrief({...data,previous:{...data.previous,available:false}})).toMatchObject({previous:{available:false},tasks:{count:2},roleComparison:null});
+      expect(deliveryBrief({...data,current:{...data.current,available:false}})).toMatchObject({tasks:null,roleComparison:null});
+    } finally {db.close();}
+  });
 });
 
 it('exports allowlisted rows through the CLI and runs the bundled example', async()=>{

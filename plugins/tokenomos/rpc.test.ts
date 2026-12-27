@@ -191,6 +191,48 @@ describe('RPC and CLI', () => {
       expect(summary.providers).not.toHaveProperty('compactions');
     } finally { await harness.lifecycle.dispose(); }
   });
+  it.each(['day','week','month','3m'] as const)('answers summary --brief for %s from one calculation with the fields of the full answer', async range => {
+    vi.useFakeTimers({ toFake:['Date'] }); vi.setSystemTime(new Date(2026,11,16,12));
+    const { bb,harness }=createFakePluginHost({ pluginId:'tokenomos',sdk:{ projects:{ list: async () => [] } } });
+    const db=bb.storage.database(); bb.storage.migrate(db,MIGRATIONS);
+    const settings=bb.settings.define({ rawRetentionDays:{ type:'number',default:30,label:'Raw' },referenceModel:{ type:'string',default:'claude-sonnet-5-5',label:'Reference' },includeOutsideBb:{ type:'boolean',default:false,label:'Outside' },priceOverrides:{ type:'string',default:'{}',label:'Overrides' } });
+    const handlers=registerRpc(bb,db,settings);
+    const summary=vi.fn(handlers.summary);
+    registerCli(bb,{ ...handlers,summary });
+    const run=async (...args:string[]) => {
+      summary.mockClear();
+      const result=await harness.behavior.runCli(['summary','--range',range,...args]);
+      expect(result.exitCode).toBe(0);
+      return result.stdout;
+    };
+    const check=async () => {
+      const full=JSON.parse(await run('--json')).providers;
+      expect(summary).toHaveBeenCalledTimes(2);
+      const short=await run('--brief');
+      expect(summary).toHaveBeenCalledTimes(1);
+      expect(await run('--brief','--json')).toBe(short);
+      expect(JSON.parse(short)).toEqual({
+        range,from:full.from,to:full.to,
+        current:{ usd:full.totals.usd,estimated:full.totals.estimated,partial:full.totals.partial,calls:full.kpis.calls,tokens:full.kpis.tokens },
+        previous:full.previous && { usd:full.previous.usd,estimated:full.previous.estimated,partial:full.previous.partial,calls:full.kpis.callsPrev,tokens:full.kpis.tokensPrev },
+        localSavings:full.localSavings,compactionSavings:full.compactionSavings,backfill:'not_reported_by_summary',
+      });
+      return { short,view:JSON.parse(short) };
+    };
+    try {
+      const hour=(hoursAgo:number) => Math.floor(Date.now()/3600000-hoursAgo)*3600000;
+      const insert=db.prepare('INSERT INTO usage_hourly(hour,provider,model,thread_id,project_id,calls,fresh_in) VALUES (?,?,?,?,?,200,629900)');
+      insert.run(hour(1),'claude-code','claude-sonnet-5-5','thread','project');
+      // History starts inside the current range: there is no previous period to report.
+      expect((await check()).view).toMatchObject({ previous:null,current:{ calls:200,tokens:629900 } });
+      insert.run(hour(1),'claude-code','unpriced-model','thread','project');
+      for (const days of [1,10,45,120,400]) insert.run(hour(days*24+1),'claude-code','claude-sonnet-5-5','thread','project');
+      const { short,view }=await check();
+      expect(view.previous.calls).toBeGreaterThan(0);
+      expect(view.current.partial).toBe(true);
+      if (range==='week') expect(Buffer.byteLength(short)).toBeLessThanOrEqual(1024);
+    } finally { await harness.lifecycle.dispose(); vi.useRealTimers(); }
+  });
   it('runs status and summary with JSON and bounded text output', async () => {
     const { harness }=setup();
     try {

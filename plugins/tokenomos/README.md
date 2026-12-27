@@ -236,13 +236,13 @@ A source that failed in the last collection stays failed until a reading made af
 ```sh
 bb tokenomos wake-cost <threadId> [--json]
 bb tokenomos status [--json]
-bb tokenomos summary [--range day|week|month|3m] [--json]
+bb tokenomos summary [--range day|week|month|3m] [--json] [--brief]
 bb tokenomos limits [--json]
 bb tokenomos preferred [--host <id>] [--json]
 ```
 
 - `status` — sources (id, number of rows, status `ok` / `degraded` / `no-data`, last import time), number of failed threads, and disk usage.
-- `summary` — results by provider and model for the selected range; defaults to `week`. Without `--json`, it outputs a summary and breakdown string; with `--json`, it returns a `{ providers, models }` object. Other members appear as indented lines (bounded in text) and in full in JSON.
+- `summary` — results by provider and model for the selected range; defaults to `week`. Without `--json`, it outputs a summary and breakdown string; with `--json`, it returns a `{ providers, models }` object. Other members appear as indented lines (bounded in text) and in full in JSON. With `--brief` it prints only the totals, calls, tokens and savings of the range and the period before it, as JSON.
 - `limits` — provider limit windows with pace, forecast, ~$ per 1% and the heavy-model share of cost; for a coordinating agent that distributes work across providers.
 - `preferred` — the provider to prefer now on this machine (or `--host`), then every provider it sees ranked with its state; see `limits.preferred.v1`.
 
@@ -267,7 +267,7 @@ bb plugin install git:https://github.com/ShaatLa/bb-plugins.git@0.x --plugin tok
 
 Delivery economics counts spend on cards that never left Backlog or Todo as coordination, because Work Board does not return those cards in delivery history.
 
-`bb tokenomos delivery-economics --project TRACKER_ID --from 2026-01-01T00:00:00Z --to 2026-01-08T00:00:00Z --json` returns delivery economics for an elapsed UTC window and the immediately preceding window. Other plugins can call `delivery.economics.v1` with `{ projectId, from, to }`. The project ID is a Work Board tracker ID; the response identifies the linked bb spend pool and whether multiple trackers share it. A period's project spend is divided between card-owned direct spend, manager spend and coordination. Manager intervals take precedence over card sessions; Work Board versions without manager history retain the previous allocation. A card session in another bb project (the Oracle of Work Board, for example) counts too, but only for the time it belonged to the card: in the card, in its role and in project spend; nothing else of that project is included. Card and PR costs cover the card's whole retained work span; role and rework costs cover the selected period. Partial and estimated values carry coverage reasons, and unavailable periods have null spend rather than zero.
+`bb tokenomos delivery-economics --project TRACKER_ID --from 2026-01-01T00:00:00Z --to 2026-01-08T00:00:00Z --json` returns delivery economics for an elapsed UTC window and the immediately preceding window. Other plugins can call `delivery.economics.v1` with `{ projectId, from, to }`. The project ID is a Work Board tracker ID; the response identifies the linked bb spend pool and whether multiple trackers share it. A period's project spend is divided between card-owned direct spend, manager spend and coordination. Manager intervals take precedence over card sessions; Work Board versions without manager history retain the previous allocation. A card session in another bb project (the Oracle of Work Board, for example) counts too, but only for the time it belonged to the card: in the card, in its role and in project spend; nothing else of that project is included. Card and PR costs cover the card's whole retained work span; role and rework costs cover the selected period. Partial and estimated values carry coverage reasons, and unavailable periods have null spend rather than zero. With `--brief` the command prints only the most expensive task and the role whose cost grew the most, without titles or a card list.
 
 `bb tokenomos delivery-export --project TRACKER_ID --from 2026-01-01T00:00:00Z --to 2026-01-08T00:00:00Z --out /absolute/export` writes the same data to files for local scripts: `manifest.json`, `cards.jsonl`, `sessions.jsonl`, `managers.jsonl`, `prs.jsonl`, `spend.jsonl`, their types in `types.d.ts` and a sample script, `example.mts`. The directory must be new and its parent must exist; run it on the Tokenomos host. `manifest.json` is written last. An export holds one window without a preceding one, and the cost of a card or a PR covers the card's whole work, not the window. It contains no message, plan or comment text.
 
