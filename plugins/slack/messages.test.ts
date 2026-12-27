@@ -182,6 +182,28 @@ it("matches earlier replies of one thread by their delivery time", async () => {
   expect(again.messages.map((m) => m.reply?.text ?? null)).toEqual([null, "for the second"]);
 });
 
+it("shows a link as its label and leaves the address to the agent", async () => {
+  const f = setup();
+  const text =
+    "*Down* &amp; slow: <https://example.com/graph?from=1&amp;to=2|See alert>\n<https://example.com/runbook> <@UTWO> &lt;https://example.com/typed|as typed&gt;";
+  const { id } = await f.question(text);
+  expect(JSON.parse(String(await f.tool(id))).untrustedMessages[0].text).toBe(text);
+  await f.tool(id, "answer");
+  await f.drain();
+  f.store.run("UPDATE inbox SET reply=?", "See <https://example.com/doc|the guide> or <https://example.com/faq>");
+  expect((await f.get(id)).messages[0]).toMatchObject({
+    text: "*Down* & slow: See alert\nhttps://example.com/runbook <@UTWO> <https://example.com/typed|as typed>",
+    reply: { text: "See the guide or https://example.com/faq" },
+  });
+  forget(f);
+  f.thread.push({
+    ts: "14.0",
+    user: identity.bot,
+    text: "Done: <https://example.com/report|the report>, <mailto:team@example.com|mail us>, <https://example.com/log>",
+  });
+  expect((await f.get(id)).messages[0].reply?.text).toBe("Done: the report, mail us, https://example.com/log");
+});
+
 it("returns nothing for an unknown id and keeps the stored part without Slack", async () => {
   const f = setup();
   expect(await f.get("unknown")).toEqual({ messages: [], waiting: 0 });

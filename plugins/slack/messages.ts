@@ -35,7 +35,11 @@ const outcomes: Record<Exclude<Job["state"], "rerouted">, z.infer<typeof outcome
   cancelled: "cancelled",
   unconfirmed: "failed",
 };
-const plain = (text: string) => text.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
+// Slack writes a link as <address> or <address|label>. A person reads the label; the address is the agent's.
+const labels = (text: string) =>
+  text.replace(/<((?:https?|mailto|tel):[^<>|\s]*)(?:\|([^<>]*))?>/g, (_, url, label) => (label?.trim() ? label : url));
+// Links first: a typed "<" arrives as "&lt;" and is not one.
+const plain = (text: string) => labels(text).replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
 const at = (ts: string) => Math.round(Number(ts) * 1000);
 
 // Successful Slack reads are kept for the connection; a failed one is tried again next time.
@@ -136,7 +140,7 @@ export async function messages(store: Store, session: Session | null, id: string
     const slack = session?.identity.team === link.team ? session : null;
     const card = createdCard(store, job, row.id);
     const answered = job.state === "answered";
-    const stored = answered && row.reply !== null ? { text: row.reply, at: job.posted! } : null;
+    const stored = answered && row.reply !== null ? { text: labels(row.reply), at: job.posted! } : null;
     const [channel, author, url, past] = await Promise.all([
       slack
         ? read(

@@ -63,7 +63,8 @@ function readable(node: unknown): string {
     case "text":
       return str(n.text);
     case "link":
-      return n.text ? str(n.text) + " (" + str(n.url) + ")" : str(n.url);
+      // As Slack writes one in a text, so that both are shown alike.
+      return n.text ? "<" + str(n.url) + "|" + str(n.text).replaceAll("<", "&lt;").replaceAll(">", "&gt;") + ">" : str(n.url);
     case "user":
       return "@" + str(n.user_id);
     case "usergroup":

@@ -123,7 +123,7 @@ const shown = [
   "*5%* of requests",
   "Service: checkout",
   "since 10:00",
-  "see the graph (https://example.com/graph)",
+  "see <https://example.com/graph|the graph>",
   "Before",
   "Monitor",
   "Latency",
