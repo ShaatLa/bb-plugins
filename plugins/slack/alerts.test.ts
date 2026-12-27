@@ -471,6 +471,12 @@ it("lets any person confirm an alert's offer, once per thread, and never the bot
   await f.intake.react(await f.intake.complete());
   f.task.status = project.workflowPolicy.doneStatus;
   await f.intake.react(await f.intake.complete());
+  f.task.status = "canceled";
+  await f.intake.complete();
+  await f.drain();
+  expect(f.posts().slice(-3)).toMatchObject(
+    ["взята в работу", "выполнена", "отменена"].map((text) => ({ thread_ts: "11.0", text: `Задача EXA-1 ${text}.` })),
+  );
   expect(f.of("reactions.add")).toEqual([
     { channel: "CONE", timestamp: "11.0", name: "workingonit" },
     { channel: "CONE", timestamp: "11.0", name: "white_check_mark" },

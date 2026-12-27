@@ -52,7 +52,16 @@ export type Job = {
   session: number | null;
   posted: number | null;
 };
-export type Card = { id: string; key: string; root: string; link: string; done: number; source: string | null };
+export type Card = {
+  id: string;
+  key: string;
+  root: string;
+  link: string;
+  done: number;
+  source: string | null;
+  /** The last task state its thread knows; "" is none since creation. Null: linked before 0.7.0, not yet read. */
+  state: "" | "working" | "done" | "canceled" | null;
+};
 export type Delivery = {
   id: string;
   link: string;
@@ -116,6 +125,7 @@ export class Store {
       ALTER TABLE outbox ADD COLUMN tried INTEGER NOT NULL DEFAULT 0;
     `,
       "ALTER TABLE inbox ADD COLUMN talk TEXT",
+      "ALTER TABLE cards ADD COLUMN state TEXT",
     ]);
   }
   run(sql: string, ...args: unknown[]) {

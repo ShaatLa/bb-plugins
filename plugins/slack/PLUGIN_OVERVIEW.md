@@ -2,7 +2,7 @@ Connect Slack channels to Work Board over Socket Mode. The project manager, or a
 
 A channel can instead be used for alerts: the answerer then reads every bot's message, after five minutes or right away, and posts at most one short assessment in its thread, or skips it. Any person in the channel can accept a task offered for an alert. The answerer's role must say which services belong to the project.
 
-For both discussions and alerts, the bot marks the first message of a thread with `:workingonit:` while its task is in progress and `:white_check_mark:` when it is done.
+For both discussions and alerts, the thread gets a message when its task is taken (planned or in progress), done or canceled. The bot marks the first message of the thread with `:workingonit:` while the task is taken and `:white_check_mark:` when it is done.
 
 Use this integration where project information may be shared with everyone in the linked channel. Invite the bot to selected channels, configure both tokens in BB and choose a Work Board project for each channel.
 

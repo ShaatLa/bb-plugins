@@ -11,7 +11,12 @@ const projectSchema = z.object({
   workflowPolicy: z
     .object({
       doneStatus: z.string().nullish(),
+      canceledStatus: z.string().nullish(),
+      planningStatus: z.string().nullish(),
       inProgressStatus: z.string().nullish(),
+      reviewStatus: z.string().nullish(),
+      testingStatus: z.string().nullish(),
+      bugfixStatus: z.string().nullish(),
     })
     .optional(),
 });
@@ -20,10 +25,16 @@ const card = z.object({ id: z.string(), key: z.string(), projectId: z.string(), 
 const detail = card.extend({ title: z.string() });
 // Work Board's workflow roles. Only the progress role falls back on explicit null.
 export function taskState({ workflowPolicy: policy = {}, statuses }: Project, status: string) {
-  const { doneStatus = "done", inProgressStatus } = policy;
+  const { doneStatus = "done", canceledStatus = "canceled", inProgressStatus, planningStatus } = policy;
   if (statuses?.length && !statuses.some((s) => s.id === status)) return;
   if (status === doneStatus) return "done";
-  if (status === (inProgressStatus ?? "in_progress")) return "working";
+  if (status === canceledStatus) return "canceled";
+  if (status === (inProgressStatus ?? "in_progress") || status === planningStatus) return "working";
+}
+/** Whether the status is one that follows work, so the task has been taken already. */
+export function pastStart({ workflowPolicy: policy = {} }: Project, status: string) {
+  const { reviewStatus = "in_review", testingStatus = "in_testing", bugfixStatus = "bugfix" } = policy;
+  return [reviewStatus, testingStatus, bugfixStatus].includes(status);
 }
 
 export class Board {

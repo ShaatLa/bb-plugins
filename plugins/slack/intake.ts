@@ -1,5 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { askResult } from "./actions";
-import { taskState, type Board } from "./board";
+import { pastStart, taskState, type Board } from "./board";
 import { z } from "zod";
 import { SlackError, type Slack, type Identity } from "./slack";
 import { botMessage } from "./routing";
@@ -9,7 +10,8 @@ const alertDelay = 5 * 60_000;
 // Delayed reads per link and pass, so that due work still reaches dispatch.
 const readLimit = 8;
 const history = z.object({ messages: z.array(z.unknown()) });
-const marks = { working: "workingonit", done: "white_check_mark" };
+const marks = { working: "workingonit", done: "white_check_mark", canceled: "" };
+const notices = { working: "взята в работу", done: "выполнена", canceled: "отменена" };
 type Change = { link: Link; card: Card; mark: string };
 
 export class Intake {
@@ -84,7 +86,7 @@ export class Intake {
       if (!task) s.post(row, "refused" + row.id, "Не удалось создать задачу. Проверьте текст заявки.");
       else {
         const inserted = s.run(
-          "INSERT OR IGNORE INTO cards(id,key,link,root,source) VALUES(?,?,?,?,?)",
+          "INSERT OR IGNORE INTO cards(id,key,link,root,source,state) VALUES(?,?,?,?,?,'')",
           task.id,
           task.key,
           link.id,
@@ -162,20 +164,30 @@ export class Intake {
     for (const link of links) {
       const project = projects.find((p) => p.id === link.project);
       if (!project) continue;
-      const cards = s.all<Card>("SELECT * FROM cards WHERE link=?", link.id);
-      const tasks = await this.board.rows(cards.map((c) => c.id));
+      const linked = () => s.all<Card>("SELECT * FROM cards WHERE link=?", link.id);
+      const tasks = await this.board.rows(linked().map((c) => c.id));
       if (!this.valid(link)) continue;
-      for (const card of cards) {
+      // Read again: another pass may have told a thread something during the call.
+      for (const card of linked()) {
         const task = tasks.get(card.id);
         if (!task || task.projectId !== link.project) continue;
         const state = taskState(project, task.status);
         const mark = state ? marks[state] : "";
         if (s.reactions.get(card.id) !== mark) changes.push({ link, card, mark });
-        // The notification is once per card, even when it reopens.
-        if (state !== "done" || card.done) continue;
+        let known = card.state;
+        if (known === null) {
+          // A card linked before 0.7.0: what happened to it is past. Only a completion not yet told is still due.
+          // A told completion stays the last thing its thread heard. Without one, a status that follows work means taken.
+          const past = card.done ? "done" : pastStart(project, task.status) ? "working" : "";
+          known = state === "done" ? past : (state ?? past);
+        }
+        const next = state ?? known;
+        if (next === card.state) continue;
         s.db.transaction(() => {
-          s.post(card, "completed", "Задача " + task.key + " выполнена.");
-          s.run("UPDATE cards SET done=1 WHERE id=?", card.id);
+          // A thread hears of a state once in a row, and again when the task returns to it from another one.
+          if (state && state !== known)
+            s.post(card, state + "-" + randomUUID(), "Задача " + task.key + " " + notices[state] + ".");
+          s.run("UPDATE cards SET state=? WHERE id=?", next, card.id);
         })();
       }
     }

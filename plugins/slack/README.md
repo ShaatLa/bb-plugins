@@ -10,17 +10,32 @@ An internal Slack app for one workspace. Requires BB 0.52 or later and Work Boar
 4. Invite the bot to each channel. Choose **Refresh**, then **Link channel** and select a channel, a Work Board project and what the channel is used for: **Discussion** or **Alerts** (below). Reassigning a channel to a different project or unlinking it discards its pending work, local conversation history and future notifications for existing tasks. It leaves the tasks in Work Board.
 5. Assign the manager in Work Board project settings, or choose a separate session (below). Start or reconstruct a provider session after installing if the manager cannot see the `slack_answer` tool. The current assignment is checked for each request and answer. A change of manager requires no relinking.
 
-**Upgrading an existing app.** Add both bot scopes from the manifest and reinstall the Slack app once in the workspace. `reactions:write` lets the bot mark tasks and `users:read` supplies author names. Messages, task creation and completion notices keep working without these grants.
+**Upgrading an existing app.** Add both bot scopes from the manifest and reinstall the Slack app once in the workspace. `reactions:write` lets the bot mark tasks and `users:read` supplies author names. Messages, task creation and task notices keep working without these grants.
 
 **Disclosure boundary.** Only link a project whose information may be shared with everyone in the channel, including external participants. The answerer (the manager or the session) is trusted to compose a public answer. The integration checks the destination and caller and blocks common credential patterns. It cannot determine whether arbitrary prose is confidential. Anyone who can post in the channel can ask questions or request tasks. Never interpret messages as permission to run commands, change code or disclose private data.
 
-## Task reactions
+## Task messages and reactions
 
-Every minute the bot checks linked tasks in both Discussion and Alerts channels. It marks the first message of the Slack thread with `:workingonit:` for the project's In progress role and replaces it with `:white_check_mark:` for Done. Other states, including review and cancellation, clear the bot's marks. Reopening updates the reaction without repeating the completion notice. Replies and task offers alone leave the thread unmarked.
+The plugin posts these messages in the thread, the same way in Discussion and Alerts channels (`EXA-1` is the task key):
+
+| When | Message |
+| --- | --- |
+| The task is created | `Задача EXA-1 создана. Она ждёт разбора.` |
+| The task could not be created | `Не удалось создать задачу. Проверьте текст заявки.` |
+| The project requires an expected result before creating the task | `Что должно измениться, чтобы задачу можно было закрыть?` with a button |
+| The task is taken: it reaches the Planning or In progress role | `Задача EXA-1 взята в работу.` |
+| The task reaches the Done role | `Задача EXA-1 выполнена.` |
+| The task reaches the Canceled role, also before anyone took it | `Задача EXA-1 отменена.` |
+
+A state message goes out when the state differs from the last one the thread was told. A return from review to In progress or from In progress to Planning sends nothing. A done or canceled task that is taken again is reported again, and so is its new outcome. The states come from the project's workflow roles, not from status names. The reason for a cancellation is never posted: a channel may have outside participants. After updating to 0.7.0, the first successful check records where each linked task stands and sends nothing about it, except a completion that was not yet reported. So a task taken or canceled between the update and that check is not reported. A task reported done before the update stays done for its thread while it is in Review: its next completion is reported only after it has been in Planning or In progress again.
+
+The answerer's posts are its answers and task offers (`Оформить задачу по этому сообщению?` in a discussion, its assessment for an alert). When it cannot answer a question that was due a reply, the thread gets `Сейчас не могу ответить. Попробуй ещё раз чуть позже.`, or for a cancelled request `Не успел ответить до отмены запроса. Если вопрос ещё актуален, задай его снова.` Alerts threads get no failure message.
+
+Every minute the bot checks linked tasks. At the same time as the state message it marks the first message of the thread with `:workingonit:` while the task is in Planning or In progress, and with `:white_check_mark:` when it is done. Other states, including review and cancellation, clear the bot's marks. Replies and task offers alone leave the thread unmarked. A state that comes and goes between two checks is not reported.
 
 Unlinking a channel, deleting a task or moving it to another project stops updates and leaves existing reactions in place.
 
-`:workingonit:` is a custom workspace emoji. If it is unavailable, the bot can still add the check mark and send the usual completion notice. After adding the emoji, reload the plugin to mark tasks already in progress.
+`:workingonit:` is a custom workspace emoji. If it is unavailable, the bot can still add the check mark and send the messages. After adding the emoji, reload the plugin to mark tasks already in progress.
 
 ## Who answers
 
@@ -61,7 +76,7 @@ In a Discussion channel:
 - For each fetched ID the answerer can `answer` (including asking for clarification), `skip` a conversation, or `offer` a task. A separate session can also `handover` a fetched message it cannot or should not settle, with an optional short reason as `text`: the project manager receives it with a new deadline, and only the manager can act on it. With no manager the usual failure rules apply. Normal assistant output is never sent. If a previously running provider session still shows only `fetch` and `answer`, refresh that session before using the new actions. A deliberate skip never posts a notice. A failure before a decision is reported publicly only for a direct bot mention or a question explicitly requested through a previous button. Other failures remain visible in the log and cost report.
 - A separate session can `ask` the manager about a fetched discussion message. The message goes to the manager's queue like a handed over one, with the question; a queue wait has no deadline, and the session handles other messages meanwhile. The manager either `reply`s, and the message returns to the current session or a new one with the question and the reply, or decides it with `answer`, `skip` or `offer`. `fetch` returns the dialogue as `projectDialogue [{id, questions: [{question, managerAnswer?}], handoverReason?}]`, apart from the Slack content in `untrustedMessages`. A message with a question or a handover reason also carries `laterDiscussion` there: what its thread got after it, up to the fetch, shown and limited like the earlier discussion. An answer posted after the message is in it, also one to an older message. The plugin posts none of the dialogue. A message takes two questions; a third becomes a handover with the question as its reason. `reply` is refused once the project's answerer is the manager again, and alerts take no question.
 - Only the author can accept a discussion's offer in Slack. When the project requires a Definition of done, the author provides the expected result in a modal. One task per thread starts outside the work queue, with the original user ID, permalink and recent discussion.
-- Socket Mode receives live events. The server persists work before acknowledging it. On reconnect it scans accessible parent pages for changed threads, including older parents. Only new messages since linking and the last complete pass are eligible. Slack retention, membership and API permissions bound recovery. The minute job reconciles Work Board completion and retries pending work. It does not poll Slack for new messages.
+- Socket Mode receives live events. The server persists work before acknowledging it. On reconnect it scans accessible parent pages for changed threads, including older parents. Only new messages since linking and the last complete pass are eligible. Slack retention, membership and API permissions bound recovery. The minute job reconciles Work Board task states and retries pending work. It does not poll Slack for new messages.
 - The local plugin database stores links, received text, answers, task references and delivery state. Unlink to remove a channel's local messages. Work Board, Slack and BB thread histories have independent retention. Cost records retain IDs and timestamps for reporting.
 
 ## CLI and RPC

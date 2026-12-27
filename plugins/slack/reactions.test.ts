@@ -1,7 +1,9 @@
 import { expect, it, onTestFinished, vi } from "vitest";
 import { taskState } from "./board";
 import { fixture, identity, message, project } from "./fixture";
+import { Intake } from "./intake";
 import { SlackError } from "./slack";
+import { Store } from "./store";
 
 const root = "10.000010";
 const working = { channel: "CONE", timestamp: root, name: "workingonit" };
@@ -40,13 +42,100 @@ it("marks the parent of a request once per role change, including cancellation a
   f.call.mockClear();
   await f.sync("building");
   await f.sync("shipped");
-  await f.drain();
   expect(f.call.mock.calls).toEqual([
     ["reactions.remove", done],
     ["reactions.add", working],
     ["reactions.remove", working],
     ["reactions.add", done],
   ]);
+});
+
+const roles = {
+  planningStatus: "shaping",
+  inProgressStatus: "building",
+  reviewStatus: "checking",
+  doneStatus: "shipped",
+  canceledStatus: "abandoned",
+};
+const taken = "Задача EXA-1 взята в работу.";
+const completed = "Задача EXA-1 выполнена.";
+const canceled = "Задача EXA-1 отменена.";
+
+async function withRoles() {
+  const f = await linked();
+  f.harness.sdk.stub("plugins.callRpc", async ({ method }) =>
+    method === "listProjects" ? { projects: [{ ...project, workflowPolicy: roles }] } : { tasks: [f.task] },
+  );
+  const posted = () =>
+    f.call.mock.calls.filter(([m]) => m === "chat.postMessage").map(([, args]) => String(args?.text));
+  /** The messages the thread gets for these moves. */
+  const move = async (...statuses: string[]) => {
+    f.call.mockClear();
+    for (const status of statuses) {
+      await f.sync(status);
+      await f.drain();
+    }
+    return posted();
+  };
+  return { ...f, posted, move };
+}
+
+it.each(["shaping", "building"])("tells the thread once that the task was taken in %s", async (status) => {
+  const f = await withRoles();
+  expect(await f.move(status, status)).toEqual([taken]);
+  expect(f.call.mock.calls).toContainEqual(["reactions.add", working]);
+});
+
+it.each([[[]], [["building"]], [["shaping", "checking"]]])(
+  "tells the thread once about a cancellation after %j and drops the mark",
+  async (before) => {
+    const f = await withRoles();
+    await f.move(...before);
+    expect(await f.move("abandoned", "abandoned")).toEqual([canceled]);
+    expect(f.call.mock.calls.filter(([m]) => m === "reactions.add")).toEqual([]);
+    if (before.at(-1) === "building") expect(f.call).toHaveBeenCalledWith("reactions.remove", working);
+  },
+);
+
+it("repeats no state, also after a restart, and reports a task taken again", async () => {
+  const f = await withRoles();
+  expect(await f.move("shaping", "building", "checking", "shaping", "incoming", "building")).toEqual([taken]);
+  f.call.mockClear();
+  const restarted = new Intake(new Store(f.bb), f.intake.board, f.api, identity);
+  await restarted.complete();
+  await restarted.drain(f.error);
+  expect(f.posted()).toEqual([]);
+  expect(await f.move("shipped")).toEqual([completed]);
+  expect(f.call).toHaveBeenCalledWith("reactions.add", done);
+  expect(await f.move("checking", "shipped")).toEqual([]);
+  expect(await f.move("building", "shipped")).toEqual([taken, completed]);
+  expect(await f.move("abandoned", "incoming", "abandoned")).toEqual([canceled]);
+  expect(await f.move("shaping", "abandoned")).toEqual([taken, canceled]);
+});
+
+it("sends every change queued before a delayed delivery", async () => {
+  const f = await withRoles();
+  for (const status of ["building", "shipped", "building"]) await f.sync(status);
+  expect(await f.move("building")).toEqual([taken, completed, taken]);
+});
+
+// A card linked before 0.7.0 has no stored state; `done` says whether its completion was told.
+it.each([
+  { done: 0, moves: ["building", "checking", "building"], posts: [] },
+  { done: 0, moves: ["checking", "building"], posts: [] },
+  { done: 0, moves: ["incoming", "building"], posts: [taken] },
+  { done: 0, moves: ["abandoned"], posts: [] },
+  { done: 0, moves: ["shipped"], posts: [completed] },
+  { done: 1, moves: ["shipped", "checking", "shipped"], posts: [] },
+  { done: 1, moves: ["building"], posts: [] },
+  { done: 1, moves: ["checking", "shipped"], posts: [] },
+  { done: 1, moves: ["checking", "building", "shipped"], posts: [taken, completed] },
+  { done: 1, moves: ["incoming", "shipped"], posts: [] },
+  { done: 1, moves: ["shipped", "building"], posts: [taken] },
+])("sends nothing about the past of a task linked before the update: $done $moves", async ({ done, moves, posts }) => {
+  const f = await withRoles();
+  f.store.run("UPDATE cards SET state=NULL,done=?", done);
+  expect(await f.move(...moves)).toEqual(posts);
 });
 
 it("resolves Work Board defaults, null roles and unlisted statuses", () => {
@@ -124,7 +213,7 @@ it("defers a slow backlog of reactions while all completion notices are ready to
     throw new Error("timeout");
   });
   await f.sync("delivered");
-  expect(f.store.all("SELECT * FROM outbox WHERE kind='completed'")).toHaveLength(3);
+  expect(f.store.all("SELECT * FROM outbox WHERE kind LIKE 'done-%'")).toHaveLength(3);
   expect(f.call).toHaveBeenCalledTimes(2);
   f.call.mockClear().mockResolvedValue({ ok: true });
   await f.sync("delivered");
