@@ -80,6 +80,18 @@ async function setup(options: { mode?: "test" | "autonomous"; project?: string |
 }
 
 describe("one Oracle session per card", () => {
+  it("returns the brief's question when the first turn ended before the session was bound", async () => {
+    const f = await setup();
+    f.harness.sdk.stub("threads.list", async () => [{ ...f.thread("thr_oracle_1"), activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activeWorkflowCount: 0 } }]);
+    f.harness.sdk.stub("threads.events.list", async () => [
+      { seq: 3, type: "turn/completed", data: {}, scope: { kind: "turn", turnId: "turn_1" } },
+      { seq: 2, type: "turn/input/accepted", data: { clientRequestId: "req_1" }, scope: { kind: "turn", turnId: "turn_1" } },
+      { seq: 1, type: "client/turn/requested", data: { requestId: "req_1", input: [{ type: "text", text: f.starts[0]!.brief }] }, scope: { kind: "thread" } },
+    ]);
+    const question = await f.ask(f.card());
+    await vi.waitFor(() => expect(f.route(question.id)).toMatchObject({ state: "released", reason: "turn_ended_unanswered" }));
+  });
+
   it("starts one session for the questions asked before it returns, and another for another card", async () => {
     const f = await setup();
     const held = gate();

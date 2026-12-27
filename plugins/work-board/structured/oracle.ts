@@ -3,8 +3,9 @@ import type { TaskQuestion } from "../shared/contract";
 import { OPEN_QUESTION_SQL } from "../shared/questions";
 import { isSideChatShapedThread } from "../shared/side-chat";
 import { closedSql } from "../db/status-sql";
-import { isDefiniteSendFailure } from "../steer";
+import { historyLimits, isDefiniteSendFailure } from "../steer";
 import { callTierStart, reasonCodeOf } from "../schedule/policy";
+import { deliveredTexts } from "../shared/delivered-texts";
 import { errorMessage } from "../shared/errors";
 import { ORACLE_NAMES, type OracleAudience, type OracleSessionType } from "../shared/oracle";
 import { ORACLE_ANSWER_INSTRUCTIONS, ORACLE_ANSWER_TOOL, ORACLE_PREFIX } from "./oracle-batch";
@@ -375,8 +376,8 @@ async function startSession(bb: BbPluginApi, first: OracleSnapshot, closedBefore
     const { route } = first;
     if (route) {
       settleAccepted(bb, route);
-      // A first turn that failed before the binding found no route of its own.
-      void read.then(thread => { if (thread?.status === "error") returnToOwner(bb, route, "thread_failed"); });
+      // A first turn that failed or ended before the binding found no route of its own.
+      void read.then(thread => thread?.status === "error" ? void returnToOwner(bb, route, "thread_failed") : onThreadIdle(bb, threadId));
     }
     bb.realtime.publish("tasks:changed", { taskId, projectId: trackerId });
     return threadId;
@@ -433,9 +434,62 @@ export function onThreadFailed(bb: BbPluginApi, thread: Lifecycle): void {
   }
 }
 
+const TURN_PAGE = 100;
+const TURN_PAGES = 5;
+
+/** The routed revisions an ended turn of the session took. A copy still queued, or taken by a turn that has not completed, is not among them. */
+async function takenByEndedTurn(bb: BbPluginApi, threadId: string, rows: readonly RouteRow[]): Promise<RouteRow[]> {
+  const waiting = new Set(rows);
+  const taken: RouteRow[] = [];
+  const ended = new Set<string>();
+  const turnOfRequest = new Map<string, string>();
+  let beforeSeq: string | undefined;
+  // Newest first, so a turn's completion and acceptance are read before the request that carried the text.
+  for (let page = 0; page < TURN_PAGES && waiting.size; page++) {
+    const events = await bb.sdk.threads.events.list({ threadId, types: ["turn/completed", "turn/input/accepted", "client/turn/requested"], order: "desc", limit: String(TURN_PAGE), ...(beforeSeq ? { beforeSeq } : {}), signal: AbortSignal.timeout(historyLimits.readTimeoutMs) });
+    for (const event of events) {
+      const data = event.data as { requestId?: string; clientRequestId?: string };
+      if (event.type === "client/turn/requested") {
+        const turn = turnOfRequest.get(data.requestId ?? "");
+        if (!turn || !ended.has(turn)) continue;
+        const texts = deliveredTexts(data);
+        for (const row of waiting) {
+          if (!texts.some(text => text.includes(`"questionId":"${row.question_id}","revision":${row.revision},`))) continue;
+          waiting.delete(row);
+          taken.push(row);
+        }
+      } else if (event.scope.kind === "turn") {
+        if (event.type === "turn/completed") ended.add(event.scope.turnId);
+        else if (data.clientRequestId) turnOfRequest.set(data.clientRequestId, event.scope.turnId);
+      }
+    }
+    if (events.length < TURN_PAGE) break;
+    beforeSeq = String(events.at(-1)!.seq);
+  }
+  return taken;
+}
+
+/**
+ * The assigned session ended a turn: each still-open question that an ended turn took goes back to the owner, or it would stay with Oracle
+ * for good. A session that runs again, or has background work, ends another turn later and is judged then.
+ */
+export async function onThreadIdle(bb: BbPluginApi, threadId: string): Promise<void> {
+  const rows = liveRoutesOf(bb.storage.database(), threadId);
+  if (!rows.length) return;
+  try {
+    const [thread] = await bb.sdk.threads.list({ threadIds: [threadId], limit: 1, includeHidden: true });
+    if (thread?.id !== threadId || (thread.status !== "idle" && thread.status !== "error")) return;
+    const { activeBackgroundAgentCount, activeBackgroundCommandCount, activeWorkflowCount } = thread.activity;
+    if (activeBackgroundAgentCount + activeBackgroundCommandCount + activeWorkflowCount > 0) return;
+    for (const row of await takenByEndedTurn(bb, threadId, rows)) returnToOwner(bb, refOf(row), "turn_ended_unanswered");
+  } catch (error) {
+    bb.log.warn(`oracle_turn_check_failed thread=${threadId} cause=${errorMessage(error).slice(0, 80)}`);
+  }
+}
+
 /**
  * Once per plugin activation: reads each Oracle session whose history has no end, sends again what was never submitted, and reads the assigned
- * thread once for every still-open assigned or in-flight revision. Definitive evidence returns the revision to the owner; an inconclusive read keeps it and says so. Nothing here resends an in-flight row.
+ * thread once for every still-open assigned or in-flight revision. Definitive evidence returns the revision to the owner; an inconclusive read keeps it and says so. A usable session is judged as if its turn had just ended, for an end missed while the plugin was not loaded. Nothing here resends an in-flight row.
  */
 export async function recoverOracle(bb: BbPluginApi, snapshotOf: (questionId: string) => OracleSnapshot | undefined): Promise<void> {
   const db = bb.storage.database();
@@ -459,6 +513,7 @@ export async function recoverOracle(bb: BbPluginApi, snapshotOf: (questionId: st
     const evidence = evidenceOf(await readThread(bb, row.thread_id), row);
     if (evidence.kind === "absent") dropRoute(bb, ref, row.thread_id, evidence);
     else if (evidence.kind === "inconclusive") bb.log.warn(`oracle_recovery_inconclusive question=${row.question_id} revision=${row.revision} cause=${evidence.reason}`);
+    else await onThreadIdle(bb, row.thread_id);
   })]);
 }
 

@@ -4,7 +4,7 @@ import { createStore, registerTasksApi } from "../api";
 import { registerTasksCli } from "../cli";
 import { captureProject } from "../archive/storage";
 import { oracleAnswerProven } from "../db/oracle-routes";
-import { ORACLE_ANSWER_INSTRUCTIONS, ORACLE_ANSWER_TOOL, ORACLE_PREFIX, onThreadFailed, onThreadGone } from "./oracle";
+import { ORACLE_ANSWER_INSTRUCTIONS, ORACLE_ANSWER_TOOL, ORACLE_PREFIX, onThreadFailed, onThreadGone, onThreadIdle } from "./oracle";
 import { registerOracleAnswerTool } from "./oracle-tool";
 import { answerProvenanceBlock } from "../active-limit/resolution/install";
 import { createStructuredStore } from "./store";
@@ -679,5 +679,93 @@ describe("shared stores", () => {
   it("does not create a second structured store with different behavior", () => {
     const f = setup();
     expect(createStructuredStore(f.bb, f.store).listQuestions(f.task.id)).toEqual([]);
+  });
+});
+
+describe("an Oracle turn that ends without an answer", () => {
+  /** The host's view of the Oracle session: its state, and the turns that accepted the messages sent to it. */
+  function withTurns(f: ReturnType<typeof setup>) {
+    const host = { status: "idle", background: 0 };
+    const events: Array<{ seq: number; type: string; data: unknown; scope: { kind: string; turnId?: string } }> = [];
+    const push = (type: string, data: unknown, turnId?: string) => events.push({ seq: events.length + 1, type, data, scope: turnId ? { kind: "turn", turnId } : { kind: "thread" } });
+    f.harness.sdk.stub("threads.list", async () => [makeThreadResponse({ id: ORACLE, projectId: PROJECT, status: host.status as "idle", activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: host.background, activeWorkflowCount: 0 } } as never)]);
+    f.harness.sdk.stub("threads.events.list", async ({ types, beforeSeq, limit }: { types: string[]; beforeSeq?: string; limit: string }) =>
+      events.filter(event => types.includes(event.type) && (beforeSeq === undefined || event.seq < Number(beforeSeq))).reverse().slice(0, Number(limit)));
+    /** A turn takes the message that was sent at this position; it stays open until `end`. */
+    const take = (sent: number, turnId = `turn_${sent}`) => {
+      push("client/turn/requested", { requestId: `req_${sent}`, input: [{ type: "text", text: f.sends()[sent]!.input[0]!.text }] });
+      push("turn/input/accepted", { clientRequestId: `req_${sent}` }, turnId);
+      return { end: () => push("turn/completed", {}, turnId) };
+    };
+    const idle = () => onThreadIdle(f.bb, ORACLE);
+    return { host, take, idle };
+  }
+
+  it("returns the taken question to the owner at once and logs why", async () => {
+    const f = setup();
+    const turns = withTurns(f);
+    const { question } = await f.ask();
+    await f.delivered(question.id);
+    turns.take(0).end();
+    await turns.idle();
+    expect(f.route(question.id)).toMatchObject({ state: "released", reason: "turn_ended_unanswered" });
+    expect(await f.counts()).toMatchObject({ unanswered: 1, waitingOnOwner: true });
+    expect(f.harness.logEntries.map(entry => entry.message)).toContain(`oracle_returned_to_owner question=${question.id} revision=1 reason=turn_ended_unanswered`);
+  });
+
+  it("keeps a question that waits for a later turn, or whose turn still runs", async () => {
+    const f = setup();
+    const turns = withTurns(f);
+    const first = (await f.ask("First?")).question;
+    await f.delivered(first.id);
+    const second = (await f.ask("Second?")).question;
+    await f.delivered(second.id);
+    const running = turns.take(0);
+    await turns.idle();
+    expect(f.route(first.id)).toMatchObject({ state: "assigned" });
+    running.end();
+    await turns.idle();
+    expect(f.route(first.id)).toMatchObject({ state: "released" });
+    expect(f.route(second.id)).toMatchObject({ state: "assigned" });
+  });
+
+  it("keeps the question while the session has background work or runs again", async () => {
+    const f = setup();
+    const turns = withTurns(f);
+    const { question } = await f.ask();
+    await f.delivered(question.id);
+    turns.take(0).end();
+    turns.host.background = 1;
+    await turns.idle();
+    turns.host.background = 0;
+    turns.host.status = "active";
+    await turns.idle();
+    expect(f.route(question.id)).toMatchObject({ state: "assigned" });
+    turns.host.status = "idle";
+    await turns.idle();
+    expect(f.route(question.id)).toMatchObject({ state: "released" });
+  });
+
+  it("leaves an answered question with its answer", async () => {
+    const f = setup();
+    const turns = withTurns(f);
+    const { question } = await f.ask();
+    await f.delivered(question.id);
+    const turn = turns.take(0);
+    await f.answer({ questionId: question.id, revision: 1, selectedOptionIds: [question.options[0]!.id] });
+    turn.end();
+    await turns.idle();
+    expect(f.route(question.id)).toMatchObject({ state: "answered", reason: null });
+    expect(f.questionOf(question.id)).toMatchObject({ answeredBy: "Oracle" });
+  });
+
+  it("judges a turn that ended while the plugin was not loaded at the next activation", async () => {
+    const f = setup();
+    const turns = withTurns(f);
+    const { question } = await f.ask();
+    await f.delivered(question.id);
+    turns.take(0).end();
+    await f.structured.recoverOracleRoutes();
+    expect(f.route(question.id)).toMatchObject({ state: "released", reason: "turn_ended_unanswered" });
   });
 });

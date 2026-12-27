@@ -41,7 +41,7 @@ import { sweepAutoLimits } from "./active-limit/auto";
 import { registerActiveCardGate } from "./active-limit/gate-rpc";
 import { registerCloseApprovedAttemptTool } from "./active-limit/resolution/tool";
 import { registerCloseGrantTool } from "./active-limit/resolution/grant-tool";
-import { onThreadFailed, onThreadGone } from "./structured/oracle";
+import { onThreadFailed, onThreadGone, onThreadIdle } from "./structured/oracle";
 import { registerOracleAnswerTool } from "./structured/oracle-tool";
 import { recoverScheduledStarts, sweepScheduledStarts } from "./schedule/service";
 import { cancelPendingSchedules } from "./schedule/store";
@@ -98,6 +98,7 @@ export default async function plugin(bb: BbPluginApi) {
   const oracle = registerOracleAnswerTool(bb, store);
   for (const event of ["thread.archived", "thread.deleted"] as const) bb.events.on(event, ({ thread }) => onThreadGone(bb, thread, event === "thread.archived" ? "archived" : "deleted"));
   bb.events.on("thread.failed", ({ thread }) => onThreadFailed(bb, thread));
+  bb.events.on("thread.idle", ({ thread }) => onThreadIdle(bb, thread.id));
   void oracle.recoverOracleRoutes().catch((error: unknown) => bb.log.warn(`Oracle recovery failed: ${String(error)}`));
   registerMentions(bb, store);
   planDebtService(bb, store.tasks).register();
