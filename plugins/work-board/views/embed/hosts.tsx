@@ -1,5 +1,7 @@
 import { openSeparateLink, separateLinkUrl } from "../../components/markdown-links";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { HostFilePreview } from "../../components/open-attachment";
+import type { ExperimentalLiveFileTarget } from "@get-bb/plugin-sdk/app";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { TASK_KEY_PATTERN, ThreadBoard, type OpenTaskRequest } from "./index.js";
 const TASK_LINK = /^\/plugins\/work-board\/work-board\/task\/([^/?#]+)(\/plan(?![^/?#]))?/;
@@ -20,6 +22,8 @@ export const HOST_THREAD_ATTRIBUTE = "data-thread-id";
 export const HOST_READY_ATTRIBUTE = "data-work-board-ready";
 /** Asks the host to open a web link in its own surface; the host calls preventDefault when it did. */
 export const HOST_OPEN_URL_EVENT = "work-board:open-url";
+/** Asks the host to show a file in its own preview (`detail: { target }`); the host calls preventDefault when it did. */
+export const HOST_OPEN_FILE_EVENT = "work-board:open-file";
 export const HOST_TASK_ATTRIBUTE = "data-task-key";
 export const HOST_REQUEST_ATTRIBUTE = "data-task-request";
 export const HOST_VIEW_ATTRIBUTE = "data-task-view";
@@ -89,8 +93,11 @@ function HostedBoard({ host }: { host: Host }) {
     element.addEventListener("click", onClick, true);
     return () => element.removeEventListener("click", onClick, true);
   }, []);
+  // The overlay has no file preview either, so a text attachment is offered to the host before it downloads.
+  const openFile = useCallback((target: ExperimentalLiveFileTarget) =>
+    root.current?.dispatchEvent(new CustomEvent(HOST_OPEN_FILE_EVENT, { bubbles: true, cancelable: true, detail: { target } })) === false, []);
   // bb scopes Work Board's stylesheet to nodes marked with its plugin id; the host node belongs to another plugin.
-  return <div ref={root} data-bb-plugin="work-board" className="h-full min-h-0" onClick={(event) => openSeparateLink(event)} onAuxClick={(event) => openSeparateLink(event)}><ThreadBoard threadId={host.threadId} target={target} /></div>;
+  return <div ref={root} data-bb-plugin="work-board" className="h-full min-h-0" onClick={(event) => openSeparateLink(event)} onAuxClick={(event) => openSeparateLink(event)}><HostFilePreview.Provider value={openFile}><ThreadBoard threadId={host.threadId} target={target} /></HostFilePreview.Provider></div>;
 }
 
 function taskLink(href: string): { taskKey: string; view: "plan" | undefined } | null {

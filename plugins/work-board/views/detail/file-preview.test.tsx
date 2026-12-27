@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { makeTask, rpcInput, taskTab } from "../../test-fixtures.js";
 import { attachmentDownloadUrl } from "../../shared/attachments.js";
@@ -27,9 +28,10 @@ const comment = {
   threadTitle: null, provider: null, evidence: false, decision: false, decisionDelivery: null, notifiedCount: 0, createdAt: "2026-07-15T00:00:00.000Z",
 };
 
-function render(surface: "page" | "tab", panel: boolean) {
+function render(surface: "page" | "tab" | "hosted", panel: boolean) {
   const options = {
     openFilePreview: () => panel,
+    sdk: { threads: { get: async () => makeThreadResponse({ id: "thr_example", projectId: "proj_example" }) } },
     rpc: {
       listTaskDependencies: () => ({ blockedBy: [], blocks: [] }),
       listProjects: () => ({ projects: [{ id: PROJECT_ID, name: "Example", prefix: "TSK", nextTaskNumber: 6, color: "blue", folderId: null, linkedBbProjectId: null, planning: "optional", createdAt: "2026-07-15T00:00:00.000Z" }] }),
@@ -47,12 +49,15 @@ function render(surface: "page" | "tab", panel: boolean) {
       listCommentThreads: () => ({ threads: [], complete: true }),
       listBbProjects: () => ({ bbProjects: [] }),
       listTaskCardMeta: () => ({ metadata: [] }),
+      questionCounts: () => ({ counts: [] }),
+      threadTasks: () => ({ tasks: [] }),
       previewAttachment: (input: unknown) => {
         const id = String(rpcInput(input).attachmentId);
         return { fileName: `${id}.txt`, isImage: false, target: id === "archive" ? null : { hostId: "host_example", path: `/data/${id}.txt` } };
       },
     },
   };
+  if (surface === "hosted") return renderSlot(app.appOverlays.find((registration) => registration.id === "board-hosts")!, {}, options);
   return surface === "page"
     ? renderSlot(app.navPanels[0]!, { subPath: "task/TSK-5" }, options)
     : renderSlot(taskTab(app), { threadId: "thr_example", environment: null }, { ...options, experimental_fixedTabTarget: { tabId: "task", target: { taskKey: "TSK-5" } } });
@@ -84,4 +89,24 @@ describe.each(["page", "tab"] as const)("attachment files in the card on the %s"
     fireEvent.click(await slot.findByRole("link", { name: /report\.md/ }));
     await waitFor(() => expect(saveFile).toHaveBeenCalledWith({ url: attachmentDownloadUrl("card"), fileName: "card.txt" }));
   });
+});
+
+it("asks the host of a hosted board to show a text file, and downloads it when the host does not", async () => {
+  const host = document.body.appendChild(document.createElement("div"));
+  for (const [name, value] of [["data-work-board-host", "board"], ["data-thread-id", "thr_example"], ["data-task-key", "TSK-5"]] as const) host.setAttribute(name, value);
+  const asked: unknown[] = [];
+  const take = (event: Event) => { asked.push((event as CustomEvent<{ target: unknown }>).detail.target); event.preventDefault(); };
+  host.addEventListener("work-board:open-file", take);
+  try {
+    render("hosted", false);
+    const link = await waitFor(() => within(host).getByRole("link", { name: /report\.md/ }));
+    fireEvent.click(link);
+    await waitFor(() => expect(asked).toEqual([target("card")]));
+    expect(saveFile).not.toHaveBeenCalled();
+    host.removeEventListener("work-board:open-file", take);
+    fireEvent.click(link);
+    await waitFor(() => expect(saveFile).toHaveBeenCalledWith({ url: attachmentDownloadUrl("card"), fileName: "card.txt" }));
+  } finally {
+    host.remove();
+  }
 });
