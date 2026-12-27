@@ -10,6 +10,14 @@ export const buildTimeMigrations = [
   "CREATE TABLE IF NOT EXISTS ci_attempt_times (repository TEXT NOT NULL, run_id INTEGER NOT NULL, attempt INTEGER NOT NULL, head_sha TEXT NOT NULL, pull_requests TEXT NOT NULL, started_at INTEGER, completed_at INTEGER, queue TEXT NOT NULL, measured INTEGER NOT NULL, excluded INTEGER NOT NULL, PRIMARY KEY (repository, run_id, attempt))",
   // The continuous span of run history that has been noted in ci_attempt_times.
   "CREATE TABLE IF NOT EXISTS ci_attempt_coverage (repository TEXT PRIMARY KEY, since TEXT NOT NULL, until TEXT NOT NULL, stale_windows INTEGER NOT NULL)",
+  // buildTimes.v1 looks a commit or a PR up through an index, not through every attempt of the repository.
+  "CREATE INDEX IF NOT EXISTS ci_attempt_times_sha ON ci_attempt_times (repository, head_sha)",
+  // One row per PR of an attempt. The triggers keep it in step with ci_attempt_times.pull_requests, also under an older plugin version.
+  "CREATE TABLE IF NOT EXISTS ci_attempt_pulls (repository TEXT NOT NULL, number INTEGER NOT NULL, run_id INTEGER NOT NULL, attempt INTEGER NOT NULL, PRIMARY KEY (repository, number, run_id, attempt)) WITHOUT ROWID",
+  "INSERT OR IGNORE INTO ci_attempt_pulls SELECT t.repository, linked.value, t.run_id, t.attempt FROM ci_attempt_times AS t, json_each(t.pull_requests) AS linked",
+  "CREATE TRIGGER IF NOT EXISTS ci_attempt_pulls_inserted AFTER INSERT ON ci_attempt_times BEGIN INSERT OR IGNORE INTO ci_attempt_pulls SELECT NEW.repository, value, NEW.run_id, NEW.attempt FROM json_each(NEW.pull_requests); END",
+  "CREATE TRIGGER IF NOT EXISTS ci_attempt_pulls_updated AFTER UPDATE OF pull_requests ON ci_attempt_times WHEN NEW.pull_requests IS NOT OLD.pull_requests BEGIN INSERT OR IGNORE INTO ci_attempt_pulls SELECT NEW.repository, value, NEW.run_id, NEW.attempt FROM json_each(NEW.pull_requests); END",
+  "CREATE TRIGGER IF NOT EXISTS ci_attempt_pulls_deleted AFTER DELETE ON ci_attempt_times BEGIN DELETE FROM ci_attempt_pulls WHERE repository = OLD.repository AND number IN (SELECT value FROM json_each(OLD.pull_requests)) AND run_id = OLD.run_id AND attempt = OLD.attempt; END",
 ];
 
 export const buildTimesInputSchema = z.object({
@@ -81,27 +89,46 @@ export function createBuildTimes(database: ReturnType<BbPluginApi["storage"]["da
   const get = (repository: string, runId: number, attempt: number) => select.get(repository, runId, attempt) as Row | undefined;
   const insert = (repository: string, runId: number, attempt: number, headSha: string, pullRequests: string) =>
     database.prepare("INSERT INTO ci_attempt_times VALUES (?, ?, ?, ?, ?, NULL, NULL, '[]', 0, 0)").run(repository, runId, attempt, headSha, pullRequests);
+  // Plain arrays: a publication reads tens of thousands of rows, and objects for them cost as much as the point reads they replace.
+  const storedRuns = database.prepare("SELECT run_id, attempt, head_sha, pull_requests, measured, excluded FROM ci_attempt_times WHERE repository = ? AND run_id IN (SELECT value FROM json_each(?))").raw();
   const coverage = (repository: string) => database.prepare("SELECT since, until, stale_windows FROM ci_attempt_coverage WHERE repository = ?").get(repository.toLowerCase()) as Coverage | undefined;
 
   /** Records which attempts exist. Never changes times. */
   const note = database.transaction((repository: string, runs: NotedRun[]) => {
     const repo = repository.toLowerCase();
+    // One read for the whole call: a publication notes the whole history, and nearly all of it is stored already.
+    type Known = Pick<Row, "head_sha" | "pull_requests" | "measured" | "excluded">;
+    const rows = new Map<string, Known>((storedRuns.all(repo, JSON.stringify(runs.map((run) => run.id))) as [number, number, string, string, number, number][])
+      .map(([runId, attempt, head_sha, pull_requests, measured, excluded]) => [`${runId}/${attempt}`, { head_sha, pull_requests, measured, excluded }]));
     for (const run of runs) {
       const last = run.run_attempt ?? 1, sha = run.head_sha ?? "";
       const pullRequests = pullRequestsOf(run.event, run.head_branch, run.pull_requests ?? []);
       for (let attempt = 1; attempt <= last; attempt++) {
-        const row = get(repo, run.id, attempt);
+        const key = `${run.id}/${attempt}`;
+        let row = rows.get(key);
         // A skipped or draft-deferred verdict is about the latest attempt only; earlier ones stay known.
         if (attempt === last && run.conclusion === "skipped" && !row?.measured) {
           if (row) database.prepare("DELETE FROM ci_attempt_times WHERE repository = ? AND run_id = ? AND attempt = ?").run(repo, run.id, attempt);
+          rows.delete(key);
           continue;
         }
-        if (!row) insert(repo, run.id, attempt, sha, JSON.stringify([...new Set(pullRequests)]));
+        if (!row) {
+          row = { head_sha: sha, pull_requests: JSON.stringify([...new Set(pullRequests)]), measured: 0, excluded: 0 };
+          insert(repo, run.id, attempt, row.head_sha, row.pull_requests);
+          rows.set(key, row);
+        } else {
+          const added = union(row.pull_requests, pullRequests);
+          if (added || (!row.head_sha && sha)) {
+            row.pull_requests = added ?? row.pull_requests;
+            row.head_sha ||= sha;
+            database.prepare("UPDATE ci_attempt_times SET pull_requests = ?, head_sha = ? WHERE repository = ? AND run_id = ? AND attempt = ?").run(row.pull_requests, row.head_sha, repo, run.id, attempt);
+          }
+        }
         // A confirmed deferral stays one: later listings and draft settings never return the attempt.
-        if (attempt === last && run.draftDeferred) database.prepare("UPDATE ci_attempt_times SET excluded = 1 WHERE repository = ? AND run_id = ? AND attempt = ?").run(repo, run.id, attempt);
-        if (!row) continue;
-        const added = union(row.pull_requests, pullRequests);
-        if (added || (!row.head_sha && sha)) database.prepare("UPDATE ci_attempt_times SET pull_requests = ?, head_sha = ? WHERE repository = ? AND run_id = ? AND attempt = ?").run(added ?? row.pull_requests, row.head_sha || sha, repo, run.id, attempt);
+        if (attempt === last && run.draftDeferred && !row.excluded) {
+          row.excluded = 1;
+          database.prepare("UPDATE ci_attempt_times SET excluded = 1 WHERE repository = ? AND run_id = ? AND attempt = ?").run(repo, run.id, attempt);
+        }
       }
     }
   });
@@ -143,8 +170,10 @@ export function createBuildTimes(database: ReturnType<BbPluginApi["storage"]["da
     report(repository: string, refs: string[], live: { polledAt: string | null; truncated: boolean }, refreshSeconds: number, now: number): BuildTimes {
       const shas = refs.flatMap((ref) => ref.startsWith("sha:") ? [ref.slice(4).toLowerCase()] : []);
       const numbers = refs.flatMap((ref) => ref.startsWith("pr:") ? [Number(ref.slice(3))] : []);
-      const rows = database.prepare("SELECT * FROM ci_attempt_times WHERE repository = ? AND excluded = 0 AND (head_sha IN (SELECT value FROM json_each(?)) OR EXISTS (SELECT 1 FROM json_each(pull_requests) AS linked WHERE linked.value IN (SELECT value FROM json_each(?))))")
-        .all(repository.toLowerCase(), JSON.stringify(shas), JSON.stringify(numbers)) as Row[];
+      // Each kind of ref has its own index; `rowid IN` returns an attempt found by both once.
+      const repo = repository.toLowerCase();
+      const rows = database.prepare("SELECT * FROM ci_attempt_times WHERE excluded = 0 AND rowid IN (SELECT rowid FROM ci_attempt_times WHERE repository = ? AND head_sha IN (SELECT value FROM json_each(?)) UNION ALL SELECT t.rowid FROM ci_attempt_pulls AS p CROSS JOIN ci_attempt_times AS t ON t.repository = p.repository AND t.run_id = p.run_id AND t.attempt = p.attempt WHERE p.repository = ? AND p.number IN (SELECT value FROM json_each(?)))")
+        .all(repo, JSON.stringify(shas), repo, JSON.stringify(numbers)) as Row[];
       const byRef = new Map<string, Row[]>();
       const add = (ref: string, row: Row) => { const list = byRef.get(ref); if (list) list.push(row); else byRef.set(ref, [row]); };
       for (const row of rows) {
