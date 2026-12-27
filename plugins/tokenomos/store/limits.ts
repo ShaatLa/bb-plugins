@@ -33,6 +33,23 @@ const hourly = (db: Database, provider: string, from: number, to: number) =>
 const raw = (db: Database, provider: string, from: number, to: number) => from >= to ? []
   : db.prepare(`SELECT ${SUMS},COUNT(*) calls FROM usage_raw WHERE provider=? AND ts>=? AND ts<? GROUP BY model,tier,band`).all(provider, from, to) as SpendRow[];
 
+/**
+ * The hourly ranges and history checks of one limits computation: windows that share a provider and bounds read them
+ * once. Never keep it for a later computation, which must see new spend.
+ */
+export function limitReads(db: Database) {
+  const hours = new Map<string, SpendRow[]>(), history = new Map<string, boolean>();
+  const once = <T>(kept: Map<string, T>, key: string, read: () => T) => {
+    if (!kept.has(key)) kept.set(key, read());
+    return kept.get(key)!;
+  };
+  return {
+    hourly: (provider: string, from: number, to: number) => once(hours, `${provider}\0${from}\0${to}`, () => hourly(db, provider, from, to)),
+    historyComplete: (provider: string, asOf: number) => once(history, `${provider}\0${asOf}`, () => historyComplete(db, provider, asOf)),
+  };
+}
+export type LimitReads = ReturnType<typeof limitReads>;
+
 /** Priced spend of some usage rows in a window's model scope, heavy vs other models. */
 function priced(rows: SpendRow[], scope: string | null, heavy: string[], overrides: Overrides) {
   const only = scopeWords(scope);
@@ -53,8 +70,8 @@ const total = (u: WindowUsage) => u.heavy.usd + u.other.usd;
  * API-equivalent spend of one provider since a window start, heavy vs other models. Counts usage outside bb too:
  * the subscription limit does. Hour granularity: the hour the window starts in is counted whole.
  */
-export function windowUsage(db: Database, provider: string, from: number, usedPercent: number, scope: string | null, heavy: string[], overrides: Overrides): WindowUsage {
-  const result = priced(hourly(db, provider, Math.floor(from / HOUR) * HOUR, Infinity), scope, heavy, overrides);
+export function windowUsage(db: Database, provider: string, from: number, usedPercent: number, scope: string | null, heavy: string[], overrides: Overrides, reads = limitReads(db)): WindowUsage {
+  const result = priced(reads.hourly(provider, Math.floor(from / HOUR) * HOUR, Infinity), scope, heavy, overrides);
   const sum = total(result);
   // A window scoped to a heavy model (Claude's Fable week) is all heavy by definition; its share says nothing.
   if (sum > 0 && !scopeWords(scope).some(s => heavy.includes(s))) result.heavyShare = result.heavy.usd / sum;
@@ -67,18 +84,18 @@ export function windowUsage(db: Database, provider: string, from: number, usedPe
  * Raw records are complete from `rawFloor` on (pruning deletes only older ones), so an empty partial hour there means
  * no calls; a partial hour before it cannot be counted exactly and gives null.
  */
-export function exactSpend(db: Database, provider: string, from: number, to: number, scope: string | null, heavy: string[], overrides: Overrides, rawFloor: number) {
+export function exactSpend(db: Database, provider: string, from: number, to: number, scope: string | null, heavy: string[], overrides: Overrides, rawFloor: number, reads = limitReads(db)) {
   const first = Math.ceil(from / HOUR) * HOUR, last = Math.floor(to / HOUR) * HOUR;
   if ((first > from && from < rawFloor) || (last < to && last < rawFloor)) return null;
-  const rows = first > last ? raw(db, provider, from, to) : [...raw(db, provider, from, first), ...hourly(db, provider, first, last), ...raw(db, provider, last, to)];
+  const rows = first > last ? raw(db, provider, from, to) : [...raw(db, provider, from, first), ...reads.hourly(provider, first, last), ...raw(db, provider, last, to)];
   const u = priced(rows, scope, heavy, overrides);
   return { usd: total(u), partial: u.partial };
 }
 
 /** Spend per hour over the last week before `asOf`, in whole hours only, divided by exactly the span they cover. */
-export function recentRate(db: Database, provider: string, asOf: number, scope: string | null, heavy: string[], overrides: Overrides) {
+export function recentRate(db: Database, provider: string, asOf: number, scope: string | null, heavy: string[], overrides: Overrides, reads = limitReads(db)) {
   const first = Math.ceil((asOf - RECENT) / HOUR) * HOUR, last = Math.floor(asOf / HOUR) * HOUR;
-  const u = priced(hourly(db, provider, first, last), scope, heavy, overrides);
+  const u = priced(reads.hourly(provider, first, last), scope, heavy, overrides);
   return { usdPerHour: total(u) / ((last - first) / HOUR), partial: u.partial };
 }
 

@@ -209,3 +209,22 @@ it('prepares the per-call statements once per handler and database, and ignores 
  expect(createStore(db).getCursor('main-call:t')).toMatchObject({ts:5249});expect(createStore(other).getCursor('main-call:t')).toMatchObject({ts:5209});
  other.close();
 });
+
+it('recomputes adjacent and empty compaction intervals in one pass, keeping the previous call of the whole session',()=>{
+ const raw=db.prepare("INSERT INTO usage_raw(key,ts,thread_id,provider,model,prompt_tokens,band) VALUES (?,?,'t','claude-code',?,?,0)");
+ const compaction=db.prepare("INSERT INTO compactions(id,thread_id,at,seq,before_tokens,after_tokens,before_known,after_known) VALUES (?,'t',?,?,30000,10000,1,1)");
+ // before | c1: cache hit, model switch | c2 (empty, same time as c3) | c3: crosses the price band | c4: expired cache, then a hit
+ raw.run('before',1000,'m1',5000);raw.run('hit',2000,'m1',5000);raw.run('switched',2100,'m2',5000);raw.run('cross',3000,'m2',90000);
+ raw.run('expired',3_700_000,'m2',5000);raw.run('warm',3_700_001,'m2',5000);
+ compaction.run('c1',2000,1);compaction.run('c2',3000,2);compaction.run('c3',3000,3);compaction.run('c4',3500,4);
+ const engine=createCompactions(db,createStore(db),()=>time,false);
+ const state=()=>({effects:db.prepare('SELECT compaction_id,model,calls_hit,calls_miss,calls_cross,first_gap_hit FROM compaction_effect ORDER BY compaction_id,model').all(),
+  seen:(db.prepare('SELECT COUNT(*) n FROM compaction_seen').get() as {n:number}).n});
+ const effect=(compaction_id:string,model:string,calls_hit:number,calls_miss:number,calls_cross:number,first_gap_hit:number)=>({compaction_id,model,calls_hit,calls_miss,calls_cross,first_gap_hit});
+ const expected={effects:[effect('c1','m1',1,0,0,1),effect('c1','m2',0,1,0,0),effect('c3','m2',0,0,1,1),effect('c4','m2',1,1,0,0)],seen:5};
+ engine.recompute('t');expect(state()).toEqual(expected);
+ engine.recompute('t');expect(state()).toEqual(expected);
+ // Older raw calls are pruned: the effects counted from them stay.
+ db.prepare('DELETE FROM usage_raw WHERE ts<?').run(2100);
+ engine.recompute('t');expect(state()).toEqual(expected);
+});

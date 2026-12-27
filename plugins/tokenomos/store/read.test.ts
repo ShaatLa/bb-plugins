@@ -8,6 +8,7 @@ import { fixture } from './fixture.js';
 import { rangeBounds, shiftWindow, summary, threadCosts, costSum, costSumSpans, compactionEstimate, compactionsInRange, topThreads, backfillProgress, deliveryUsage, status, type Effect } from './read.js';
 import { createStore } from './write.js';
 import { RECOVERED, ESTIMATED, type UsageRow } from '../contract.js';
+import { recordStatements } from './statements.js';
 
 const HOUR=3_600_000, now=+new Date(2026,10,15,12), overrides={ 'claude-sonnet-5-5': { input: 2,output: 10,cacheRead: 0.1,cacheWriteShort: 2.5,cacheWriteLong: 4 } };
 let db: Database.Database;
@@ -387,4 +388,77 @@ it('returns the list behind the overall saving from one read of events and effec
   const plain=summary(db,{ ...opts,projectId: 'p1' });
   expect(plain).not.toHaveProperty('compactions');
   expect(plain.compactionSavings).toEqual(late.compactionSavings);
+});
+
+describe('costs.sum spans read in one batch', () => {
+  const o={ overrides,now,rawRetentionDays:30 };
+  it('keeps sums and details for several spans in an hour, shared descendants and hours past retention', () => {
+    const store=createStore(db);
+    note('r1'); note('r2','r1'); note('kid','r2'); note('open'); note('old');
+    const old=now-60*24*HOUR, call=(key: string,threadId: string,ts: number,freshIn: number,model='claude-sonnet-5-5') => row(key,{ threadId,ts,freshIn,model });
+    store.applyRows([call('a','r1',now-3*HOUR+60_000,1),call('b','r1',now-3*HOUR+120_000,2),call('c','r1',now-2*HOUR,4),call('d','r2',now-3*HOUR+60_000,8),call('e','kid',now-90*60_000,16,'unpriced'),
+      call('f','open',now-1,32),call('g','old',old+60_000,64),call('h','old',old+40*60_000,128),call('gap','r1',now-3*HOUR+90_000,256)]);
+    db.prepare('INSERT INTO thread_cov(thread_id,partial) VALUES (?,1)').run('open');
+    const spans=[{ threadId:'r1',from:now-3*HOUR,to:now-3*HOUR+90_000 },{ threadId:'r1',from:now-3*HOUR+90_001,to:now-HOUR },{ threadId:'r2',from:now-3*HOUR,to:now-2*HOUR },
+      { threadId:'open',from:now-HOUR,to:null },{ threadId:'old',from:old+30_000,to:old+90_000 },{ threadId:'old',from:old+30*60_000,to:old+50*60_000 }];
+    const sum=(descendants: boolean) => costSumSpans(db,spans,descendants,{ ...o,breakdown:true });
+    const own=sum(false), all=sum(true);
+    // 90 000 ms itself falls in the gap between the first two spans; the old hour counts whole and once.
+    expect(own).toMatchObject({ threadCount:4,updatedAt:now-HOUR,cost:{ estimated:true,partial:true,tokens:{ freshIn:1+2+4+8+32+64+128,cacheRead:350 } } });
+    expect(all).toMatchObject({ threadCount:5,cost:{ tokens:{ freshIn:1+2+4+8+16+32+64+128 } } });
+    expect(all.threads!.map(t => [t.threadId,t.cost.tokens.freshIn,t.cost.partial])).toEqual(expect.arrayContaining([['r1',7,false],['r2',8,false],['kid',16,true],['open',32,true],['old',192,false]]));
+    expect(all.models!.map(m => [m.model,m.calls])).toEqual([['claude-sonnet-5-5',7],['unpriced',1]]);
+    expect(own.cost.usd).toBeCloseTo(own.threads!.reduce((n,t) => n+t.cost.usd!,0));
+  });
+  it.each([10,100,500,2000])('reads %s spans with the same few statements', n => {
+    const store=createStore(db), spans=Array.from({ length:n },(_,i) => ({ threadId:`t${i}`,from:now-3*HOUR,to:now-500 }));
+    for (let i=0;i<n;i++) note(`t${i}`);
+    store.applyRows(Array.from({ length:n },(_,i) => [row(`e${i}`,{ threadId:`t${i}`,ts:now-3*HOUR+1 }),row(`w${i}`,{ threadId:`t${i}`,ts:now-HOUR }),row(`l${i}`,{ threadId:`t${i}`,ts:now-600 })]).flat());
+    const recorded=recordStatements(db), value=costSumSpans(db,spans,false,o);
+    recorded.stop();
+    expect(value).toMatchObject({ threadCount:n,cost:{ tokens:{ freshIn:300*n } } });
+    // The tree, one read of cut edges, one of whole hours, and coverage.
+    expect(recorded.sql).toHaveLength(4);
+  });
+});
+
+describe('top threads pages', () => {
+  const spend=(n: number,project='p') => {
+    const store=createStore(db);
+    for (let i=0;i<n;i++) note(`t${String(i).padStart(3,'0')}`);
+    // Every four threads cost the same, so the id decides their order; odd threads belong to the other project.
+    store.applyRows(Array.from({ length:n },(_,i) => row(`k${i}`,{ threadId:`t${String(i).padStart(3,'0')}`,freshIn:1000*(Math.floor(i/4)+1),projectId:i%2 ? 'other' : project })));
+    return store;
+  };
+  const pages=(projectId?: string,size=5) => [0,1,2,3].map(i => topThreads(db,'week',i*size,size,overrides,now,projectId));
+  /** How many times `run` groups the whole period to rank threads. */
+  const rankingReads=(run: () => unknown) => {
+    const recorded=recordStatements(db); run(); recorded.stop();
+    return recorded.sql.filter(q => q.includes('GROUP BY thread_id,provider,model,tier,band')).length;
+  };
+  it('shows four pages of one ranking, ordered like a single list, and follows data, prices, project and period', () => {
+    const store=spend(22);
+    const whole=topThreads(db,'week',0,50,overrides,now);
+    store.applyRows([row('k0',{ threadId:'t000',freshIn:1001 })]); // drops the kept ranking
+    let value: ReturnType<typeof pages>=[];
+    expect(rankingReads(() => { value=pages(); })).toBe(1);
+    expect(value.flatMap(p => p.items.map(t => t.threadId))).toEqual(whole.items.slice(0,20).map(t => t.threadId));
+    expect(value.map(p => p.hasMore)).toEqual([true,true,true,true]);
+    expect(topThreads(db,'week',20,5,overrides,now)).toMatchObject({ hasMore:false,items:[{ threadId:'t002' },{ threadId:'t003' }] });
+    expect(value[0]!.items.map(t => t.threadId)).toEqual(['t020','t021','t016','t017','t018']);
+    const other=pages('other',3);
+    expect(other.flatMap(p => p.items.map(t => t.threadId))).toEqual(pages(undefined,22)[0]!.items.filter(t => Number(t.threadId.slice(1))%2).map(t => t.threadId));
+    store.applyRows([row('lead',{ threadId:'t001',projectId:'other',freshIn:1_000_000 })]);
+    expect(pages()[0]!.items[0]).toMatchObject({ threadId:'t001',calls:2 });
+    expect(pages('other')[0]!.items[0]!.threadId).toBe('t001');
+    expect(topThreads(db,'week',0,1,{ 'claude-sonnet-5-5':{ input:0,output:0,cacheRead:0,cacheWriteShort:0,cacheWriteLong:0 } },now).items[0]!.threadId).toBe('t000');
+    expect(topThreads(db,'week',0,50,overrides,now+8*24*HOUR).items).toEqual([]);
+  });
+  it('keeps a bounded number of rankings', () => {
+    spend(8);
+    const read=(projectId: string) => rankingReads(() => topThreads(db,'week',0,5,overrides,now,projectId));
+    expect(['a','b','c','d'].map(read)).toEqual([1,1,1,1]);
+    expect(['a','b','c','d'].map(read)).toEqual([0,0,0,0]);
+    expect([read('e'),read('a')]).toEqual([1,1]);
+  });
 });

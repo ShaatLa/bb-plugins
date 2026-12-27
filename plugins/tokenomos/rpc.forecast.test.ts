@@ -4,6 +4,8 @@ import type { z } from 'zod';
 import type { forecastSchema, limitsGetSchema, limitsSchema } from './contract.js';
 import { registerRpc } from './rpc.js';
 import { MIGRATIONS } from './store/schema.js';
+import { createStore } from './store/write.js';
+import { recordStatements } from './store/statements.js';
 
 const NOW = 1700002400000, H = 3_600_000, D = 24 * H, M = 60_000, S = 1_000, L = 7 * D;
 const hostId = 'host_example';
@@ -533,5 +535,27 @@ describe('plan size alert', () => {
     await vi.advanceTimersByTimeAsync(2_000);
     await call;
     expect(t.db.prepare("SELECT 1 FROM cursor WHERE name='plan-price'").get()).toBeUndefined();
+  });
+});
+
+describe('limit windows that share reads', () => {
+  const spend = (db: Parameters<typeof createStore>[0], key: string, model: string) => createStore(db).applyRows([{ key, ts: NOW - 2 * H, threadId: 'a', projectId: 'p', provider: 'claude-code', model, tier: 'standard', tierRaw: '', promptTokens: 0, band: 0, conv: '', freshIn: 1_000_000, cacheRead: 0, cacheWriteShort: 0, cacheWriteLong: 0, output: 0, reasoning: 0, turnId: null, source: 'claude-file', flags: 0 }]);
+  type Limits = { accounts: { windows: { usage: { heavy: { calls: number }; other: { calls: number }; recentUsdPerHour?: number } }[] }[] };
+  const calls = (r: Limits) => r.accounts[0]!.windows.map(w => w.usage.heavy.calls + w.usage.other.calls);
+  const fable = (usedPercent: number, elapsed: number) => ({ ...weekly(usedPercent, elapsed), id: 'fable', label: 'Fable', model: 'Fable' });
+
+  it.each([['the same', 0.5, 2, 1], ['different', 0.25, 3, 1]] as const)('reads windows with %s bounds and shows new spend on the next call', async (_, elapsed, groupings, checks) => {
+    const { db, harness } = await world([claude([weekly(20), fable(10, elapsed)])], { outside: true });
+    spend(db, 'opus', 'claude-opus-5-5'); spend(db, 'fable', 'claude-fable-5-2');
+    const limits = () => harness.behavior.callRpc('limits', {}) as Promise<Limits>;
+    await limits();
+    const recorded = recordStatements(db), before = await limits();
+    recorded.stop();
+    expect(recorded.sql.filter(q => q.includes('FROM usage_hourly WHERE provider=?') && q.includes('GROUP BY'))).toHaveLength(groupings);
+    expect(recorded.sql.filter(q => q.startsWith('SELECT MIN(hour) h'))).toHaveLength(checks);
+    expect(calls(before)).toEqual([2, 1]);
+    expect(before.accounts[0]!.windows[1]!.usage.recentUsdPerHour).toBeLessThan(before.accounts[0]!.windows[0]!.usage.recentUsdPerHour!);
+    spend(db, 'later', 'claude-fable-5-2');
+    expect(calls(await limits())).toEqual([3, 2]);
   });
 });

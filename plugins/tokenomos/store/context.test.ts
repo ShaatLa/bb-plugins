@@ -4,6 +4,7 @@ import {MIGRATIONS} from './schema';
 import {createStore} from './write';
 import {currentContext,wakeCost,watchlist} from './context';
 import {RECOVERED,BACKFILLED,type UsageRow} from '../contract';
+import {recordStatements} from './statements';
 let db:Database.Database,store:ReturnType<typeof createStore>;
 const now=10_000_000;
 const row=(o:Partial<UsageRow>={}):UsageRow=>({key:'r',ts:now-3600000,threadId:'t',projectId:'p',provider:'claude-code',providerThreadId:'s',model:'claude-sonnet-5-5',tier:'standard',tierRaw:'',promptTokens:300000,band:0,conv:'',freshIn:300000,cacheRead:0,cacheWriteShort:0,cacheWriteLong:0,output:0,reasoning:0,turnId:null,source:'claude-file',flags:0,...o});
@@ -70,4 +71,28 @@ it('uses a newer context band for hypothetical costs without changing historical
  db.prepare('INSERT INTO context_last VALUES (?,?,?)').run('t',10000,now);
  expect(wakeCost(db,'t',now).coldCostUsd).toBeCloseTo(0.02);
  expect(db.prepare('SELECT band FROM usage_raw').get()).toEqual({band:2});
+});
+it('builds the large-context list with every context source, field by field and in order',()=>{
+ const thread=(id:string,provider='claude-code')=>store.noteThread({id,providerId:provider,title:`Title ${id}`});
+ const call=(threadId:string,o:Partial<UsageRow>={})=>row({key:`${threadId}-${o.ts ?? now-1000}-${o.conv ?? ''}-${o.provider ?? ''}`,threadId,ts:now-1000,promptTokens:400000,freshIn:400000,...o});
+ for(const id of ['plain','snapshot','compacted','pending','cleared','recleared','unpriced','small','tie-a','tie-b'])thread(id);
+ store.applyRows([call('plain'),call('plain',{ts:now-500,conv:'sub:x',promptTokens:1,freshIn:100000}),call('plain',{ts:now-400,provider:'local-models',source:'local-log',model:'qwen',freshIn:5}),
+  call('snapshot'),call('compacted'),call('pending'),call('cleared'),call('recleared',{ts:now-3000,promptTokens:900000}),call('recleared',{ts:now-1000,promptTokens:350000,freshIn:350000}),
+  call('unpriced',{model:'unpriced'}),call('small',{promptTokens:1000}),call('tie-b',{ts:now-2000}),call('tie-a',{ts:now-2000}),call('plain',{ts:now-3600001,freshIn:9000000})]);
+ db.prepare('INSERT INTO context_last VALUES (?,?,?)').run('snapshot',500000,now-500);
+ const compact=db.prepare('INSERT INTO compactions(id,thread_id,at,after_tokens,after_known,seq) VALUES (?,?,?,?,?,?)');
+ compact.run('c1','compacted',now-600,900000,1,1);compact.run('c2','compacted',now-600,310000,1,2);compact.run('c3','pending',now-500,0,0,1);
+ db.prepare('INSERT INTO context_cleared VALUES (?,?)').run('cleared',now-500);db.prepare('INSERT INTO context_cleared VALUES (?,?)').run('recleared',now-2000);
+ const item=(threadId:string,contextTokens:number,read:number|null,hour:number|null,callsLastHour=1,lastCallAt=now-1000,model='claude-sonnet-5-5')=>
+  ({threadId,title:`Title ${threadId}`,provider:'claude-code',model,contextTokens,callsLastHour,readCostPerCallUsd:read===null?null:expect.closeTo(read),costLastHourUsd:hour===null?null:expect.closeTo(hour),lastCallAt});
+ // Sonnet 5.5: $2 per million fresh input tokens, $0.1 per million cache reads.
+ expect(watchlist(db,now,300000).items).toEqual([
+  item('recleared',350000,0.035,1.5,2),item('plain',400000,0.04,1,3),item('compacted',310000,0.031,0.8),item('snapshot',500000,0.05,0.8),
+  item('tie-a',400000,0.04,0.8,1,now-2000),item('tie-b',400000,0.04,0.8,1,now-2000),item('unpriced',400000,null,null,1,now-1000,'unpriced'),
+ ]);
+});
+it.each([[20,20],[100,0],[100,30],[200,0],[200,20],[200,200]])('reads the list of %s candidates, %s of them large, in at most 8 statements',(candidates,large)=>{
+ for(let i=0;i<candidates;i++){store.noteThread({id:`c${i}`,providerId:'claude-code'});store.applyRows([row({key:`r${i}`,threadId:`c${i}`,ts:now-i,promptTokens:i<large?400000:1000})]);}
+ const recorded=recordStatements(db),{items}=watchlist(db,now,300000);recorded.stop();
+ expect(items).toHaveLength(Math.min(20,large));expect(recorded.sql.length).toBeLessThanOrEqual(8);
 });

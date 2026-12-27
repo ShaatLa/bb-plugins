@@ -34,6 +34,10 @@ const rowTokens = (row: UsageRow): Tokens => ({
   cache_write_long: row.cacheWriteLong, output: row.output, reasoning: row.reasoning,
 });
 
+const rollupVersions = new WeakMap<Database, number>();
+/** Changes whenever any store of this database writes the hourly rollup: a kept reading of it is current until then. */
+export const rollupVersion = (db: Database) => rollupVersions.get(db) ?? 0;
+
 export function createStore(db: Database): Store {
   let version = 0;
 
@@ -82,6 +86,7 @@ export function createStore(db: Database): Store {
   ) => {
     const params = { ...dims, ...tokens, calls, hour: Math.floor(dims.ts / HOUR_MS) * HOUR_MS };
     addHourly.run(params);
+    rollupVersions.set(db, rollupVersion(db) + 1);
     if (dims.threadId !== "") addThread.run(params);
     // A removal can leave an all-zero row; drop it so an unpriced model does not mark the totals partial.
     if (calls < 0) { dropEmptyHourly.run(params); dropEmptyThread.run(params); }

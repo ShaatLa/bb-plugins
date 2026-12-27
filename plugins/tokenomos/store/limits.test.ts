@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { MIGRATIONS } from './schema.js';
 import { createStore } from './write.js';
 import type { UsageRow } from '../contract.js';
-import { blendedPace, exactSpend, PRIOR_MS, historyComplete, isHeavy, parseHeavy, previousPace, recentRate, track, windowLength, windowPace, windowUsage, DEFAULT_HEAVY_MODELS, type Tracked } from './limits.js';
+import { recordStatements } from './statements.js';
+import { blendedPace, exactSpend, PRIOR_MS, historyComplete, isHeavy, limitReads, parseHeavy, previousPace, recentRate, track, windowLength, windowPace, windowUsage, DEFAULT_HEAVY_MODELS, type Tracked } from './limits.js';
 
 const HOUR = 3_600_000, DAY = 24 * HOUR, now = +new Date(2026, 10, 18, 12);
 const heavy = parseHeavy(DEFAULT_HEAVY_MODELS);
@@ -154,5 +155,31 @@ describe('limit windows', () => {
     expect(forecast(5, 2 * HOUR)).toBeCloseTo(88, 0); // 5% in 2 h: not the 420% the window average says
     expect(forecast(60, DAY)).toBeCloseTo(220, 0); // a heavy first day still shows
     expect(blendedPace(prev, 50, 100 * DAY) * DAY).toBeCloseTo((50 / 100 + 0.2) / (1 + 0.02), 2); // late: near its own average
+  });
+});
+
+describe('reads shared by the windows of one computation', () => {
+  it('reads each provider range and history check once and filters models per window', () => {
+    const store = createStore(db);
+    store.applyRows([row('opus', 'claude-opus-5-5'), row('fable', 'claude-fable-5-2'), row('old', 'claude-sonnet-5-5', now - 3 * DAY), row('codex', 'claude-opus-5-5', now - HOUR, { provider: 'codex' })]);
+    const windows = [[now - 5 * DAY, null], [now - 5 * DAY, 'Fable'], [now - 2 * DAY, null]] as const;
+    const separately = windows.map(([from, scope]) => ({ usage: windowUsage(db, 'claude-code', from, 10, scope, heavy, overrides), rate: recentRate(db, 'claude-code', now, scope, heavy, overrides), history: historyComplete(db, 'claude-code', now) }));
+    const reads = limitReads(db);
+    const recorded = recordStatements(db);
+    const value = windows.map(([from, scope]) => ({ usage: windowUsage(db, 'claude-code', from, 10, scope, heavy, overrides, reads), rate: recentRate(db, 'claude-code', now, scope, heavy, overrides, reads), history: reads.historyComplete('claude-code', now) }));
+    recorded.stop();
+    expect(value).toEqual(separately);
+    expect(value.map(v => v.usage.heavy.calls + v.usage.other.calls)).toEqual([3, 1, 2]);
+    // Two window starts and one recent range; one history check.
+    expect(recorded.sql.filter(q => q.includes('GROUP BY model,tier,band'))).toHaveLength(3);
+    expect(recorded.sql.filter(q => q.includes('MIN(hour)'))).toHaveLength(1);
+    // Another provider or moment is another read; a later computation sees new spend.
+    const others = recordStatements(db);
+    reads.hourly('codex', now - DAY, now); reads.historyComplete('claude-code', now - 1);
+    others.stop();
+    expect(others.sql.filter(q => q.includes('GROUP BY model,tier,band'))).toHaveLength(1);
+    expect(others.sql.filter(q => q.includes('MIN(hour)'))).toHaveLength(1);
+    store.applyRows([row('new', 'claude-opus-5-5')]);
+    expect(windowUsage(db, 'claude-code', now - 5 * DAY, 10, null, heavy, overrides, limitReads(db)).heavy.calls).toBe(3);
   });
 });

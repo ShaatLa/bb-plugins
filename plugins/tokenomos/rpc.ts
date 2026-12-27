@@ -8,7 +8,7 @@ import { watchlist, wakeCost } from './store/context';
 import { prune } from './store/prune.js';
 import { REFERENCE_MODELS, SETTINGS, type SettingKey } from './settings.js';
 import { resolveModel } from './pricing/price.js';
-import { blendedPace, DEFAULT_HEAVY_MODELS, exactSpend, historyComplete, parseHeavy, previousPace, RECENT, recentRate, track, windowLength, windowPace, windowUsage, type Tracked } from './store/limits.js';
+import { blendedPace, DEFAULT_HEAVY_MODELS, exactSpend, limitReads, parseHeavy, previousPace, RECENT, recentRate, track, windowLength, windowPace, windowUsage, type LimitReads, type Tracked } from './store/limits.js';
 import { createLimitCollector, readingOf, sameSource, reconcileReading, sameSources, supersedes, windowKey, withNewerReadings, withReading, type CollectorState, type LimitAccount, type LimitWindow, type Source } from './ingest/usage-limits.js';
 import { MAX_AGE, readPool, scoreRoom, type Need } from './ingest/quota-room.js';
 import { readPoolView, scoreRoomV2 } from './ingest/room-v2.js';
@@ -244,17 +244,17 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
     return Object.entries(resets).some(([id, reset]) => !listed.has(id) && reset > resetsAt - RECENT + 5 * 60_000) ? [] : held;
   };
   /** The price now of a provider's one subscription; null when it is not proven. */
-  const priceSample = (held: Held[], providerId: string, o: Options, heavy: string[], rawFloor: number): Sample | null => {
+  const priceSample = (held: Held[], providerId: string, o: Options, heavy: string[], rawFloor: number, reads: LimitReads): Sample | null => {
     const first = held[0];
     if (!first || !readNow(first, o.now)) return null;
     const a = first.a, w = first.w!, resetsAt = w.resetsAt!, asOf = Math.min(o.now, a.observedAt!);
-    if (w.usedPercent < 3 || !historyComplete(db, providerId, asOf)) return null;
-    const s = exactSpend(db, providerId, resetsAt - RECENT, asOf, w.model, heavy, o.overrides, rawFloor);
+    if (w.usedPercent < 3 || !reads.historyComplete(providerId, asOf)) return null;
+    const s = exactSpend(db, providerId, resetsAt - RECENT, asOf, w.model, heavy, o.overrides, rawFloor, reads);
     // Under $10 is too little of a week to price.
     return s && !s.partial && s.usd >= 10 ? { resetsAt, price: s.usd / w.usedPercent } : null;
   };
   /** Records the price of each shown provider and returns how to tell an account's plan-size alert. */
-  const watchPlans = (all: LimitAccount[], shown: LimitAccount[], o: Options, heavy: string[], rawFloor: number) => {
+  const watchPlans = (all: LimitAccount[], shown: LimitAccount[], o: Options, heavy: string[], rawFloor: number, reads: LimitReads) => {
     const sizes = parseSizes(o.planMultipliers ?? ''), states = stored<PriceState>(PLAN_PRICE), before = JSON.stringify(states);
     const resets = weeklyResets(all), sole = new Set<string>();
     for (const providerId of new Set(shown.map(a => a.providerId))) {
@@ -263,7 +263,7 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
       // A failed account may have lost its plan, which would look like a new size and drop the history. A stored warning
       // is the one subscription's: while there may be more, another's plan must not clear it.
       const sized = shown.find(a => a.providerId === providerId && a.status === 'ok');
-      if (sized && (held.length || !states[providerId]?.flagged)) states[providerId] = update(states[providerId], sizeOf(sized, sizes), o.priceOverrides, priceSample(held, providerId, o, heavy, rawFloor));
+      if (sized && (held.length || !states[providerId]?.flagged)) states[providerId] = update(states[providerId], sizeOf(sized, sizes), o.priceOverrides, priceSample(held, providerId, o, heavy, rawFloor, reads));
     }
     if (JSON.stringify(states) !== before) save(PLAN_PRICE, states);
     return (a: LimitAccount) => {
@@ -284,9 +284,10 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
     const perProvider = new Map<string, number>();
     for (const a of all) perProvider.set(a.providerId, (perProvider.get(a.providerId) ?? 0) + 1);
     const host = hostId ?? selfHost;
+    const reads = limitReads(db);
     const shown = all.filter(member ?? (a => !a.host || !host || a.host.id === host));
     // The spend counted here is this machine's, so nothing is said about another one's plans.
-    const sizeAlert = hostId && hostId !== selfHost ? () => null : watchPlans(all, shown, o, heavy, rawFloor);
+    const sizeAlert = hostId && hostId !== selfHost ? () => null : watchPlans(all, shown, o, heavy, rawFloor, reads);
     // A window past its reset comes from a last known report; its numbers belong to a period that is over.
     const accounts = shown.map(a => {
       const live = a.windows.filter(w => w.resetsAt === null || w.resetsAt > o.now);
@@ -294,16 +295,16 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
       return { ...a, sizeAlert: sizeAlert(a), message: live.length || !a.windows.length ? a.message : a.message ?? 'reset, no fresh report yet', windows: live.map(w => {
         const length = windowLength(w.kind, w.label), startsAt = w.resetsAt === null || length === null ? null : w.resetsAt - length;
         const asOf = Math.min(o.now, (w.stale ? w.seenAt : a.observedAt) ?? o.now);
-        const usage = startsAt === null ? null : windowUsage(db, a.providerId, startsAt, w.usedPercent, w.model, heavy, o.overrides);
+        const usage = startsAt === null ? null : windowUsage(db, a.providerId, startsAt, w.usedPercent, w.model, heavy, o.overrides, reads);
         let rate: number | null = null, method: 'previous-window' | 'recent-spend' = 'recent-spend', spend: { usdPerHour: number; usdPerPercent: number } | null = null;
         if (usage && startsAt !== null && length !== null && length >= RECENT) {
-          const recent = recentRate(db, a.providerId, asOf, w.model, heavy, o.overrides);
+          const recent = recentRate(db, a.providerId, asOf, w.model, heavy, o.overrides, reads);
           usage.recentUsdPerHour = recent.usdPerHour;
           // With the previous window's pace known it is the only method all through the window: no switch, no jump.
           const prev = previousPace(t[`${a.accountId}\0${windowKey(w)}`], startsAt, length);
           if (prev !== null) { rate = blendedPace(prev, w.usedPercent, asOf - startsAt); method = 'previous-window'; }
-          else if (w.usedPercent >= 3 && perProvider.get(a.providerId) === 1 && o.includeOutsideBb && !recent.partial && historyComplete(db, a.providerId, asOf)) {
-            const s = exactSpend(db, a.providerId, startsAt, asOf, w.model, heavy, o.overrides, rawFloor);
+          else if (w.usedPercent >= 3 && perProvider.get(a.providerId) === 1 && o.includeOutsideBb && !recent.partial && reads.historyComplete(a.providerId, asOf)) {
+            const s = exactSpend(db, a.providerId, startsAt, asOf, w.model, heavy, o.overrides, rawFloor, reads);
             if (s && !s.partial && s.usd > 0) {
               spend = { usdPerHour: recent.usdPerHour, usdPerPercent: s.usd / w.usedPercent };
               rate = recent.usdPerHour / 3_600_000 / spend.usdPerPercent;

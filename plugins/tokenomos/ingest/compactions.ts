@@ -30,17 +30,22 @@ export function createCompactions(db: Database, store: Store, now: () => number,
     const compactions = db.prepare('SELECT * FROM compactions WHERE thread_id=? ORDER BY at,seq').all(threadId) as Compaction[];
     const rows = db.prepare(`SELECT key,ts,model,tier,band,prompt_tokens,provider FROM usage_raw WHERE thread_id=? AND conv='' ORDER BY ts,key`).all(threadId) as Array<{key:string;ts:number;model:string;tier:string;band:number;prompt_tokens:number;provider:string}>;
     if (!rows.length) return;
+    // Calls and compactions are both ordered, so each interval [compaction, next one) starts where the last one ended.
+    // ts is the timestamp of rows[end], carried over so that finding the bounds reads each one once.
+    const firstTs=rows[0].ts;
+    let end=0, ts=firstTs;
+    while (ts<(compactions[0]?.at ?? Infinity)) ts=rows[++end]?.ts ?? Infinity;
     for (let i=0;i<compactions.length;i++) {
-      const c=compactions[i], end=compactions[i+1]?.at ?? Infinity;
-      const interval=rows.filter(r=>r.ts>=c.at && r.ts<end);
-      if (!interval.length) continue;
+      const c=compactions[i], until=compactions[i+1]?.at ?? Infinity, start=end;
+      while (ts<until) ts=rows[++end]?.ts ?? Infinity;
+      if (start===end) continue;
       const counted=db.prepare('SELECT COALESCE(SUM(calls_hit+calls_miss+calls_cross),0) AS n FROM compaction_effect WHERE compaction_id=?').get(c.id) as {n:number};
       // Retained effects include expired calls; never replace them with a partial raw interval.
-      if (rows[0].ts>c.at && counted.n>interval.length) continue;
+      if (firstTs>c.at && counted.n>end-start) continue;
       db.prepare('UPDATE compaction_effect SET calls_hit=0,calls_miss=0,calls_cross=0,first_gap_hit=0 WHERE compaction_id=?').run(c.id);
       let first=true;
-      for (let j=0;j<rows.length;j++) {
-        const row=rows[j]; if(row.ts<c.at || row.ts>=end) continue;
+      for (let j=start;j<end;j++) {
+        const row=rows[j];
         db.prepare('INSERT OR IGNORE INTO compaction_seen(key,at) VALUES (?,?)').run(row.key,row.ts);
         if (!c.before_known || !c.after_known || c.before_tokens<=c.after_tokens) continue;
         const previous=rows[j-1], ttl=store.getCursor<number>(`cache-ttl:${threadId}`) ?? (row.provider==='claude-code'?3_600_000:1_800_000);

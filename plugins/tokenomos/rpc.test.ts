@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { registerRpc } from './rpc.js';
 import { registerCli } from './cli.js';
 import { MIGRATIONS } from './store/schema.js';
+import { createStore } from './store/write.js';
 import type { z } from 'zod';
 import { roomV2ResultSchema, roomV2Schema, type limitsGetSchema, type preferredSchema } from './contract.js';
 
@@ -994,5 +995,34 @@ describe('public limits.get', () => {
     registerRpc(bb,db,bb.settings.define({ rawRetentionDays:{ type:'number',default:30,label:'Raw' } }) as never);
     try { expect((await harness.behavior.callRpc('limits.get',{},asPlugin) as z.infer<typeof limitsGetSchema>).accounts[0]).toMatchObject({ stale:true,windows:[{ room:null }] }); }
     finally { await harness.lifecycle.dispose(); vi.useRealTimers(); }
+  });
+});
+
+describe('batched reads over RPC', () => {
+  const call=(key: string,threadId: string,ts: number,freshIn: number,projectId='p') => ({ key,ts,threadId,projectId,provider:'claude-code',model:'claude-sonnet-5-5',tier:'standard',tierRaw:'',promptTokens:400000,band:2,conv:'',freshIn,cacheRead:0,cacheWriteShort:0,cacheWriteLong:0,output:0,reasoning:0,turnId:null,source:'claude-file' as const,flags:0 });
+  type Page={ items:{ threadId:string; title:string; childCount:number; total:{ tokens:{ freshIn:number } } }[]; hasMore:boolean };
+  it('lists large contexts by hourly cost, pages one ranking and sums spans with descendants', async () => {
+    const { harness,db }=setup();
+    try {
+      const store=createStore(db), now=Date.now();
+      for (const [id,parent] of [['a',''],['b',''],['c',''],['d',''],['kid','a']]) store.noteThread({ id:id!,providerId:'claude-code',title:`Title ${id}`,parentThreadId:parent });
+      store.applyRows([call('a','a',now-4000,100),call('b','b',now-3000,300),call('c','c',now-2000,200),call('d','d',now-1000,200),{ ...call('kid','kid',now-5000,50,'other'),conv:'sub:x' }]);
+      const list=await harness.behavior.callRpc('watchlist',{}) as { items:{ threadId:string; title:string; callsLastHour:number; lastCallAt:number; costLastHourUsd:number }[] };
+      expect(list.items.map(i => [i.threadId,i.title,i.callsLastHour,i.lastCallAt])).toEqual([['b','Title b',1,now-3000],['d','Title d',1,now-1000],['c','Title c',1,now-2000],['a','Title a',1,now-4000]]);
+      const page=(offset: number,projectId?: string) => harness.behavior.callRpc('topThreads',{ range:'week',offset,limit:1,...(projectId ? { projectId } : {}) }) as Promise<Page>;
+      const four=async (projectId?: string) => { const all=[]; for (let i=0;i<4;i++) all.push(await page(i,projectId)); return all; };
+      const whole=await harness.behavior.callRpc('topThreads',{ range:'week',offset:0,limit:50 }) as Page;
+      const paged=await four();
+      expect(paged.flatMap(p => p.items.map(i => i.threadId))).toEqual(whole.items.slice(0,4).map(i => i.threadId));
+      expect(whole.items.map(i => i.threadId)).toEqual(['b','c','d','a','kid']);
+      expect(whole.items[3]).toMatchObject({ childCount:1,total:{ tokens:{ freshIn:150 } } });
+      expect((await four('other')).flatMap(p => p.items.map(i => i.threadId))).toEqual(['kid']);
+      store.applyRows([call('lead','a',now-10,1000)]);
+      expect((await page(0)).items[0]!.threadId).toBe('a');
+      const spans=[{ threadId:'a',from:now-6000,to:now-4500 },{ threadId:'a',from:now-4200,to:null }];
+      for (const [includeDescendants,freshIn,threadCount] of [[false,1100,1],[true,1150,2]] as const) {
+        await expect(harness.behavior.callRpc('costs.sum',{ spans,includeDescendants })).resolves.toMatchObject({ threadCount,cost:{ tokens:{ freshIn } } });
+      }
+    } finally { await harness.lifecycle.dispose(); }
   });
 });

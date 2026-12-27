@@ -2,6 +2,7 @@ import type { Database } from 'better-sqlite3';
 import { ESTIMATED, RECOVERED, type Cost, type Range, type Saving, type SourceId } from '../contract.js';
 import { costUsd, ratesFor, listPrices, resolveModel, PRICE_TABLE_VERSION, type Overrides } from '../pricing/price.js';
 import { diskStats } from './prune.js';
+import { rollupVersion } from './write.js';
 
 const HOUR = 3_600_000;
 type Group = { model: string; tier: string; band: number; fresh_in: number; cache_read: number; cache_write_short: number; cache_write_long: number; output: number; calls: number; provider?: string };
@@ -203,11 +204,12 @@ export function compactionsInRange(db: Database, range: Range, overrides: Overri
 }
 
 function tree(db: Database, ids: string[], descendants: boolean) {
+  if (!descendants) return db.prepare('SELECT id AS root,id FROM threads WHERE id IN (SELECT value FROM json_each(?))').all(JSON.stringify(ids)) as { root: string; id: string }[];
   // UNION deduplicates equal-depth paths; the final DISTINCT removes cycles across depths.
   return db.prepare(`WITH RECURSIVE reach(root,id,depth) AS (
     SELECT id,id,0 FROM threads WHERE id IN (SELECT value FROM json_each(?))
-    UNION SELECT r.root,t.id,r.depth+1 FROM reach r JOIN threads t ON t.parent_id=r.id OR t.lifecycle_owner_id=r.id WHERE r.depth<32 AND ?
-  ) SELECT DISTINCT root,id FROM reach`).all(JSON.stringify(ids), descendants ? 1 : 0) as { root: string; id: string }[];
+    UNION SELECT r.root,t.id,r.depth+1 FROM reach r JOIN threads t ON t.parent_id=r.id OR t.lifecycle_owner_id=r.id WHERE r.depth<32
+  ) SELECT DISTINCT root,id FROM reach`).all(JSON.stringify(ids)) as { root: string; id: string }[];
 }
 /** Per-thread and per-model split of a costs.sum result; thread rows sum to the total. */
 function breakdown(db: Database) {
@@ -285,6 +287,32 @@ function merge(list: Interval[]): Interval[] {
   }
   return out;
 }
+type RangeGroup = Group & { last: number };
+type RangeRow = [n: number, provider: string, model: string, tier: string, band: number, freshIn: number, cacheRead: number, writeShort: number, writeLong: number, output: number, calls: number, last: number];
+const byDimensions = (a: RangeGroup, b: RangeGroup) => a.provider! < b.provider! ? -1 : a.provider! > b.provider! ? 1
+  : a.model < b.model ? -1 : a.model > b.model ? 1 : a.tier < b.tier ? -1 : a.tier > b.tier ? 1 : a.band - b.band;
+/**
+ * The usage of each [from, to) range of a thread by provider, model, tier and band: cut ranges from raw records, the
+ * others from hourly rollups, one read of each. The rows of a range arrive together and are summed here as plain
+ * arrays, which costs less than a GROUP BY over every range.
+ */
+function rangeGroups(db: Database, ranges: { threadId: string; from: number; to: number; cut: boolean }[]) {
+  const groups = ranges.map((): RangeGroup[] => []);
+  for (const [cut, table, time, count] of [[true, 'usage_raw', 'ts', '1'], [false, 'usage_hourly', 'hour', 'u.calls']] as const) {
+    // A range of the other table stays as null, so a row's array index is the range's number.
+    const wanted = JSON.stringify(ranges.map(r => r.cut === cut ? [r.threadId, r.from, r.to] : null));
+    const rows = db.prepare(`SELECT w.key,u.provider,u.model,u.tier,u.band,u.fresh_in,u.cache_read,u.cache_write_short,u.cache_write_long,u.output,${count},u.${time}
+      FROM json_each(?) w CROSS JOIN ${table} u ON u.thread_id=w.value->>0 AND u.${time}>=w.value->>1 AND u.${time}<w.value->>2`).raw().all(wanted) as RangeRow[];
+    for (const [n, provider, model, tier, band, fresh_in, cache_read, cache_write_short, cache_write_long, output, calls, last] of rows) {
+      const found = groups[n]!, g = found.find(g => g.model === model && g.provider === provider && g.tier === tier && g.band === band);
+      if (!g) { found.push({ provider, model, tier, band, fresh_in, cache_read, cache_write_short, cache_write_long, output, calls, last }); continue; }
+      g.fresh_in += fresh_in; g.cache_read += cache_read; g.cache_write_short += cache_write_short; g.cache_write_long += cache_write_long;
+      g.output += output; g.calls += calls; g.last = Math.max(g.last, last);
+    }
+  }
+  // A fixed order of addition, so floating-point sums do not depend on the order calls were stored in.
+  return groups.map(g => g.length > 1 ? g.sort(byDimensions) : g);
+}
 /**
  * costs.sum limited to time windows: a call counts only inside its thread's spans (a descendant
  * uses the union of its roots' spans). Whole hours come from hourly rollups; an hour cut by a span
@@ -303,18 +331,16 @@ export function costSumSpans(db: Database, spans: Span[], includeDescendants: bo
   const perThread = new Map<string, Interval[]>();
   for (const e of edges) perThread.set(e.id, [...(perThread.get(e.id) ?? []), ...rootSpans.get(e.root)!]);
   const rawFloor = Math.ceil((o.now - o.rawRetentionDays * 86_400_000) / HOUR) * HOUR;
-  const groupCols = `provider,model,tier,band,SUM(fresh_in) AS fresh_in,SUM(cache_read) AS cache_read,SUM(cache_write_short) AS cache_write_short,SUM(cache_write_long) AS cache_write_long,SUM(output) AS output`;
-  const rawStmt = db.prepare(`SELECT ${groupCols},COUNT(*) AS calls,MAX(ts) AS last FROM usage_raw WHERE thread_id=? AND ts>=? AND ts<? GROUP BY provider,model,tier,band`);
-  const hourStmt = db.prepare(`SELECT ${groupCols},SUM(calls) AS calls,MAX(hour) AS last FROM usage_hourly WHERE thread_id=? AND hour>=? AND hour<? GROUP BY provider,model,tier,band`);
   const price = priceContext(o.overrides ?? {});
   let cost = empty(), updatedAt = 0;
   const counted = new Set<string>();
   const roots = new Set(edges.map(e => e.root));
   cost.partial = [...rootSpans.keys()].some(id => !roots.has(id));
+  // Every range of the request in the order its groups are added: thread by thread, cut edges before whole hours.
+  const ranges: { threadId: string; from: number; to: number; cut: boolean }[] = [];
   for (const [threadId, list] of perThread) {
-    const intervals = merge(list), hours: Interval[] = [];
-    const rows: (Group & { last: number })[] = [];
-    for (const [a, b] of intervals) {
+    const hours: Interval[] = [];
+    for (const [a, b] of merge(list)) {
       // Whole hours come from the hourly rollup; only the cut hours at the edges need per-call rows.
       const A = Math.ceil(a / HOUR) * HOUR, B = Math.floor(b / HOUR) * HOUR;
       if (A < B) hours.push([A, B]);
@@ -322,13 +348,16 @@ export function costSumSpans(db: Database, spans: Span[], includeDescendants: bo
       for (const [x, y] of edges) {
         if (x >= y) continue;
         const h = Math.floor(x / HOUR) * HOUR;
-        if (h >= rawFloor) rows.push(...rawStmt.all(threadId, x, y) as (Group & { last: number })[]);
+        if (h >= rawFloor) ranges.push({ threadId, from: x, to: y, cut: true });
         else { hours.push([h, h + HOUR]); cost.estimated = true; }
       }
     }
     // Expanded hours of neighbouring spans may meet; merge so each hour counts once.
-    for (const [h0, h1] of merge(hours)) rows.push(...hourStmt.all(threadId, h0, h1) as (Group & { last: number })[]);
-    for (const r of rows) {
+    for (const [h0, h1] of merge(hours)) ranges.push({ threadId, from: h0, to: h1, cut: false });
+  }
+  const groups = rangeGroups(db, ranges);
+  for (const [n, { threadId }] of ranges.entries()) {
+    for (const r of groups[n]!) {
       if (!r.calls) continue;
       const c = price(r);
       split?.add(threadId, r, c);
@@ -340,8 +369,18 @@ export function costSumSpans(db: Database, spans: Span[], includeDescendants: bo
   for (const r of cov) split?.touch(r.thread_id, true);
   return { priceVersion: PRICE_TABLE_VERSION, cost, threadCount: counted.size, updatedAt, ...split?.result() };
 }
-export function topThreads(db: Database, range: Range, offset: number, limit: number, overrides: Overrides = {}, now = Date.now(), projectId?: string, projectNames = new Map<string,string>()) {
-  const { from,to } = rangeBounds(range,now);
+type Ranked = { threadId: string; cost: Cost; calls: number; model: string };
+/** Rankings of the last few period, project and price views; each holds one short entry per thread with spend. */
+const KEPT_RANKINGS = 4;
+const rankings = new WeakMap<Database, Map<string, { version: number; threads: Ranked[] }>>();
+/** Threads by spend in the period, computed once while the rollup, prices and whole-hour bounds stay the same. */
+function ranking(db: Database, from: number, to: number, overrides: Overrides, projectId?: string): Ranked[] {
+  const kept = rankings.get(db) ?? new Map<string, { version: number; threads: Ranked[] }>();
+  rankings.set(db, kept);
+  // Rollup hours are whole, so `hour<=to` selects the same rows until the next hour starts.
+  const key = JSON.stringify([from, Math.floor(to / HOUR), projectId ?? null, overrides]), version = rollupVersion(db);
+  const held = kept.get(key);
+  if (held?.version === version) return held.threads;
   const rows = db.prepare(`SELECT thread_id,provider,model,tier,band,${sums} FROM usage_hourly WHERE hour>=? AND hour<=? AND thread_id!=''
     ${projectId === undefined ? '' : 'AND project_id=?'} GROUP BY thread_id,provider,model,tier,band`).all(from,to,...(projectId === undefined ? [] : [projectId])) as (Group & { thread_id: string })[];
   const costs = new Map<string, Cost>(), calls = new Map<string,number>(), models = new Map<string,Map<string,number>>(), price = priceContext(overrides);
@@ -351,19 +390,25 @@ export function topThreads(db: Database, range: Range, offset: number, limit: nu
     const m = models.get(r.thread_id) ?? new Map<string,number>();
     m.set(r.model,(m.get(r.model) ?? 0)+r.calls); models.set(r.thread_id,m);
   }
-  const ids = [...costs].sort((a,b) => (b[1].usd ?? 0)-(a[1].usd ?? 0) || a[0].localeCompare(b[0])).slice(offset,offset+limit).map(([id]) => id);
+  const threads = [...costs].sort((a,b) => (b[1].usd ?? 0)-(a[1].usd ?? 0) || a[0].localeCompare(b[0]))
+    .map(([threadId, cost]) => ({ threadId, cost, calls: calls.get(threadId)!, model: [...models.get(threadId)!].sort((a,b) => b[1]-a[1] || a[0].localeCompare(b[0]))[0]![0] }));
+  kept.delete(key); kept.set(key, { version, threads });
+  if (kept.size > KEPT_RANKINGS) kept.delete(kept.keys().next().value!);
+  return threads;
+}
+export function topThreads(db: Database, range: Range, offset: number, limit: number, overrides: Overrides = {}, now = Date.now(), projectId?: string, projectNames = new Map<string,string>()) {
+  const { from,to } = rangeBounds(range,now);
+  const ranked = ranking(db,from,to,overrides,projectId), page = ranked.slice(offset,offset+limit), ids = page.map(r => r.threadId);
   const lifetime = new Map(threadCosts(db,ids,true,overrides).threads.map(t => [t.threadId,t]));
   const info = db.prepare('SELECT id,title,project_id,provider_id FROM threads WHERE id IN (SELECT value FROM json_each(?))').all(JSON.stringify(ids)) as { id: string; title: string; project_id: string; provider_id: string }[];
-  const items = ids.flatMap(threadId => {
+  const items = page.flatMap(({ threadId, cost: rangeCost, calls, model }) => {
     const t = info.find(t => t.id===threadId), all = lifetime.get(threadId);
     if (!t || !all) return [];
-    const rangeCost = costs.get(threadId)!;
     return [{ threadId, title: t.title, projectId: t.project_id, provider: t.provider_id, own: all.own, total: all.total,
-      calls: calls.get(threadId)!, tokens: Object.values(rangeCost.tokens).reduce((a,b) => a+b,0), rangeCost,
-      model: [...models.get(threadId)!].sort((a,b) => b[1]-a[1] || a[0].localeCompare(b[0]))[0][0],
+      calls, tokens: Object.values(rangeCost.tokens).reduce((a,b) => a+b,0), rangeCost, model,
       projectName: projectNames.get(t.project_id) ?? null, childCount: all.descendantCount }];
   });
-  return { items, hasMore: costs.size>offset+limit };
+  return { items, hasMore: ranked.length>offset+limit };
 }
 export function prices(overrides: Overrides = {}) { return { version: PRICE_TABLE_VERSION, entries: listPrices(overrides) }; }
 // Every value `usage_raw.source` can hold, so source checks need not read that table.
