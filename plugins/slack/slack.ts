@@ -29,9 +29,14 @@ export class Slack {
     public signal: AbortSignal,
   ) {}
   async call(method: string, args: Record<string, unknown> = {}): Promise<unknown> {
-    const read = ["users.conversations", "conversations.history", "conversations.replies", "chat.getPermalink"].includes(
-      method,
-    );
+    const read = [
+      "users.conversations",
+      "users.info",
+      "conversations.info",
+      "conversations.history",
+      "conversations.replies",
+      "chat.getPermalink",
+    ].includes(method);
     const url = new URL("https://slack.com/api/" + method);
     if (read) for (const [k, v] of Object.entries(args)) if (v != null) url.searchParams.set(k, String(v));
     const token = method === "apps.connections.open" ? this.appToken : this.botToken;

@@ -3,6 +3,7 @@ import { z } from "zod";
 import { Board } from "./board";
 import { capture, costs } from "./costs";
 import { Intake } from "./intake";
+import { messages, messagesInput, messagesOutput } from "./messages";
 import { registerManager } from "./manager";
 import { settingValues, type Setting } from "./session";
 import { channelId } from "./routing";
@@ -41,6 +42,7 @@ export const rpcContract = defineRpcContract({
   status: { input: z.null(), output: page },
   "config.get": { input: target.strict(), output: field },
   "config.set": { input: field.extend({ team: z.string().min(1).optional() }), output: field },
+  "messages.get": { input: messagesInput, output: messagesOutput, tags: () => ["messages"] },
 });
 
 export default function plugin(bb: BbPluginApi) {
@@ -191,6 +193,7 @@ export default function plugin(bb: BbPluginApi) {
   bb.rpc.register(rpcContract, {
     "config.get": (input) => config(input),
     "config.set": (input) => config(input, input),
+    "messages.get": ({ id }) => messages(store, current?.api.signal.aborted ? null : current, id),
     async status() {
       const s = current;
       if (!s) return { connected: false, workspace: "", team: "", problem, channels: [], projects: [], links: [] };

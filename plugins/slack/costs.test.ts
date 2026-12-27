@@ -22,6 +22,15 @@ it("excludes queue time, detects grouped work and ignores incomplete turns", () 
   });
   expect(windowFor([grouped, ...events.slice(1)], "id")?.mixed).toBe(true);
   expect(windowFor(events.slice(0, 3), "id")).toBeUndefined();
+  const parts = (...input: object[]) => [
+    make("client/turn/requested", 10, { requestId: "req", input }),
+    ...events.slice(1),
+  ];
+  const line = { text: marker("id") + " New Slack message." };
+  const hidden = { text: "rules", visibility: "agent-only" };
+  expect(windowFor(parts(line, hidden), "id")?.mixed).toBe(false);
+  expect(windowFor(parts(line, { text: "other work" }), "id")?.mixed).toBe(true);
+  expect(windowFor(parts(line, hidden, hidden), "id")?.mixed).toBe(true);
   expect(windowFor([...events, make("turn/input/accepted", 108, { clientRequestId: "other" })], "id")?.mixed).toBe(
     true,
   );

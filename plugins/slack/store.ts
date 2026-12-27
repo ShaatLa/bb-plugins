@@ -12,6 +12,7 @@ export type Row = {
   text: string;
   state: "new" | "choice" | "offer" | "question" | "task" | "ignore" | "result" | "done";
   result: string | null;
+  reply: string | null;
 };
 export type Job = {
   id: string;
@@ -44,14 +45,19 @@ export type Job = {
   session: number | null;
   posted: number | null;
 };
-export type Card = { id: string; key: string; root: string; link: string; done: number };
+export type Card = { id: string; key: string; root: string; link: string; done: number; source: string | null };
 export type Delivery = { id: string; link: string; root: string; kind: string; body: string; job: string | null };
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
 export class Store {
   readonly db: Database;
+  private stale = false;
+  private disposed = false;
   constructor(private readonly bb: BbPluginApi) {
     this.db = bb.storage.database();
+    bb.onDispose(() => {
+      this.disposed = true;
+    });
     bb.storage.migrate(this.db, [
       `
       CREATE TABLE links(id TEXT PRIMARY KEY,team TEXT,channel TEXT,project TEXT,since REAL,covered REAL, UNIQUE(team,channel));
@@ -82,10 +88,21 @@ export class Store {
         tier TEXT NOT NULL DEFAULT '',thread TEXT,job TEXT,used INTEGER NOT NULL DEFAULT 0,
         problem TEXT NOT NULL DEFAULT '',attemptProject TEXT,attemptJob TEXT,attemptAt INTEGER);
     `,
+      "ALTER TABLE inbox ADD COLUMN reply TEXT",
+      "ALTER TABLE cards ADD COLUMN source TEXT",
     ]);
   }
   run(sql: string, ...args: unknown[]) {
-    return this.db.prepare(sql).run(...args).changes;
+    const changes = this.db.prepare(sql).run(...args).changes;
+    if (changes && !this.stale && /\b(jobs|inbox|cards)\b/.test(sql)) {
+      // Every outcome change is a write here. Transactions are synchronous, so this runs after the commit.
+      this.stale = true;
+      queueMicrotask(() => {
+        this.stale = false;
+        if (!this.disposed) this.bb.rpc.experimental_invalidate(["messages"]);
+      });
+    }
+    return changes;
   }
   one<T>(sql: string, ...args: unknown[]) {
     return this.db.prepare<unknown[], T>(sql).get(...args);

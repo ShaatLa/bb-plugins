@@ -28,6 +28,7 @@ it("runs without credentials and never makes a network call", async () => {
   const result = await h.runCli(["costs", "--json"]);
   expect(result.exitCode).toBe(0);
   expect(JSON.parse(result.stdout!)).toMatchObject({ questions: 0, usd: null });
+  expect(await h.callRpc("messages.get", { id: "unknown" })).toEqual({ messages: [], waiting: 0 });
 });
 it("handles an invalid credential without disclosing it", async () => {
   const secret = "synthetic-bot-credential";

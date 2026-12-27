@@ -46,7 +46,14 @@ export class Intake {
     s.db.transaction(() => {
       if (!task) s.post(row, "refused" + row.id, "Не удалось создать задачу. Проверьте текст заявки.");
       else {
-        s.run("INSERT OR IGNORE INTO cards(id,key,link,root) VALUES(?,?,?,?)", task.id, task.key, link.id, row.root);
+        s.run(
+          "INSERT OR IGNORE INTO cards(id,key,link,root,source) VALUES(?,?,?,?,?)",
+          task.id,
+          task.key,
+          link.id,
+          row.root,
+          row.id,
+        );
         s.post(row, "created", "Задача " + task.key + " создана. Она ждёт разбора.");
       }
       finish();

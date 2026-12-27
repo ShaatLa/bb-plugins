@@ -6,7 +6,7 @@ export const marker = (id: string) => "[slack-question " + id + "]";
 // Id prefix of a row that only costs a late session. Its thread carries the message's own marker.
 export const late = "late-";
 type Event = { type: string; createdAt: number; data: unknown; scope: { kind: string; turnId?: string } };
-const parts = z.array(z.object({ text: z.string().optional() }));
+const parts = z.array(z.object({ text: z.string().optional(), visibility: z.string().optional() }));
 const requested = z.object({
   requestId: z.string(),
   source: z.string().optional(),
@@ -48,10 +48,15 @@ export function windowFor(events: Event[], id: string) {
   const end = turn.find((e) => e.type === "turn/completed")?.createdAt;
   if (!start || !end || end <= start) return;
   // A spawn request carries the brief with the role text added, so its shape says nothing.
-  const own =
-    req.source === "spawn" || (!!req.input[0]?.text?.startsWith(marker(id)) && !req.input[0].text.includes("\n"));
+  const [first, ...hidden] = req.input;
+  const own = req.source === "spawn" || (!!first?.text?.startsWith(marker(id)) && !first.text.includes("\n"));
   const mixed =
-    req.grouped || req.input.length !== 1 || !own || turn.filter((e) => e.type === "turn/input/accepted").length !== 1;
+    req.grouped ||
+    !own ||
+    // The visible line may carry one agent-only part: the answering rules.
+    hidden.length > 1 ||
+    hidden.some((part) => part.visibility !== "agent-only") ||
+    turn.filter((e) => e.type === "turn/input/accepted").length !== 1;
   return { start, end, mixed };
 }
 

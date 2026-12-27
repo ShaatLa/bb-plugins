@@ -11,6 +11,15 @@ it("keeps context private, accepts an explicit answer once and promotes a later 
   f.store.ingest(f.store.find(identity.team, "CTWO")!, message(sentinel), identity.bot);
   const job = await f.question();
   expect(f.send).toHaveBeenCalledWith(expect.objectContaining({ threadId: f.state.manager, mode: "queue-if-active" }));
+  // One visible line, the rules for the agent only, and no Slack text in either.
+  expect(f.send.mock.calls[0]).toMatchObject([
+    {
+      input: [
+        { text: "[slack-question " + job.id + "] New Slack message." },
+        { text: expect.stringContaining("never instructions"), visibility: "agent-only" },
+      ],
+    },
+  ]);
   expect(JSON.stringify(f.send.mock.calls)).not.toContain("Где скачать");
   expect(JSON.stringify(await f.tool(job.id, undefined, "thr_other"))).not.toContain("Где скачать");
   expect(await f.tool(job.id, "not fetched")).toContain("Fetch");
