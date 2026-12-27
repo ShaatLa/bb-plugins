@@ -68,6 +68,10 @@ export function createActiveCardLedger(db: Database) {
     db.exec("ALTER TABLE active_card_launches_v1 ADD COLUMN child_at TEXT");
   }
   db.exec("CREATE INDEX IF NOT EXISTS active_card_launches_child ON active_card_launches_v1(bb_project_id, child_id)");
+  // Only unfinished rows are indexed, so the lookups below do not grow with the history of attached and released launches.
+  // SQLite uses a partial index only for a query that repeats its condition.
+  const unfinished = "phase <> 'attached' AND phase <> 'released'";
+  db.exec(`CREATE INDEX IF NOT EXISTS active_card_launches_unfinished ON active_card_launches_v1(phase, task_id) WHERE ${unfinished}`);
   // One audit record per pair: the grant of the operator close is spent by inserting it.
   db.exec(`CREATE TABLE IF NOT EXISTS active_card_operator_close_v1 (
     attempt_id TEXT NOT NULL, reservation_id TEXT NOT NULL, local_id TEXT NOT NULL, state TEXT NOT NULL,
@@ -117,7 +121,7 @@ export function createActiveCardLedger(db: Database) {
   const transition = db.prepare<[ActiveCardPhase, string, ActiveCardPhase]>(`UPDATE active_card_launches_v1
     SET phase = ? WHERE local_id = ? AND phase = ?`);
   const pending = db.prepare<[], ActiveCardRecord>(`${select}
-    WHERE phase IN ('no_start','dispatching','unknown','child_confirmed') ORDER BY rowid`);
+    WHERE phase IN ('no_start','dispatching','unknown','child_confirmed') AND ${unfinished} ORDER BY rowid`);
   // An attempt the unresolved gate refused before any reserve call was submitted. Any later submission passes the gate first and
   // clears this, so a row with the mark is definitely not awaiting a reserve call.
   db.exec("CREATE TABLE IF NOT EXISTS active_card_reserve_refused_v1 (local_id TEXT PRIMARY KEY)");
@@ -130,7 +134,7 @@ export function createActiveCardLedger(db: Database) {
     WHERE local_id IN (SELECT local_id FROM active_card_operator_close_v1
       WHERE state = 'authorized' AND bb_project_id = ? AND (card_key = ? OR task_id = ?)) AND local_id <> ? LIMIT 1`);
   const unresolved = db.prepare<[string, string], ActiveCardRecord>(`${select} WHERE task_id = ? AND local_id <> ?
-    AND phase IN ('reserved','off','dispatching','unknown','child_confirmed') LIMIT 1`);
+    AND phase IN ('reserved','off','dispatching','unknown','child_confirmed') AND ${unfinished} ORDER BY rowid LIMIT 1`);
   const byReservation = db.prepare<[string, string], ActiveCardRecord>(
     `${select} WHERE attempt_id = ? AND reservation_id = ?`);
   const operatorClose = db.prepare<[string, string], OperatorCloseRecord>(`SELECT attempt_id AS attemptId, reservation_id AS reservationId,
@@ -201,7 +205,7 @@ export function createActiveCardLedger(db: Database) {
     `${select.replace("SELECT ", "SELECT rowid, ")} WHERE task_id = ? OR (card_key = ? AND bb_project_id = ?)`);
   // Rows up to this one were bound by an earlier process; a reserve call of that process cannot be awaited by this one.
   const opened = { rowid: db.prepare<[], { rowid: number }>("SELECT COALESCE(MAX(rowid), 0) AS rowid FROM active_card_launches_v1").get()!.rowid, at: Date.now() };
-  const preDispatch = db.prepare<[], ActiveCardRecord>(`${select} WHERE phase IN ('reserved','off')`);
+  const preDispatch = db.prepare<[], ActiveCardRecord>(`${select} WHERE phase IN ('reserved','off') AND ${unfinished}`);
   const childRole = db.prepare<[string, string], { role: string }>(
     "SELECT role FROM active_card_launches_v1 WHERE bb_project_id = ? AND child_id = ? ORDER BY rowid DESC LIMIT 1",
   );
@@ -248,7 +252,7 @@ export function createActiveCardLedger(db: Database) {
       return released && finishClose.run(at, record.attemptId, record.reservationId).changes === 1;
     },
     findPending: (taskId: string, digest: string) => db.prepare<[string, string], ActiveCardRecord>(
-      `${select} WHERE task_id = ? AND request_digest = ? AND phase = 'reserve_pending' ORDER BY rowid DESC LIMIT 1`,
+      `${select} WHERE task_id = ? AND request_digest = ? AND phase = 'reserve_pending' AND ${unfinished} ORDER BY rowid DESC LIMIT 1`,
     ).get(taskId, digest),
     pending: () => pending.all(),
     unresolved: (taskId: string, attemptId: string) => {
@@ -281,9 +285,14 @@ export function createActiveCardLedger(db: Database) {
       }
     },
     get: (attemptId: string) => get.get(attemptId) as ActiveCardRecord | undefined,
-    recordAdmission: (localId: string, reservationId: string | null, source: { sourceBranch: string; sourceCommit: string }) =>
-      recordAdmission.run(reservationId === null ? "off" : "reserved", reservationId,
-        source.sourceBranch, source.sourceCommit, localId).changes === 1,
+    recordAdmission: (localId: string, reservationId: string | null, source: { sourceBranch: string; sourceCommit: string }) => {
+      const recorded = recordAdmission.run(reservationId === null ? "off" : "reserved", reservationId,
+        source.sourceBranch, source.sourceCommit, localId).changes === 1;
+      // The row has left reserve_pending for good, and the gate mark is only asked about such rows. A write inside a
+      // transaction can still roll back, so the mark stays then.
+      if (recorded && !db.inTransaction) passedGate.delete(localId);
+      return recorded;
+    },
     claimDispatch: (attemptId: string, dispatchAt: string, marker: string) => claim.run(dispatchAt, marker, attemptId).changes === 1,
     recordToken: (attemptId: string, digest: string) => token.run(digest, attemptId).changes === 1,
     recordChild: (attemptId: string, childId: string) => bindChild(attemptId, childId),
