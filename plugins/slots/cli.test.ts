@@ -21,7 +21,7 @@ afterEach(() => { vi.useRealTimers(); });
 const USE = "use-1", REQ = "req-1";
 const queuedOutcome = { kind: "queued", request: { id: REQ, hostId: "local" }, useId: USE };
 const leaseOf = { id: "lease-1", requestId: REQ, uses: [{ id: USE }] };
-const queuedView = (uses: { id: string }[] = [{ id: USE }]) => ({ pools: [{ leases: [], queue: [{ id: REQ, uses }] }] });
+const queuedView = (uses: { id: string }[] = [{ id: USE }]) => ({ request: { id: REQ, uses }, position: 1 });
 const args = (timeout: string) => ["acquire", "--pool", "heavy", "--job", "tests", "--est", "1m", "--timeout", timeout];
 
 async function run(ttl: number, timeout: string, status: (elapsed: number) => unknown, extra: Record<string, (p: unknown) => unknown> = {}, signal?: AbortSignal, json = false) {
@@ -32,7 +32,7 @@ async function run(ttl: number, timeout: string, status: (elapsed: number) => un
     calls.push(method);
     if (extra[method]) return extra[method](params);
     if (method === "acquire") return { ok: true, data: queuedOutcome };
-    if (method === "status") return { ok: true, data: { hostSettings: { local: { heartbeatIntervalMs: ttl } }, ...(status(Date.now() - start) as object) } };
+    if (method === "waitStatus") return { ok: true, data: { heartbeatIntervalMs: ttl, ...((params as { requestId?: string }).requestId === undefined ? {} : status(Date.now() - start) as object) } };
     if (method === "heartbeatUse") return { ok: true, data: { kind: "queued", request: { id: REQ }, useId: USE } };
     return { ok: true, data: null };
   });
@@ -46,11 +46,12 @@ it.each([[30_000, 30], [600_000, 200], [1_800_000, 600]])("renews a queued use e
   const grantAt = 1_200_000;
   const grantedHeartbeat = { ok: true, data: { kind: "leased", lease: leaseOf, useId: USE } };
   let heartbeats = 0;
-  const { out, calls } = await run(ttl, "30m", elapsed => elapsed >= grantAt ? { pools: [{ leases: [leaseOf], queue: [] }] } : queuedView(), {
+  const { out, calls } = await run(ttl, "30m", elapsed => elapsed >= grantAt ? { lease: leaseOf } : queuedView(), {
     heartbeatUse: () => (++heartbeats, Date.now() >= grantAt ? grantedHeartbeat : { ok: true, data: { kind: "queued", request: { id: REQ }, useId: USE } }),
   });
   expect(out).toMatchObject({ exitCode: 0, stdout: `use ${USE} lease lease-1 renew ${renewSec}` });
-  const polls = calls.filter(c => c === "status").length;
+  expect(calls).not.toContain("status");
+  const polls = calls.filter(c => c === "waitStatus").length;
   expect(polls).toBeGreaterThanOrEqual(grantAt / 3000);
   // Renewals every ~renewSec plus the single heartbeat that fetches the grant.
   expect(heartbeats).toBeGreaterThanOrEqual(Math.floor(grantAt / 1000 / (renewSec + 3)));
@@ -75,14 +76,14 @@ it("fetches the authoritative error when another use on the request expired", as
 
 it("asks heartbeatUse once when the request vanished without a lease", async () => {
   const gone = { ok: false, error: { code: "not-found", message: "Use not found" } };
-  const { out, invoke } = await run(600_000, "5m", elapsed => elapsed >= 6000 ? { pools: [{ leases: [], queue: [] }] } : queuedView(), { heartbeatUse: () => gone });
+  const { out, invoke } = await run(600_000, "5m", elapsed => elapsed >= 6000 ? {} : queuedView(), { heartbeatUse: () => gone });
   expect(out.exitCode).toBe(1);
   expect(invoke.mock.calls.filter(c => c[0] === "heartbeatUse")).toHaveLength(1);
 });
 
 it("fetches the leased outcome once the grant shows up in status", async () => {
   const leased = { ok: true, data: { kind: "leased", lease: leaseOf, useId: USE } };
-  const { out, calls } = await run(600_000, "5m", elapsed => elapsed >= 9000 ? { pools: [{ leases: [leaseOf], queue: [] }] } : queuedView(), { heartbeatUse: () => leased });
+  const { out, calls } = await run(600_000, "5m", elapsed => elapsed >= 9000 ? { lease: leaseOf } : queuedView(), { heartbeatUse: () => leased });
   expect(out.exitCode).toBe(0);
   expect(calls.filter(c => c === "heartbeatUse")).toHaveLength(1);
 });
@@ -98,7 +99,7 @@ it("finishes the use when the status poll fails", async () => {
   const failure = { ok: false, error: { code: "internal", message: "boom" } };
   let n = 0;
   const { out, invoke } = await run(600_000, "5m", () => queuedView(), {
-    status: () => ++n === 1 ? { ok: true, data: { hostSettings: { local: { heartbeatIntervalMs: 600_000 } }, ...queuedView() } } : failure,
+    waitStatus: () => ++n === 1 ? { ok: true, data: { heartbeatIntervalMs: 600_000 } } : failure,
   });
   expect(out).toMatchObject({ exitCode: 1, stdout: "boom" });
   expect(invoke).toHaveBeenCalledWith("done", { threadId: "a", useId: USE });
@@ -113,7 +114,7 @@ it("cleans up when aborted while waiting", async () => {
   expect(invoke).not.toHaveBeenCalledWith("detach", expect.anything());
 });
 
-it.each([1, 3])("detaches on reload at status call %s and returns the retryable JSON result", async abortAt => {
+it.each([1, 3])("detaches on reload at poll %s and returns the retryable JSON result", async abortAt => {
   const controller = new AbortController();
   let polls = 0;
   const { out, invoke } = await run(600_000, "5m", () => {
@@ -132,7 +133,7 @@ it("keeps a grant that races reload even if the first status call failed", async
   const controller = new AbortController();
   const lease = { ...leaseOf, uses: [{ id: USE, startedAt: 0, expiresAt: 600_000 }] };
   const { out, calls } = await run(600_000, "5m", () => queuedView(), {
-    status: () => { controller.abort(); return { ok: false, error: { code: "internal", message: "unloaded" } }; },
+    waitStatus: () => { controller.abort(); return { ok: false, error: { code: "internal", message: "unloaded" } }; },
     detach: () => ({ ok: true, data: { kind: "leased", lease, useId: USE } }),
   }, controller.signal);
   expect(out).toMatchObject({ exitCode: 0, stdout: `use ${USE} lease lease-1 renew 200` });
@@ -159,6 +160,21 @@ it("leaves the use to expire when detach cannot be confirmed on reload", async (
   expect(calls).not.toContain("done");
 });
 
+it.each([["other", ["--target-host", "other"]], ["far", []]])("renews at the interval of the machine %s that holds the queue", async (home, flags) => {
+  const host = createFakePluginHost({ pluginId: "slots", sdk: { system: { config: async () => ({ primaryHostId: "local" }) } } });
+  const invoke = vi.fn(async (method: string, params: unknown) => {
+    if (method === "acquire") return { ok: true, data: { ...queuedOutcome, request: { id: REQ, hostId: home } } };
+    if (method === "waitStatus") return { ok: true, data: (params as { hostId?: string }).hostId === home ? { heartbeatIntervalMs: 120_000 } : queuedView() };
+    if (method === "detach") return { ok: true, data: { kind: "leased", lease: leaseOf, useId: USE } };
+    return { ok: true, data: null };
+  });
+  registerCli(host.bb, invoke as unknown as Invoke);
+  const out = await host.harness.behavior.runCli([...args("10s"), ...flags], { threadId: "a" });
+  expect(out).toMatchObject({ exitCode: 0, stdout: expect.stringContaining("renew 40") });
+  expect(invoke.mock.calls.filter(c => c[0] === "waitStatus").map(c => c[1])[0]).toEqual({ hostId: home });
+  await host.harness.lifecycle.dispose();
+});
+
 it("polls a busy remote lease and times out without creating a use", async () => {
   const { out, calls } = await run(600_000, "10s", () => queuedView(), { acquire: () => ({ ok: true, data: { kind: "busy" } }) });
   expect(out.exitCode).toBe(75);
@@ -171,7 +187,7 @@ async function grant(options: { title?: string | null; lookup?: () => Promise<st
   const leased = { kind: "leased", useId: USE, lease: { ...leaseOf, hostId: "local", ...(options.homeHostId ? { homeHostId: options.homeHostId } : {}) } };
   const invoke = vi.fn(async (method: string) => {
     if (method === "acquire") return { ok: true, data: options.queued ? queuedOutcome : leased };
-    if (method === "status") return { ok: true, data: { hostSettings: { local: { heartbeatIntervalMs: 90_000 }, other: { heartbeatIntervalMs: 90_000 } }, pools: [{ leases: [leaseOf], queue: [] }] } };
+    if (method === "waitStatus") return { ok: true, data: { heartbeatIntervalMs: 90_000, lease: leaseOf } };
     if (method === "heartbeatUse") return { ok: true, data: leased };
     return { ok: true, data: null };
   });

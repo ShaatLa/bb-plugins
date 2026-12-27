@@ -33,13 +33,17 @@ export async function diskFreeBytes(home = homedir(), read: (path: string) => Pr
   return null;
 }
 export async function metrics(): Promise<{ memFreePct: number; load1: number; diskFreeBytes?: number | null }> {
+  return { ...await memoryReadings(), diskFreeBytes: await diskFreeBytes() };
+}
+/** Memory and load alone, for a caller that measures the disk itself. */
+export async function memoryReadings(): Promise<{ memFreePct: number; load1: number }> {
   let memFreePct: number;
   if (platform() === "darwin") {
     const { stdout } = await promisify(execFile)("/usr/bin/memory_pressure", [], { timeout: 2000, maxBuffer: 65536 });
     memFreePct = parseMemoryPressure(stdout);
   } else if (platform() === "linux") memFreePct = parseMeminfo(await readFile("/proc/meminfo", "utf8"));
   else throw new Error("Unsupported metrics platform");
-  return { memFreePct, load1: loadavg()[0], diskFreeBytes: await diskFreeBytes() };
+  return { memFreePct, load1: loadavg()[0] };
 }
 export async function probePort(port: number): Promise<boolean> {
   const servers: ReturnType<typeof createServer>[] = [];

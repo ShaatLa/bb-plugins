@@ -3,7 +3,7 @@ import { promisify } from "node:util";
 import { availableParallelism, cpus, homedir } from "node:os";
 import { join } from "node:path";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
-import { diskFreeBytes, metrics } from "./runtime.js";
+import { diskFreeBytes, memoryReadings } from "./runtime.js";
 import { parseAssertions, parseDisplay, parseIdle } from "./presence.js";
 import { dockerSample, REMOTE_DOCKER_CLI } from "./docker-health.js";
 import { slotsHostContract } from "./host-contract.js";
@@ -27,7 +27,7 @@ export default experimental_defineHostEntry({
         run("/usr/sbin/ioreg", ["-c", "IOHIDSystem", "-d", "4", "-r", "-k", "HIDIdleTime"]).then(parseIdle, () => null),
         run("/usr/bin/osascript", ["-l", "JavaScript", "-e", DISPLAY]).then(parseDisplay, () => null),
         run("/usr/bin/pmset", ["-g", "assertions"]).then(parseAssertions, () => null),
-        metrics().catch(() => null),
+        memoryReadings().catch(() => null),
         diskFreeBytes(),
       ]);
       return { idleSeconds, displayAsleep, media, memFreePct: readings?.memFreePct ?? null, load1: readings?.load1 ?? null, diskFreeBytes: disk, cores: Math.max(1, availableParallelism?.() ?? cpus().length) };

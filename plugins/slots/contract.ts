@@ -444,6 +444,8 @@ export interface MineItem {
   owner?: boolean; holder?: boolean; expiresAt?: number;
   graceUntil?: number;
 }
+/** What a waiting CLI call reads about its own request, in place of the whole status: the lease it became, or the queued request with its place. `heartbeatIntervalMs` is that of the asked host. */
+export interface WaitStatus { lease?: Lease; request?: SlotRequest; position?: number; heartbeatIntervalMs?: number }
 /** `bb slots status --mine`: one snapshot of the caller's work on every machine; at most 10 items, `more` when `total` is above that. */
 export interface MineStatus { at: number; total: number; more?: true; items: MineItem[] }
 export interface TransferParams { threadId: string; leaseId?: string; toThreadId: string }

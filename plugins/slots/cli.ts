@@ -9,7 +9,7 @@ import type { Invoke } from "./server.js";
 import type { OrphanReport } from "./orphans.js";
 import type { WindowResult } from "./window-check.js";
 import { summarizeCpu, type CpuRecord, type CpuSummary } from "./cpu-series.js";
-import type { CpuView, ExplainReport, LocalModelReadiness, PlacementBrief, PlacementSummary, Result, SettingsFormView, SettingView, ObserverView, RpcMethods, RequestOutcome, UseOutcome, StatusView, GateOutcome, HostSettings, Lease, AuditEvent, ReleaseOutcome, SlotRequest, MineItem, MineStatus } from "./contract.js";
+import type { CpuView, ExplainReport, LocalModelReadiness, PlacementBrief, PlacementSummary, Result, SettingsFormView, SettingView, ObserverView, RpcMethods, RequestOutcome, UseOutcome, StatusView, GateOutcome, HostSettings, Lease, AuditEvent, ReleaseOutcome, SlotRequest, MineItem, MineStatus, WaitStatus } from "./contract.js";
 import { dockerHostLine, LOCAL_OVERRIDE_REASONS, openSlots, overText, presenceText, SETUP_STEPS, isSetupError, WRAPPER_REASONS } from "./contract.js";
 import { plural } from "./lib/plural.js";
 import { duration } from "./lib/duration.js";
@@ -340,31 +340,28 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
       try {
         while (Date.now() < deadline) {
           await sleep(Math.min(3000, deadline - Date.now()), undefined, { signal: ctx.signal });
-          result = await invoke("status", {});
+          result = await invoke("waitStatus", { requestId });
           if (ctx.signal?.aborted) throw new Error("canceled");
           if (!result.ok) break;
-          const view = result.data as StatusView;
-          const lease = view.pools.flatMap(p => p.leases).find(l => l.requestId === requestId);
-          if (lease) return renderResult("request", { ok: true, data: { kind: "leased", lease } }, !!o.json);
-          if (!view.pools.some(p => p.queue.some(r => r.id === requestId))) throw new Error("Request was canceled");
+          const view = result.data as WaitStatus;
+          if (view.lease) return renderResult("request", { ok: true, data: { kind: "leased", lease: view.lease } }, !!o.json);
+          if (!view.request) throw new Error("Request was canceled");
         }
         if (!result.ok) return renderResult("request", result, !!o.json);
-        const current = await invoke("status", {});
+        const current = await invoke("waitStatus", { requestId });
         if (ctx.signal?.aborted) throw new Error("canceled");
         if (!current.ok) return renderResult("request", current, !!o.json);
-        const view = current.data as StatusView;
-        const lease = view.pools.flatMap(p => p.leases).find(l => l.requestId === requestId);
-        if (lease) return renderResult("request", { ok: true, data: { kind: "leased", lease } }, !!o.json);
-        const queue = view.pools.find(p => p.queue.some(r => r.id === requestId))?.queue;
-        if (!queue) return renderResult("request", { ok: false, error: { code: "not-found", message: "canceled" } }, !!o.json);
-        const message = `still queued at position ${queue.findIndex(r => r.id === requestId) + 1} (${requestId}); run the same command again to keep waiting`;
+        const view = current.data as WaitStatus;
+        if (view.lease) return renderResult("request", { ok: true, data: { kind: "leased", lease: view.lease } }, !!o.json);
+        if (!view.request) return renderResult("request", { ok: false, error: { code: "not-found", message: "canceled" } }, !!o.json);
+        const message = `still queued at position ${view.position} (${requestId}); run the same command again to keep waiting`;
         return { exitCode: 75, stdout: o.json ? JSON.stringify({ ok: false, error: { code: "timeout", message } }) : message };
       } catch (error) {
         if (!ctx.signal?.aborted) return renderResult("request", { ok: false, error: { code: "not-found", message: String(error) } }, !!o.json);
         const withdrawn = await invoke("release", { threadId: caller, leaseId: requestId });
         if (!withdrawn.ok) {
-          const current = await invoke("status", {});
-          const lease = current.ok ? (current.data as StatusView).pools.flatMap(p => p.leases).find(l => l.requestId === requestId) : undefined;
+          const current = await invoke("waitStatus", { requestId });
+          const lease = current.ok ? (current.data as WaitStatus).lease : undefined;
           if (lease) await invoke("release", { threadId: caller, leaseId: lease.id });
         }
         return renderResult("request", { ok: false, error: { code: "not-found", message: String(error) } }, !!o.json);
@@ -447,12 +444,12 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
         return withWarning(acquireRetry(`Slots reloaded while waiting at position ${outcome.position}; retry the same command within ${grace} to keep it.`, !!o.json));
       };
       try {
-        const status = await invoke("status", {});
         const home = initial.kind === "queued" ? initial.request.hostId
           : targetHostId !== undefined ? initial.lease.hostId : initial.lease.homeHostId ?? initial.lease.hostId;
-        if (status.ok) ttl = (status.data as StatusView).hostSettings[home]?.heartbeatIntervalMs;
+        const started = await invoke("waitStatus", { hostId: home });
+        if (started.ok) ttl = (started.data as WaitStatus).heartbeatIntervalMs;
         if (c.signal?.aborted) return interrupted();
-        if (!status.ok) return failUse(status);
+        if (!started.ok) return failUse(started);
         if (ttl === undefined) return failUse({ ok: false, error: { code: "not-found", message: "Host settings not found" } });
         if (initial.kind === "leased") return success(initial, ttl);
         const requestId = initial.request.id;
@@ -460,14 +457,12 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
         let lastRenew = Date.now();
         while (Date.now() < deadline) {
           await sleep(Math.min(3000, deadline - Date.now()), undefined, { signal: c.signal });
-          // Poll read-only status; heartbeatUse (a mutating, persisted call) only on grant, on renewal, or when the use vanished.
-          const polled = await invoke("status", {});
+          // Poll this request read-only; heartbeatUse (a mutating, persisted call) only on grant, on renewal, or when the use vanished.
+          const polled = await invoke("waitStatus", { requestId });
           if (c.signal?.aborted) return interrupted();
           if (!polled.ok) return failUse(polled);
-          const pools = (polled.data as StatusView).pools;
-          const lease = pools.flatMap(p => p.leases).find(l => l.requestId === requestId);
-          const target = lease ?? pools.flatMap(p => p.queue).find(r => r.id === requestId);
-          const useAlive = !!target?.uses?.some(u => u.id === useId);
+          const { lease, request } = polled.data as WaitStatus;
+          const useAlive = !!(lease ?? request)?.uses?.some(u => u.id === useId);
           if (!lease && useAlive && Date.now() - lastRenew < renewMs) continue;
           result = await invoke("heartbeatUse", use);
           lastRenew = Date.now();

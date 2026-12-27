@@ -11,8 +11,8 @@ import { registerRecoveryWait } from "./recovery-wait";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
-import { DISK_RECLAIM_RESULTS, DEFAULT_SETTINGS, LOCAL_OVERRIDE_REASONS, SETUP_STEPS, isSetupError, INPUT_CLEANUP_RETRY_MS, type InputRecord, type InputCleanupResult, type InputPendingCode, type DiskReclaimResult, visiblePlaceEvent, USE_ID, LOCAL_MODEL_MAX, SERVICE_MAX, POOLS, SLOTS_CHANGED, type AuditEvent, type ObserverDelivery, type ObserverEvent, OBSERVER_EVENTS, type Effect, type Settings, type State, type Input, type Result, type RpcMethods, type HostSettings, SETTING_KEYS, type SettingKey, type SettingValues, type SettingsFormView, type SettingView } from "./contract.js";
-import { apply, inputTransportSummary, mineStatus, capacityFor, deviceList, localModelReadiness, initialState, placementSummary, portCandidates, statusSnapshot, validateSettings, settingsFor, observerRecipient, voidedRuns, diskMinBytes, REMOTE_READING_MS } from "./core/index.js";
+import { DISK_RECLAIM_RESULTS, DEFAULT_SETTINGS, LOCAL_OVERRIDE_REASONS, SETUP_STEPS, isSetupError, INPUT_CLEANUP_RETRY_MS, type InputRecord, type InputCleanupResult, type InputPendingCode, type DiskReclaimResult, visiblePlaceEvent, USE_ID, LOCAL_MODEL_MAX, SERVICE_MAX, POOLS, SLOTS_CHANGED, type AuditEvent, type ObserverDelivery, type ObserverEvent, OBSERVER_EVENTS, type Effect, type Settings, type State, type Input, type Result, type RpcMethods, type HostSettings, SETTING_KEYS, type SettingKey, type SettingValues, type SettingsFormView, type SettingView, type WaitStatus } from "./contract.js";
+import { apply, inputTransportSummary, mineStatus, waitStatus, capacityFor, deviceList, localModelReadiness, initialState, placementSummary, portCandidates, statusSnapshot, validateSettings, settingsFor, observerRecipient, voidedRuns, diskMinBytes, REMOTE_READING_MS } from "./core/index.js";
 import { decidePresence, presenceHostContract, type Presence, type RawPresence } from "./presence.js";
 import { placeKey, DiskStore, metrics, diskFreeBytes, probePort } from "./runtime.js";
 import { inputs, inputRecordSchema, inputRootsSchema, parseObserverEvents, parseObserverEventThreads, formatObserverEventThreads, observerEventThreadsSchema, parseRemoteHosts, parseDockerRemote, dockerRemoteSchema, remoteLoadSchema, parseDeviceHosts, deviceHostsSchema, observerEventsSchema, remoteHostsSchema, machineToolsSchema, parseMachineTools, dropRetiredSettings, rpcContract, stateSchema } from "./schemas.js";
@@ -70,7 +70,8 @@ export interface Runtime {
   /** One machine's recovery step for an unreturned work mirror; defaults to this plugin's host entry on that machine. */
   mirrorRecover?: (hostId: string, input: MirrorRecoverInput, signal: AbortSignal) => Promise<MirrorRecoverOutput>;
 }
-export type Invoke = (method: keyof RpcMethods, params: unknown, defaultHost?: boolean, client?: AcquireClient, signal?: AbortSignal, caller?: string) => Promise<Result<unknown>>;
+/** `waitStatus` is the CLI's own poll of one request: no RPC method or agent tool. */
+export type Invoke = (method: keyof RpcMethods | "waitStatus", params: unknown, defaultHost?: boolean, client?: AcquireClient, signal?: AbortSignal, caller?: string) => Promise<Result<unknown>>;
 export const accountingInventory = (source: State, hostId: string) => source.leases.filter(l => l.hostId === hostId).map(l => ({ id: l.id, pool: l.pool, holderThreadId: l.holderThreadId, uses: (l.uses ?? []).map(u => ({ id: u.id, threadId: u.threadId })).sort((a, b) => a.id.localeCompare(b.id)) })).sort((a, b) => a.id.localeCompare(b.id));
 export function changedAccountingHosts(before: State, after: State, effects: Effect[]): string[] {
   const signature = (source: State, host: string) => JSON.stringify(accountingInventory(source, host).map(l => ({ ...l, uses: l.uses.map(u => u.id) })));
@@ -344,10 +345,22 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   const ADMIN_TOOLS = new Set<string>(["setCapacity", "grant", "revoke", "prioritize", "observer", "config", "clockRelease"]);
   const noticeRoutes = new WeakMap<object, { settings: Settings; signature: string }>();
   const routeSignature = () => JSON.stringify([readValues().observerProjectId, settings.observerThreadId, settings.observerEvents, settings.observerEventThreads]);
-  async function routingSettings() {
-    if (!readValues().observerProjectId.trim() || !settings.observerEvents.some(event => !settings.observerEventThreads?.[event])) return settings;
-    const route = await effectiveObserver();
-    return { ...settings, observerThreadId: route.threadId, hosts: Object.fromEntries(Object.entries(settings.hosts).map(([id, host]) => [id, { ...host, observerThreadId: route.threadId }])) };
+  const withObserver = (observerThreadId: string | null): Settings => ({ ...settings, observerThreadId, hosts: Object.fromEntries(Object.entries(settings.hosts).map(([id, host]) => [id, { ...host, observerThreadId }])) });
+  /** Stands for the Work Board manager while the engine finds out whether anything goes to the general observer at all. */
+  const UNRESOLVED_OBSERVER = "unresolved-work-board-observer";
+  /**
+   * Runs the pure engine and asks Work Board for the manager only when a notice goes to the general observer, so renewals and quiet
+   * samples never wait for it. `run` must be repeatable: a run that needs the manager is discarded and made again with the answer.
+   */
+  async function routedApply(input: Input, run: (routed: Settings) => ReturnType<typeof apply>) {
+    if (!readValues().observerProjectId.trim() || !settings.observerEvents.some(event => !settings.observerEventThreads?.[event])) return { routed: settings, change: run(settings) };
+    // A change of observer names the current one itself, not through a notice.
+    if (input.type !== "observer") {
+      const change = run(withObserver(UNRESOLVED_OBSERVER));
+      if (!change.effects.some(effect => effect.type === "notify" && effect.observer?.via === "general-observer")) return { routed: settings, change };
+    }
+    const routed = withObserver((await effectiveObserver()).threadId);
+    return { routed, change: run(routed) };
   }
   /** The last 50 copies sent to observer recipients, newest first; also in the audit files. */
   let deliveries: AuditEvent[] = [];
@@ -371,9 +384,8 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   }
   async function transition(input: Input, manualSample = false, verified = new Set<string>(), pending: Extract<Effect, { type: "notify" }>[] = [], away?: Record<string, number>) {
     if (input.type === "threadEnded") titles.delete(input.threadId);
-    const routed = await routingSettings();
+    const { routed, change } = await routedApply(input, routed => apply(state, input, { now: runtime.now(), settings: manualSample ? { ...routed, grantMode: "manual" } : routed, hostNames: hostNames(), ...(away ? { away: { samples: away, clock: runtime.monotonic } } : {}) }));
     const signature = routeSignature();
-    const change = apply(state, input, { now: runtime.now(), settings: manualSample ? { ...routed, grantMode: "manual" } : routed, hostNames: hostNames(), ...(away ? { away: { samples: away, clock: runtime.monotonic } } : {}) });
     if (!change.result.ok) return change.result;
     const serialized = JSON.stringify(change.state);
     const changed = serialized !== store.lastSaved;
@@ -801,7 +813,15 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       names: { [localHostId]: hostName?.value ?? "this Mac" },
     }) };
   }
+  /** A waiting CLI call's poll: queued like \`status\`, so it sees every change before it, without the orphan report, day summary or titles. */
+  const waitView = (raw: unknown) => serial<Result<WaitStatus>>(async () => {
+    await initialize(); settings = await getSettings();
+    const { requestId, hostId } = raw as { requestId?: string; hostId?: string };
+    const host = hostId === localHostId ? settings : hostId !== undefined && Object.hasOwn(settings.hosts, hostId) ? settings.hosts[hostId] : undefined;
+    return { ok: true, data: { ...(requestId === undefined ? {} : waitStatus(state, requestId)), ...(host ? { heartbeatIntervalMs: host.heartbeatIntervalMs } : {}) } };
+  });
   const invoke: Invoke = async (method, raw, defaultHost = false, client, signal, caller) => {
+    if (method === "waitStatus") return waitView(raw);
     if (method === "status" && (raw as { mine?: unknown } | null | undefined)?.mine === true) return mineRequest(raw, caller);
     if (method === "cpu") return cpuView(raw);
     if (method === "explain") return explainView(raw);
@@ -1170,7 +1190,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   }));
   const watcher = createWatcher({ sdk: bb.sdk, hostId: () => localHostId, dataDir: () => dataDir, enabled: () => initialized && settings.watchPolicy !== "off" && !disposed,
     now: runtime.now, collector: runtime.watchCollector, realpath: runtime.realpath, warn: error => bb.log.warn(`Slots watcher: ${String(error)}`),
-    preview: usage => serial(async () => apply(state, usage, { now: runtime.now(), settings: await routingSettings() }).effects),
+    preview: usage => serial(async () => (await routedApply(usage, routed => apply(state, usage, { now: runtime.now(), settings: routed }))).change.effects),
     commit: async (usage, verified, signal) => {
       const pending: Extract<Effect, { type: "notify" }>[] = [];
       await serial(async () => transition(usage, false, verified, pending));
@@ -1479,11 +1499,13 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
         const now = runtime.now();
         if (now - lastTick >= 15000) {
           await renewActive();
+          await refreshHosts();
+          // The list carries each machine's name and connection; only a configured machine it does not name (or a failed list) is asked for by itself.
           for (const hostId of parseRemoteHosts(readValues().remoteHosts).map(([h]) => h)) {
+            if (knownHosts.some(h => h.id === hostId)) continue;
             const info = await deadline(bb.sdk.hosts.get({ hostId })).then(h => ({ connected: h.status === "connected", name: h.name }), () => ({ connected: false, name: hostInfo.get(hostId)?.name ?? null }));
             hostInfo.set(hostId, info);
           }
-          await refreshHosts();
           settings = await getSettings();
           // Other machines' check is their probe reading, applied above as each probe answered (deferred, so nothing was granted on a half-applied pass); a probe whose early
           // application failed is applied here. The local sample and the tick that follow schedule once, seeing every machine's new state.

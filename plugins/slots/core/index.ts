@@ -6,7 +6,7 @@ import {
   type AuditEvent, type AuditType, type Context, type Effect, type EngineOutput, type NotificationMessage,
   type HostState, type DeviceInfo, type ObserverEvent, type ObserverVia, type GateState, type HostSettings, type PoolName, type Input, type Lease, type LogParams,
   type Priority, type Result, type Settings, type SlotsError, type State, type PlaceReason, type PlacementSummary, type Use, type ClockRecord, CLOCK_RESULTS, STEP_STATES,
-  type StatusSnapshot, type MineItem, type MineStatus, type Transition, type DenyReason, type ProbeOutcome, type LocalModelReadiness,
+  type StatusSnapshot, type MineItem, type MineStatus, type WaitStatus, type Transition, type DenyReason, type ProbeOutcome, type LocalModelReadiness,
 } from "../contract.js";
 
 const SERVICE_OFF = "The service pool is off (serviceCapacity 0); ask the manager to turn it on";
@@ -311,6 +311,15 @@ export function statusSnapshot(state: State, ctx: Context, hostId?: string | str
     // Every retained event (at most 50): the page keeps its 15 lines after dropping bookkeeping.
     audit: logSince(state, typeof hostId === "string" ? { hostId } : {}).filter(e => e.type !== "gate").map(visiblePlaceEvent).sort((a, b) => b.at - a.at || b.seq - a.seq),
   });
+}
+
+/** One request's lease, or its queued record and place among the requests of its host, pool and device; empty once it is gone. */
+export function waitStatus(state: State, requestId: string): Omit<WaitStatus, "heartbeatIntervalMs"> {
+  const lease = state.leases.find(l => l.requestId === requestId);
+  if (lease) return { lease: structuredClone(lease) };
+  const request = state.requests.find(r => r.id === requestId);
+  if (!request) return {};
+  return { request: structuredClone(request), position: sorted(state).filter(r => same(r, request.hostId, request.pool, group(request))).findIndex(r => r.id === requestId) + 1 };
 }
 
 /** Whether Slots would grant a new local-model lease on exactly this device now. Never persists or notifies: callers use only the result. */

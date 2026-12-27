@@ -150,7 +150,7 @@ it("resolves a grant at the wait deadline and withdraws on abort", async () => {
   const host = createFakePluginHost({ pluginId: "slots", sdk: { system: { config: async () => ({ primaryHostId: "local" }) } } });
   const lease = { id: "lease-2", requestId: "req-1", pool: "heavy", slotIndex: 0, holderThreadId: "a", job: "tests", expiresAt: 10000 };
   const invoke = vi.fn(async (method: string) => method === "request" ? { ok: true, data: { kind: "queued", request: { id: "req-1" } } } :
-    method === "status" ? { ok: true, data: { pools: [{ leases: [lease], queue: [] }] } } : { ok: true, data: {} });
+    method === "waitStatus" ? { ok: true, data: { lease } } : { ok: true, data: {} });
   registerCli(host.bb, invoke as Invoke);
   const args = ["request", "--pool", "heavy", "--job", "tests", "--est", "1m", "--wait", "--timeout", "1ms"];
   expect((await host.harness.behavior.runCli(args, { threadId: "a" })).exitCode).toBe(0);
@@ -628,8 +628,7 @@ it("acquire resolves a grant at its deadline and cleans up on client disconnect"
   const lease = { id: "lease-2", requestId: "req-1" };
   const invoke = vi.fn(async (method: string) => {
     if (method === "acquire") return { ok: true, data: { kind: "queued", request: { id: "req-1", hostId: "local" }, useId: "use-3" } };
-    if (method === "status") return { ok: true, data: { hostSettings: { other: { heartbeatIntervalMs: 120000 }, local: { heartbeatIntervalMs: 600000 } },
-      pools: [{ leases: [], queue: [{ id: "req-1", uses: [{ id: "use-3" }] }] }] } };
+    if (method === "waitStatus") return { ok: true, data: { heartbeatIntervalMs: 600000, request: { id: "req-1", uses: [{ id: "use-3" }] }, position: 1 } };
     if (method === "heartbeatUse") return { ok: true, data: { kind: "queued", useId: "use-3" } };
     if (method === "detach") return { ok: true, data: { kind: "leased", lease, useId: "use-3" } };
     return { ok: true, data: null };
@@ -647,7 +646,7 @@ it("withdraws a lease granted concurrently with a request wait abort", async () 
   const host = createFakePluginHost({ pluginId: "slots", sdk: { system: { config: async () => ({ primaryHostId: "local" }) } } });
   const invoke = vi.fn(async (method: string, params: unknown) => {
     if (method === "request") return { ok: true, data: { kind: "queued", request: { id: "req-1" } } };
-    if (method === "status") return { ok: true, data: { pools: [{ leases: [{ id: "lease-2", requestId: "req-1" }], queue: [] }] } };
+    if (method === "waitStatus") return { ok: true, data: { lease: { id: "lease-2", requestId: "req-1" } } };
     if (method === "release" && (params as { leaseId: string }).leaseId === "req-1") return { ok: false, error: { code: "not-found", message: "gone" } };
     return { ok: true, data: {} };
   });
@@ -3736,5 +3735,109 @@ describe("Work Board observer", () => {
     const lease = await h.grant("child"); h.send.mockClear();
     await h.invoke("revoke", { leaseId: lease.id, reason: "test" });
     expect((await h.view()).deliveries).toEqual(expect.arrayContaining([expect.objectContaining({ delivery: expect.objectContaining({ event: "revoke", recipient: "b", result: "sent" }) })]));
+  });
+});
+
+describe("waiting calls and quiet polls", () => {
+  const tracker = { id: "tracker_example", name: "Example tracker", url: "/example" };
+
+  it("answers a wait poll with its own request only, without the orphan report", async () => {
+    const h = await setup();
+    const report = vi.spyOn(h.orphans, "report");
+    for (const args of [["acquire", "--direct"], ["request", "--wait"]]) {
+      const out = await h.harness.behavior.runCli([...args, "--pool", "heavy", "--job", "tests", "--est", "1m", "--timeout", "1ms"], { threadId: "a" });
+      expect(out.exitCode).toBe(75);
+    }
+    expect(report).not.toHaveBeenCalled();
+    const [first] = (await h.view()).pools[0].queue;
+    const second = await h.request("b"); if (!second.ok || second.data.kind !== "queued") throw new Error("expected a queued request");
+    const poll = async (params: object) => (await h.invoke("waitStatus", params) as { data: object }).data;
+    const all = (await h.view()).pools[0].queue;
+    expect(await poll({ requestId: second.data.request.id })).toMatchObject({ request: { id: second.data.request.id }, position: all.length });
+    expect(await poll({ requestId: first!.id })).toMatchObject({ position: 1 });
+    expect(await poll({ hostId: "local" })).toEqual({ heartbeatIntervalMs: 600_000 });
+    expect(await poll({ hostId: "host_unknown" })).toEqual({});
+    await h.invoke("gate", { threadId: "a", hostId: "local" }); h.advance(15000); await h.invoke("gate", { threadId: "a", hostId: "local" });
+    expect(await poll({ requestId: first!.id })).toMatchObject({ lease: { requestId: first!.id } });
+    await h.invoke("release", { threadId: "b", leaseId: second.data.request.id });
+    expect(await poll({ requestId: second.data.request.id })).toEqual({});
+  });
+
+  it("renews uses 20 times without asking Work Board, also while it is unavailable", async () => {
+    const h = await setup(undefined, { cores: 4, totalMemory: 16 * 1024 ** 3 });
+    const manager = vi.fn(async () => { throw new Error("unavailable"); });
+    h.harness.sdk.stub("plugins.callRpc", manager);
+    await h.configure({ observerProjectId: "proj_example" });
+    const use = async (threadId: string) => (await h.invoke("acquire", { threadId, hostId: "local", pool: "heavy", job: "tests", estMs: 60000 }) as { data: { useId: string } }).data.useId;
+    const held = await use("a");
+    await h.invoke("gate", { threadId: "a", hostId: "local" }); h.advance(15000); await h.invoke("gate", { threadId: "a", hostId: "local" });
+    const queued = await use("b");
+    const expiry = async () => { const [pool] = (await h.view()).pools; return [pool!.leases[0]!.uses![0]!.expiresAt, pool!.queue[0]!.uses![0]!.expiresAt]; };
+    await new Promise(resolve => setImmediate(resolve)); manager.mockClear(); h.send.mockClear();
+    let before = await expiry();
+    for (let i = 0; i < 20; i++) {
+      h.advance(3000);
+      for (const [threadId, useId] of [["a", held], ["b", queued]] as const) expect((await h.invoke("heartbeatUse", { threadId, useId })).ok).toBe(true);
+      const after = await expiry();
+      for (const [n, at] of after.entries()) expect(at).toBeGreaterThan(before[n]!);
+      before = after;
+    }
+    expect(manager).not.toHaveBeenCalled();
+    expect(h.send).not.toHaveBeenCalled();
+  });
+
+  async function remotes(ids: string[]) {
+    const h = await setup();
+    const hosts = new Map(ids.map(id => [id, { id, name: `Machine ${id}`, status: "connected" as "connected" | "disconnected" }]));
+    const list = vi.fn(async () => [...hosts.values()].map(host => makeHostResponse(host)));
+    const get = vi.fn(async ({ hostId }: { hostId: string }) => {
+      const host = hosts.get(hostId); if (!host) throw new Error("missing");
+      return { ...makeHostResponse(host), connectMachineId: null, threadStorageRootPath: null };
+    });
+    h.harness.sdk.stub("hosts.list", list as never);
+    h.harness.sdk.stub("hosts.get", get);
+    const manager = vi.fn(async () => ({ status: "assigned", tracker, manager: { threadId: "b" } }));
+    h.harness.sdk.stub("plugins.callRpc", manager);
+    await h.configure({ observerProjectId: "proj_example", remoteHosts: ids.map(id => `${id}=2`).join(",") });
+    const prune = vi.spyOn(h.runtime.store, "prune");
+    const pass = async () => { h.advance(15000); prune.mockClear(); await h.samplerPass(async () => prune.mock.calls.length > 0); };
+    /** Connection and name of one machine as status reports them. */
+    const seen = async (id: string) => { const view = await h.view(); return [view.hostSettings[id]?.connected, view.leaseHosts?.[id]?.name]; };
+    return { h, hosts, list, get, manager, pass, seen };
+  }
+
+  it.each([1, 4])("reads a quiet pass over %i machines with one host list and at most one manager request", async count => {
+    const ids = Array.from({ length: count }, (_, i) => `host_${i}`);
+    const t = await remotes(ids);
+    await t.pass(); await t.pass();
+    t.list.mockClear(); t.get.mockClear(); t.manager.mockClear(); t.h.send.mockClear(); t.h.presence.mockClear();
+    await t.pass();
+    expect([t.list.mock.calls.length, t.get.mock.calls.length, t.manager.mock.calls.length, t.h.send.mock.calls.length]).toEqual([1, 0, 1, 0]);
+    expect(t.h.presence.mock.calls.map(call => call[0]).sort()).toEqual([...ids, "local"].sort());
+    for (const id of ids) expect(await t.seen(id)).toEqual([true, `Machine ${id}`]);
+  });
+
+  it("asks a machine by itself only when the list is short or fails, and forgets a removed one", async () => {
+    const t = await remotes(["host_a", "host_b"]);
+    const asked = () => t.get.mock.calls.map(([call]) => call.hostId).filter(id => id !== "local");
+    t.list.mockImplementationOnce(async () => [makeHostResponse(t.hosts.get("host_a")!)]);
+    await t.pass();
+    expect(asked()).toEqual(["host_b"]);
+    expect(await t.seen("host_b")).toEqual([true, "Machine host_b"]);
+    t.get.mockClear(); t.list.mockRejectedValueOnce(new Error("list failed"));
+    t.hosts.get("host_b")!.status = "disconnected";
+    await t.pass();
+    expect(asked()).toEqual(["host_a", "host_b"]);
+    expect(await t.seen("host_b")).toEqual([false, "Machine host_b"]);
+    t.get.mockClear(); t.hosts.get("host_b")!.status = "connected";
+    await t.pass();
+    expect([asked(), await t.seen("host_b")]).toEqual([[], [true, "Machine host_b"]]);
+    // Gone from both the list and the lookup: disconnected, under its last name.
+    t.hosts.delete("host_b");
+    await t.pass();
+    expect(await t.seen("host_b")).toEqual([false, "Machine host_b"]);
+    t.get.mockClear(); await t.h.configure({ remoteHosts: "host_a=2" });
+    await t.pass();
+    expect(asked()).toEqual([]);
   });
 });
