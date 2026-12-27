@@ -8,12 +8,14 @@ import { z } from "zod";
 import { readBuilderConfig, writeBuilderConfig, type BuilderConfig } from "./builder-config";
 import { roleName } from "./card";
 import { historyOf, onDisk, prepare, showAt, type Repo } from "./roles-git";
-import { roleStatus, type ProjectConfig } from "./rules-core";
+import { branchChecks, roleStatus, type BranchCheck, type ProjectConfig } from "./rules-core";
 import type { RolePartResult } from "./rules-source";
 import { roleCatalog } from "./session-roles";
 import { readLinkedTracker, workBoardBuilderPath } from "./work-board";
 
 const MAX_ROLES = 32;
+/** Reads of open cards that run at once when a delete looks for sessions. */
+const CARD_READS = 4;
 const projectId = z.string().regex(/^proj_[a-z0-9]+$/);
 const roleInput = { projectId, role: roleName };
 const label = z.string().trim().min(1).max(64);
@@ -65,9 +67,9 @@ type Deps = {
   source: (projectId: string) => ProjectConfig;
   requireProject: (projectId: string) => Promise<void>;
   setRoleFiles: (projectId: string, update: (current: Record<string, string>) => Record<string, string>) => Promise<unknown>;
-  rolePart: (projectId: string, role: string, options: { ignoreEnabled: true }) => RolePartResult | null;
+  rolePart: (projectId: string, role: string, options: { ignoreEnabled: true; identity: BranchCheck }) => RolePartResult | null;
   /** The characters a role file may hold in this project's session instructions. */
-  room: (projectId: string, role: string, file: string) => number;
+  room: (projectId: string, role: string, file: string, identity?: BranchCheck) => number;
 };
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -235,7 +237,7 @@ export function createRoles(bb: BbPluginApi, deps: Deps) {
       await deps.requireProject(id);
       const rules = deps.policy(id), reason = blocker(id);
       const catalog = await readCatalog(id, signal);
-      const config = builderOf(id)?.config;
+      const config = builderOf(id)?.config, identity = branchChecks();
       const labels = new Map(catalog?.roles.map(entry => [entry.key, entry.label]));
       const roles = keysOf(id, catalog?.roles ?? [], config).map((key): ListedRole => {
         const file = rules.roleFiles[key] ?? null;
@@ -244,7 +246,7 @@ export function createRoles(bb: BbPluginApi, deps: Deps) {
           [item?.providerId, item?.model, item?.reasoningLevel].filter(Boolean).join(" · ")) : [];
         const base = { key, label: labels.get(key) ?? key, file, models };
         if (file) {
-          const part = deps.rolePart(id, key, { ignoreEnabled: true })!;
+          const part = deps.rolePart(id, key, { ignoreEnabled: true, identity })!;
           return { ...base, source: "file", length: part.length ?? null, problem: part.ok ? null : part.reason };
         }
         try {
@@ -256,7 +258,7 @@ export function createRoles(bb: BbPluginApi, deps: Deps) {
       });
       const longest = "x".repeat(32);
       return { editable: reason === null, reason, catalogAvailable: catalog !== null, bundledBuilder: bundled(rules),
-        room: Math.max(0, deps.room(id, longest, defaultFile(longest))), roles };
+        room: Math.max(0, deps.room(id, longest, defaultFile(longest), identity)), roles };
     },
 
     async read(id: string, role: string, commit: string | undefined, signal: AbortSignal) {
@@ -369,10 +371,20 @@ export function createRoles(bb: BbPluginApi, deps: Deps) {
       tasks.push(...page.tasks);
       cursor = page.nextCursor;
     } while (cursor);
+    // Only the lists run a few at a time: no session check holds up the next list.
+    const lists: z.infer<typeof taskThreads>["taskThreads"][] = [];
+    let next = 0, failed = false;
+    await Promise.all(Array.from({ length: CARD_READS }, async () => {
+      while (!failed && next < tasks.length) {
+        const index = next++;
+        const answer = await callBoard("listTaskThreads", { taskId: tasks[index]!.id, role, reconcile: false }, taskThreads, signal)
+          .catch((error: unknown) => { failed = true; throw error; });
+        lists[index] = answer.taskThreads;
+      }
+    }));
     const found: { card: string; threadId: string; title: string }[] = [];
-    for (const task of tasks) {
-      const { taskThreads: rows } = await callBoard("listTaskThreads", { taskId: task.id, role, reconcile: false }, taskThreads, signal);
-      for (const row of rows) {
+    for (const [index, task] of tasks.entries()) {
+      for (const row of lists[index]!) {
         if (row.role !== role || row.historicalLead) continue;
         const thread = await bb.sdk.threads.get({ threadId: row.threadId, signal }).catch((error: unknown) => {
           if ((error as { code?: unknown } | null)?.code === "thread_not_found") return null;
@@ -382,6 +394,7 @@ export function createRoles(bb: BbPluginApi, deps: Deps) {
         found.push({ card: task.key, threadId: row.threadId, title: row.title });
       }
     }
+    signal.throwIfAborted();
     return found;
   }
 }

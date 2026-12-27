@@ -1091,3 +1091,66 @@ it("adds role files on card start before spawn returns, handles edits and failur
   expect(overOut).toContain(rootPart);
   expect(overOut).toContain("Spawn Gate requires an admission");
 }, 30_000);
+
+it("reads each provider's catalog once a tier write, only for new targets, and saves nothing when a read fails", async () => {
+  const h = await setup(false);
+  const order = Array.from({ length: 32 }, (_, i) => `${i % 2 ? "claude-code" : "codex"}/model-${i}`);
+  let broken = "";
+  const models = vi.fn(async ({ providerId }: { providerId: string }) => {
+    if (providerId === broken) throw new Error("catalog down");
+    return { modelLoadError: null, models: Array.from({ length: 33 }, (_, i) => ({ id: `model-${i}` })) };
+  });
+  h.harness.sdk.stub("providers.models", models);
+  const set = (value: string[]) => h.harness.behavior.callRpc("config.set", { projectId: PROJECT, key: "modelTiers.top", value });
+  const saved = () => h.harness.behavior.callRpc("config.get", { projectId: PROJECT, key: "modelTiers" });
+  await set(order.slice(0, 31));
+  expect(models).toHaveBeenCalledTimes(2);
+  models.mockClear();
+  await set(order.slice(0, 31).reverse());
+  expect(models).not.toHaveBeenCalled();
+  await set(order);
+  expect(models).toHaveBeenCalledTimes(1);
+  const before = await saved();
+  broken = "claude-code";
+  await expect(set([...order.slice(0, 30), "codex/model-32", "claude-code/model-32"])).rejects.toThrow("catalog down");
+  expect(await saved()).toEqual(before);
+});
+
+it("answers settled sessions without parsing the tier or role maps, and still checks every new one", async () => {
+  const h = await setup();
+  h.harness.sdk.stub("providers.models", async () => ({ modelLoadError: null, models: [{ id: "model-a" }, { id: "model-b" }] }));
+  const set = (values: Record<string, unknown>) => h.harness.behavior.callRpc("settings.write", { projectId: PROJECT, values });
+  const modelTiers = { top: "codex/model-a" };
+  const roleFiles = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`role-${i}`, `roles/role-${i}.md`]));
+  await set({ modelTiers, roleFiles });
+  h.database().exec("INSERT INTO admissions VALUES ('thr_child')");
+  const stored = [JSON.stringify(modelTiers), JSON.stringify(roleFiles)];
+  const parse = vi.spyOn(JSON, "parse");
+  const parses = () => parse.mock.calls.filter(([text]) => stored.includes(text)).length;
+  try {
+    for (const enabled of [true, false]) {
+      await set({ enabled });
+      parse.mockClear();
+      // With the gate off, a thread that was never admitted: only the switch can answer it.
+      const thread = { id: enabled ? "thr_child" : "thr_ungated", projectId: PROJECT };
+      for (let i = 0; i < 100; i++) expect((await h.check({ thread })).action).toBe("proceed");
+      expect(parses()).toBe(0);
+    }
+  } finally { parse.mockRestore(); }
+
+  await set({ enabled: true });
+  const thread = { id: "thr_new", projectId: PROJECT };
+  const start = (prompt: string, model: string, overrides: Parameters<typeof h.check>[0] = {}) =>
+    h.check({ thread, input: { text: prompt }, requestedExecution: { providerId: "codex", model, reasoningLevel: null, serviceTier: null, permissionMode: null }, ...overrides });
+  const { prompt } = await h.mint();
+  // The tier changes between messages: the next start is checked against the new model.
+  await set({ modelTiers: { top: "codex/model-b" } });
+  expect((await start(prompt, "model-a")).action).toBe("reject");
+  expect((await start(brief, "model-b")).action).toBe("reject");
+  // Neither refusal used up the admission; a retry takes it, once.
+  expect((await start(prompt, "model-b")).action).toBe("proceed");
+  expect((await start(prompt, "model-b", { thread: { id: "thr_replay", projectId: PROJECT } })).action).toBe("reject");
+  expect((await start(brief, "model-a", { thread: { id: "thr_human", projectId: PROJECT }, initiator: "user", senderThreadId: null, parentThreadId: null, origin: null })).action).toBe("proceed");
+  const existing = await setup(true, true);
+  expect((await existing.check({ thread: { status: "idle" } })).action).toBe("proceed");
+});

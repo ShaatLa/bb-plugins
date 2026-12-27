@@ -118,3 +118,25 @@ it("tries a model whose list timed out after the confirmed ones", async () => {
   f.harness.sdk.stub("providers.models", async ({ providerId }) => providerId === "codex" ? timedOut : { models: [{ id: "model-b" }] });
   expect(await f.start()).toMatchObject({ outcome: "success", providerId: "claude-code" });
 });
+
+it("reads each provider's catalog once a start and asks again at the next start", async () => {
+  const order = Array.from({ length: 32 }, (_, i) => `${i % 2 ? "claude-code" : "codex"}/model-${i}`);
+  const f = fixture(order);
+  const all = order.map(target => ({ id: target.split("/")[1]! }));
+  let listed = all.slice(-1), broken = "";
+  const models = vi.fn(async ({ providerId }: { providerId: string }) => {
+    if (providerId === broken) throw new Error("catalog down");
+    return { models: listed };
+  });
+  f.harness.sdk.stub("providers.models", models);
+  // Only the last target is listed: every earlier one is checked against the same two answers.
+  expect(await f.start()).toMatchObject({ outcome: "success", model: "model-31" });
+  expect(models).toHaveBeenCalledTimes(2);
+  listed = all;
+  expect(await f.start()).toMatchObject({ outcome: "success", model: "model-0" });
+  expect(models).toHaveBeenCalledTimes(4);
+  broken = "codex";
+  expect(await f.start()).toMatchObject({ outcome: "success", model: "model-1" });
+  expect(models).toHaveBeenCalledTimes(6);
+  expect(f.spawn).toHaveBeenCalledTimes(3);
+});

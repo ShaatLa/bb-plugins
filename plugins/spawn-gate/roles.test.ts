@@ -59,6 +59,7 @@ async function setup({ rolesEnabled = true, roleWrites = true, method = "script"
     failWrite: (_attempt: number) => false,
     tasks: [] as { id: string; key: string }[],
     threads: {} as Record<string, { threadId: string; title: string; role: string; historicalLead: boolean }[]>,
+    readThreads: async (_taskId: string) => {},
     sessions: {} as Record<string, "live" | "archived" | "gone" | "unreadable">,
   };
   const { bb, harness } = createFakePluginHost({ pluginId: "spawn-gate", agentSkillIds: ["spawn-gate"], sdk: {
@@ -79,7 +80,11 @@ async function setup({ rolesEnabled = true, roleWrites = true, method = "script"
       const from = Number(input.cursor ?? 0);
       return { tasks: board.tasks.slice(from, from + 2), nextCursor: from + 2 < board.tasks.length ? String(from + 2) : null };
     }
-    if (name === "listTaskThreads") return { taskThreads: (board.threads[input.taskId] ?? []).filter(row => row.role === input.role) };
+    if (name === "listTaskThreads") {
+      expect(input.reconcile).toBe(false);
+      await board.readThreads(input.taskId);
+      return { taskThreads: (board.threads[input.taskId] ?? []).filter(row => row.role === input.role) };
+    }
     throw new Error(`Unexpected RPC ${name}`);
   });
   harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => {
@@ -441,4 +446,87 @@ it("stores the role settings from the CLI with their types", async () => {
   expect(await set("roleWrites", "true")).toEqual({ roleWrites: true });
   expect(await set("rolePushAccount", "example")).toEqual({ rolePushAccount: "example" });
   expect((await f.harness.behavior.runCli(["config", "set", "roleWrites", "yes", "--project", PROJECT])).exitCode).toBe(1);
+});
+
+it("reads open cards four at a time, keeps their order, and changes nothing when a read fails or is cancelled", async () => {
+  const f = await setup();
+  const sessions = (count: number) => {
+    f.board.tasks = Array.from({ length: count }, (_, i) => ({ id: `task_${i}`, key: `EXA-${i}` }));
+    f.board.threads = Object.fromEntries(f.board.tasks.map((task, i) => [task.id, [{ threadId: `thr_${i}`, title: "Review", role: "review", historicalLead: false }]]));
+  };
+  sessions(50);
+  let pending: (() => void)[] = [], peak = 0, reads = 0, steps = 0, done = false;
+  f.board.readThreads = () => new Promise<void>(answer => { reads++; pending.push(answer); peak = Math.max(peak, pending.length); });
+  // The first session's details stay unanswered for as long as any list is waiting.
+  let release: (() => void) | undefined;
+  f.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => {
+    if (threadId === "thr_0") await new Promise<void>(answer => { release = answer; });
+    return makeThreadResponse({ id: threadId, projectId: PROJECT });
+  });
+  const removal = f.remove("review").finally(() => { done = true; });
+  while (!done) {
+    await new Promise(resolve => setImmediate(resolve));
+    // A step answers every list asked for so far, the latest first.
+    if (pending.length) { steps++; for (const answer of pending.splice(0).reverse()) answer(); }
+    else if (release) { release(); release = undefined; }
+  }
+  expect((await removal).blockedBy.map(row => row.card)).toEqual(f.board.tasks.map(task => task.key));
+  expect({ reads, peak, steps }).toEqual({ reads: 50, peak: 4, steps: 13 });
+
+  // Without a blocker a delete would go on, so a failed or cancelled read has to stop it.
+  sessions(11);
+  f.board.threads = {};
+  const before = await f.snapshot();
+  reads = 0;
+  f.board.readThreads = async id => { reads++; if (id === "task_1") throw new Error("board down"); };
+  await expect(f.remove("review")).rejects.toThrow("board down");
+  expect(reads).toBeLessThan(11);
+  expect(await f.snapshot()).toEqual(before);
+  const controller = new AbortController();
+  f.board.readThreads = async () => controller.abort();
+  await expect(f.rpc("roles.delete", { role: "review" }, { signal: controller.signal })).rejects.toThrow();
+  expect(await f.snapshot()).toEqual(before);
+});
+
+it("checks the branch once for each list of roles and notices a change at the next request", async () => {
+  const f = await setup();
+  await writeFile(join(f.rules, "ROOT.md"), "Root.\n");
+  git(f.rules, "add", ".");
+  git(f.rules, "commit", "-qm", "Add the root file");
+  git(f.rules, "push", "-q", "origin", "HEAD:main");
+  await f.rpc("settings.write", { values: { sourceRootFile: "ROOT.md", sourceEnabled: true,
+    roleFiles: { review: "roles/reviewer.md", critic: "roles/critic.md", scout: "roles/missing.md", qa: "roles" } } });
+  const bin = join(f.root, "bin"), log = join(f.root, "git.log");
+  await mkdir(bin);
+  const realGit = execFileSync("/bin/sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  await writeFile(join(bin, "git"), `#!/bin/sh\ncase "$*" in *--symbolic-full-name*) echo check >> '${log}';; esac\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+  vi.stubEnv("PATH", `${bin}${delimiter}${process.env.PATH}`);
+  const checks = async () => {
+    const lines = (await readFile(log, "utf8").catch(() => "")).split("\n").filter(Boolean);
+    await rm(log, { force: true });
+    return lines.length;
+  };
+  /** The page's two requests: why each role file is unavailable, or null. */
+  const page = async () => {
+    const detail = await f.rpc<{ roles: { files: { role: string; reason: string | null }[] } }>("source.detail");
+    expect(await checks()).toBe(1);
+    const list = await f.list();
+    expect(await checks()).toBe(1);
+    const problems = Object.fromEntries(detail.roles.files.map(file => [file.role, file.reason]));
+    expect(Object.fromEntries(list.roles.filter(role => role.file).map(role => [role.key, role.problem]))).toEqual(problems);
+    return problems;
+  };
+  const broken = { scout: expect.stringContaining("cannot be read"), qa: expect.stringContaining("not a regular file") };
+  const usable = { review: null, critic: null, ...broken };
+  const all = (reason: string) => Object.fromEntries(["review", "critic", "scout", "qa"].map(role => [role, expect.stringContaining(reason)]));
+
+  expect(await page()).toEqual(usable);
+  git(f.rules, "checkout", "-q", "-b", "other");
+  expect(await page()).toEqual(all("is on refs/heads/other, not main"));
+  git(f.rules, "checkout", "-q", "--detach", "origin/main");
+  expect(await page()).toEqual(usable);
+  git(f.rules, "commit", "-q", "--allow-empty", "-m", "Local only");
+  expect(await page()).toEqual(all("detached at a commit that is not on origin/main"));
+  await writeFile(join(bin, "git"), `#!/bin/sh\ncase "$*" in *--symbolic-full-name*) echo check >> '${log}'; echo broken >&2; exit 128;; esac\nexec '${realGit}' "$@"\n`);
+  expect(await page()).toEqual(all("git failed"));
 });

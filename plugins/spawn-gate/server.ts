@@ -19,7 +19,7 @@ import { createPreview, previewContract } from "./preview";
 import { createProcessSourceResolver, isProcessPath, type ProcessSource } from "./process-source";
 import { invalidRemote, isBuilderRemote } from "./remote";
 import { textConfigSchemas } from "./config-fields";
-import { DEFAULT_SKILLS_DIR, INSTRUCTIONS_CAP, roleStatus, sourceOf, type ProjectConfig } from "./rules-core";
+import { branchChecks, DEFAULT_SKILLS_DIR, INSTRUCTIONS_CAP, roleStatus, sourceOf, type BranchCheck, type ProjectConfig } from "./rules-core";
 import { createRulesSource, sourceContract, type RolePartResult, type RulesEnv } from "./rules-source";
 import { roleCatalogResponse } from "./session-roles";
 import { briefInput, createStart, machineSetting, readProcessInstructions, startInput, startOutput, startV2, startV2Input, startV2Output } from "./start";
@@ -163,19 +163,19 @@ Use the configured workflow. Changing gate settings to get a child started chang
     return { src, path, header: `Your role is ${role}. Its file ${path} follows in full; do not open it again. Relative links in it resolve from ${dir}.` };
   };
   /** The characters left for a role file's text after the root, the gate text and the file's header. */
-  const roleRoom = (projectId: string, header: string) => {
+  const roleRoom = (projectId: string, header: string, identity?: BranchCheck) => {
     let root: string | null = null;
-    try { root = ownRules.instructions(projectId); } catch { /* measured without failed root */ }
+    try { root = ownRules.instructions(projectId, identity); } catch { /* measured without failed root */ }
     const gate = spawnInstructions(projectId, null);
     return INSTRUCTIONS_CAP - (root !== null ? root.length + 2 : 0) - (gate !== null ? gate.length + 2 : 0) - (header.length + 2);
   };
-  const rolePart = (projectId: string, role: string, { ignoreEnabled = false } = {}): RolePartResult | null => {
+  const rolePart = (projectId: string, role: string, { ignoreEnabled = false, identity }: { ignoreEnabled?: boolean; identity?: BranchCheck } = {}): RolePartResult | null => {
     const rules = policy(projectId);
     if (!ignoreEnabled && (!rules.enabled || !rules.rolesEnabled)) return null;
     if (!Object.hasOwn(rules.roleFiles, role)) return null;
     const file = rules.roleFiles[role]!;
     const { src, header } = roleSlot(projectId, role, file);
-    const st = roleStatus(src, file, roleRoom(projectId, header));
+    const st = roleStatus(src, file, roleRoom(projectId, header, identity), identity);
     if (st.ok) {
       return { ok: true, path: st.path, fullText: `${header}\n\n${st.text}`, length: st.text.length };
     }
@@ -286,25 +286,33 @@ Use the configured workflow. Changing gate settings to get a child started chang
       ...(source ? { sourceBranch: source.branch, sourceCommit: source.commit } : {}),
     };
   };
-  const requireCatalogModel = async (projectId: string, target: string) => {
-    const { providerId, model } = splitTarget(target);
-    const unverified = (reason: string) => new Error(`Cannot verify ${providerId}'s model list on the bb server (${reason}). Check bb provider models ${providerId}, then retry.`);
-    const catalog = await bb.sdk.providers.models({ providerId, projectId })
-      .catch((error: unknown) => { throw unverified(error instanceof Error ? error.message : String(error)); });
-    if (catalog.modelLoadError) throw unverified(catalog.modelLoadError.detail ?? catalog.modelLoadError.code);
-    if (!catalog.models.length) throw unverified("empty list");
-    if (!catalog.models.some(entry => entry.id === model)) throw new Error(`${model} is not in ${providerId}'s model list. Run bb provider models ${providerId} and use a listed ID.`);
+  /** For one write: checks targets against their providers' catalogs, reading each catalog once. */
+  const catalogCheck = (projectId: string) => {
+    const lists = new Map<string, Set<string>>();
+    return async (target: string) => {
+      const { providerId, model } = splitTarget(target);
+      let models = lists.get(providerId);
+      if (!models) {
+        const unverified = (reason: string) => new Error(`Cannot verify ${providerId}'s model list on the bb server (${reason}). Check bb provider models ${providerId}, then retry.`);
+        const catalog = await bb.sdk.providers.models({ providerId, projectId })
+          .catch((error: unknown) => { throw unverified(error instanceof Error ? error.message : String(error)); });
+        if (catalog.modelLoadError) throw unverified(catalog.modelLoadError.detail ?? catalog.modelLoadError.code);
+        if (!catalog.models.length) throw unverified("empty list");
+        lists.set(providerId, models = new Set(catalog.models.map(entry => entry.id)));
+      }
+      if (!models.has(model)) throw new Error(`${model} is not in ${providerId}'s model list. Run bb provider models ${providerId} and use a listed ID.`);
+    };
   };
   const writeProject = async (projectId: string, update: WritableProjectValues | ((current: ProjectValues) => WritableProjectValues)) => {
     await requireProject(projectId);
     const write = writes.then(async () => {
       const values = typeof update === "function" ? update(view(projectId)) : update;
       if (values.modelTiers) {
-        const current = policy(projectId).modelTiers;
+        const current = policy(projectId).modelTiers, requireCatalogModel = catalogCheck(projectId);
         for (const [tier, target] of Object.entries(modelTiers.parse(values.modelTiers))) {
           const previous = current[tier];
           const known = new Set(previous === undefined ? [] : Array.isArray(previous) ? previous : [previous]);
-          for (const item of Array.isArray(target) ? target : [target]) if (!known.has(item)) await requireCatalogModel(projectId, item);
+          for (const item of Array.isArray(target) ? target : [target]) if (!known.has(item)) await requireCatalogModel(item);
         }
       }
       const next = { ...config };
@@ -366,7 +374,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
   const roles = createRoles(bb, {
     policy, source: projectId => sourceConfig(projectId), requireProject, rolePart,
     setRoleFiles: (projectId, update) => writeProject(projectId, ({ roleFiles }) => ({ roleFiles: update(roleFiles) })),
-    room: (projectId, role, file) => roleRoom(projectId, roleSlot(projectId, role, file).header),
+    room: (projectId, role, file, identity) => roleRoom(projectId, roleSlot(projectId, role, file).header, identity),
   });
   const start = createStart(bb, mint, policy, revoke, metrics, enrollment.resolve, undefined, ledger, activity);
   await ownRules.load();
@@ -387,7 +395,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
     }
     return { available: false, catalog: [] as { key: string; label: string }[] };
   };
-  const rolesInfo = async (projectId: string, signal: AbortSignal) => {
+  const rolesInfo = async (projectId: string, signal: AbortSignal, identity: BranchCheck) => {
     const rules = policy(projectId);
     const { available, catalog } = await readRoleCatalog(projectId, signal);
     const order = new Map(catalog.map((entry, index) => [entry.key, index]));
@@ -402,15 +410,16 @@ Use the configured workflow. Changing gate settings to get a child started chang
     const files = keys.map(role => {
       const file = rules.roleFiles[role]!;
       const label = labels.get(role) ?? role;
-      const res = rolePart(projectId, role, { ignoreEnabled: true })!;
+      const res = rolePart(projectId, role, { ignoreEnabled: true, identity })!;
       return { role, label, file, ok: res.ok, length: res.length ?? null, reason: res.ok ? null : res.reason };
     });
     return { enabled: rules.rolesEnabled, gateEnabled: rules.enabled, catalogAvailable: available, catalog, files };
   };
   const sourceDetail = async (projectId: string, signal: AbortSignal) => {
     await requireProject(projectId);
-    const roles = await rolesInfo(projectId, signal);
-    if (ownRules.enabled(projectId)) return { supplier: "own" as const, detail: ownRules.detail(projectId).detail, roles };
+    const identity = branchChecks();
+    const roles = await rolesInfo(projectId, signal, identity);
+    if (ownRules.enabled(projectId)) return { supplier: "own" as const, detail: ownRules.detail(projectId, identity).detail, roles };
     return { supplier: "none" as const, detail: null, roles };
   };
   // A prior activation can have persisted admission without claiming dispatch.
@@ -599,8 +608,9 @@ Use the configured workflow. Changing gate settings to get a child started chang
     history_unavailable: "The thread's history could not be read.",
   } as const;
   const gateDispatch = async (ctx: MessageDispatchHookContext): Promise<MessageDispatchHookDecision> => {
+    // Answered before the policy is built: building it parses and checks the project's tier and role maps.
+    if (config[`enabled_${ctx.project.id}`] !== true || admitted.get(ctx.thread.id)) return { action: "proceed" };
     const rules = policy(ctx.project.id);
-    if (!rules.enabled || admitted.get(ctx.thread.id)) return { action: "proceed" };
     // Core labels agent CLI starts as user/no-sender; only non-CLI human windows are exempt, and before any history read.
     if (ctx.initiator === "user" && ctx.senderThreadId === null && ctx.parentThreadId === null && ctx.origin !== "cli" && ctx.origin !== "mixed") {
       remember.run(ctx.thread.id);

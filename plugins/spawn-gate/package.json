@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-spawn-gate",
-  "version": "0.60.0",
+  "version": "0.60.1",
   "type": "module",
   "engines": {
     "bb": ">=0.50.2",

@@ -47,11 +47,15 @@ export function createTierStart(bb: BbPluginApi, policy: (id: string) => { enabl
     const skipped: z.infer<typeof skip>[] = [];
     const ready: typeof candidates = [];
     const unanswered: typeof candidates = [];
+    // One answer holds a provider's whole catalog, so this start reads it once.
+    const readCatalog = (providerId: string) => Promise.resolve().then(() => bb.sdk.providers.models({ projectId, hostId, providerId, preferCached: false, signal })).catch(() => null);
+    const catalogs = new Map<string, Awaited<ReturnType<typeof readCatalog>>>();
     for (const candidate of candidates) {
       const { providerId, model } = candidate;
       if (hasAllowlist(rules.modelTiers) && modelRefusal(rules.modelTiers, providerId, model)) { skipped.push({ ...candidate, reason: "destination allowlist" }); continue; }
       if (states?.providers.filter(p => p.providerId === providerId && p.status === "ready").length !== 1) { skipped.push({ ...candidate, reason: "provider not ready" }); continue; }
-      const catalog = await Promise.resolve().then(() => bb.sdk.providers.models({ projectId, hostId, providerId, preferCached: false, signal })).catch(() => null);
+      if (!catalogs.has(providerId)) catalogs.set(providerId, await readCatalog(providerId));
+      const catalog = catalogs.get(providerId);
       if (catalog?.modelLoadError?.code === "timeout") { unanswered.push(candidate); continue; }
       const matches = catalog && !catalog.modelLoadError ? catalog.models.filter(item => item.id === model) : [];
       if (matches.length !== 1 || (input.reasoningLevel && (matches[0].reasoningDiscovery !== "known" || !matches[0].supportedReasoningEfforts.some(e => e.reasoningEffort === input.reasoningLevel)))) { skipped.push({ ...candidate, reason: "model or reasoning level unavailable" }); continue; }

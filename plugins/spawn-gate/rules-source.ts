@@ -6,8 +6,8 @@ import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { roleName } from "./card";
 import {
-  DEFAULT_SKILLS_DIR, GRACE_MS, RESERVED_SKILLS, ROOT_CAP, SOURCE_STATES, STATUS_TTL_MS, computeStatus, evaluateSkills, newSyncState, realProbes, scanSkill, skillNames, skillsRootOf, sourceGet, sourceOf, syncLinks,
-  type Limits, type ProjectConfig, type Probes, type Source, type SourceResult, type Status,
+  DEFAULT_SKILLS_DIR, GRACE_MS, RESERVED_SKILLS, ROOT_CAP, SOURCE_STATES, STATUS_TTL_MS, computeStatus, evaluateSkills, newSyncState, realProbes, skillReads, skillsRootOf, sourceGet, sourceOf, syncLinks,
+  type BranchCheck, type Limits, type ProjectConfig, type Probes, type SkillReads, type Source, type SourceResult, type Status,
 } from "./rules-core";
 
 const projectId = z.string().min(1).max(200);
@@ -133,23 +133,23 @@ export function createRulesSource(bb: BbPluginApi, settings: Settings, env: Rule
     return s ? [[id, s] as const] : [];
   });
   /** Names this project shares with another enabled project, mapped to that project. */
-  const clashesOf = (id: string, own: Source) => {
-    const mine = new Set(skillNames(skillsRootOf(own))), clashes = new Map<string, string>();
-    for (const [other, s] of enabledSources()) if (other !== id) for (const n of skillNames(skillsRootOf(s))) if (mine.has(n)) clashes.set(n, other);
+  const clashesOf = (id: string, own: Source, reads = skillReads()) => {
+    const mine = new Set(reads.names(skillsRootOf(own))), clashes = new Map<string, string>();
+    for (const [other, s] of enabledSources()) if (other !== id) for (const n of reads.names(skillsRootOf(s))) if (mine.has(n)) clashes.set(n, other);
     return clashes;
   };
-  const syncAll = () => {
+  const syncAll = (reads: SkillReads = skillReads()) => {
     const sources = enabledSources(), count = new Map<string, number>();
-    for (const [, s] of sources) for (const n of skillNames(skillsRootOf(s))) count.set(n, (count.get(n) ?? 0) + 1);
+    for (const [, s] of sources) for (const n of reads.names(skillsRootOf(s))) count.set(n, (count.get(n) ?? 0) + 1);
     const wanted = new Map<string, string>();
-    for (const [, s] of sources) for (const n of skillNames(skillsRootOf(s))) if (!RESERVED_SKILLS.includes(n) && count.get(n) === 1 && !scanSkill(skillsRootOf(s), n).error) wanted.set(n, join(skillsRootOf(s), n));
+    for (const [, s] of sources) for (const n of reads.names(skillsRootOf(s))) if (!RESERVED_SKILLS.includes(n) && count.get(n) === 1 && !reads.scan(skillsRootOf(s), n).error) wanted.set(n, join(skillsRootOf(s), n));
     try { syncLinks(linkedDir, wanted); } catch (e) { bb.log.warn(`Skill link sync failed: ${e instanceof Error ? e.message : e}`); }
   };
   /** One source status per resolution, shared by the root and the skills, memoized for 2 s. */
-  const statusOf = (id: string, c: ProjectConfig): Status => {
+  const statusOf = (id: string, c: ProjectConfig, identity?: BranchCheck): Status => {
     const key = JSON.stringify(c), hit = memo.get(id);
     if (hit && hit.key === key && now() - hit.at < STATUS_TTL_MS) return hit.status;
-    const status = computeStatus(c);
+    const status = computeStatus(c, identity);
     memo.set(id, { at: now(), key, status });
     const reason = status.ok ? "" : status.reason;
     if (lastReason.get(id) !== reason) { lastReason.set(id, reason); if (reason) bb.log.warn(`Project ${id}: process root not injected: ${reason}`); }
@@ -157,8 +157,8 @@ export function createRulesSource(bb: BbPluginApi, settings: Settings, env: Rule
   };
   const effective = (c: ProjectConfig) => ({ clonePath: c.clonePath ?? null, branch: c.branch ?? null, rootFile: c.rootFile ?? null, skillsDir: c.skillsDir ?? DEFAULT_SKILLS_DIR, enabled: c.enabled ?? false, allowSync: c.allowSync ?? false });
 
-  const diagnose = (id: string) => {
-    const c = settings.config(id), source = sourceOf(c), st = computeStatus(c);
+  const diagnose = (id: string, identity?: BranchCheck) => {
+    const c = settings.config(id), source = sourceOf(c), st = computeStatus(c, identity);
     const skills = source ? evaluateSkills(source, linkedDir, now(), clashesOf(id, source), graceMs) : null;
     return {
       report: {
@@ -194,10 +194,10 @@ export function createRulesSource(bb: BbPluginApi, settings: Settings, env: Rule
   return {
     enabled: (id: string) => settings.config(id).enabled === true,
     /** The root text of a project with an own source, or the one line naming why it is missing. */
-    instructions(id: string): string | null {
+    instructions(id: string, identity?: BranchCheck): string | null {
       const c = settings.config(id);
       if (!c.enabled) return null;
-      const st = statusOf(id, c);
+      const st = statusOf(id, c, identity);
       return st.ok ? rootText(st) : `The project process root was not injected: ${st.reason}.`;
     },
     /** The project skills a new session is offered. */
@@ -206,8 +206,9 @@ export function createRulesSource(bb: BbPluginApi, settings: Settings, env: Rule
       if (!source) return [];
       try {
         if (!statusOf(id, c).ok) return [];
-        const { selectable } = evaluateSkills(source, linkedDir, now(), clashesOf(id, source), graceMs);
-        syncAll();
+        const reads = skillReads();
+        const { selectable } = evaluateSkills(source, linkedDir, now(), clashesOf(id, source, reads), graceMs, reads);
+        syncAll(reads);
         return selectable;
       } catch (e) { bb.log.warn(`Project ${id}: ${e instanceof Error ? e.message : e}`); return []; }
     },
@@ -224,8 +225,8 @@ export function createRulesSource(bb: BbPluginApi, settings: Settings, env: Rule
     },
     report: (id: string) => diagnose(id).report,
     /** The local state of the own source, and the root status behind it. */
-    detail(id: string): { detail: SourceDetail; status: Status } {
-      const { report, status } = diagnose(id);
+    detail(id: string, identity?: BranchCheck): { detail: SourceDetail; status: Status } {
+      const { report, status } = diagnose(id, identity);
       const { enabled, config, source, skills } = report;
       const last = history.get(id);
       return {

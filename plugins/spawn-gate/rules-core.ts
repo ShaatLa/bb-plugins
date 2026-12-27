@@ -61,8 +61,19 @@ function branchIdentity(clone: string, branch: string, run = git): string | null
   return ref === "refs/heads/" + branch ? null : `the clone ${clone} is on ${ref}, not ${branch}`;
 }
 
+export type BranchCheck = (clone: string, branch: string) => string | null;
+/** For one operation: every file it reads from a clone and branch shares one Git check. */
+export function branchChecks(): BranchCheck {
+  const seen = new Map<string, string | null>();
+  return (clone, branch) => {
+    const key = JSON.stringify([clone, branch]);
+    if (!seen.has(key)) seen.set(key, branchIdentity(clone, branch));
+    return seen.get(key)!;
+  };
+}
+
 /** One status for the root and the skills: configuration, the root file and its size, then the branch. */
-export function computeStatus(c: ProjectConfig): Status {
+export function computeStatus(c: ProjectConfig, identity: BranchCheck = branchIdentity): Status {
   const s = sourceOf(c);
   if (!s) return { ok: false, reason: "clonePath, branch and rootFile are not all set" };
   const rootPath = resolve(s.clonePath, s.rootFile);
@@ -70,16 +81,16 @@ export function computeStatus(c: ProjectConfig): Status {
   let text: string;
   try { text = readFileSync(rootPath, "utf8"); } catch { return { ok: false, reason: `${rootPath} cannot be read`, rootPath }; }
   if (text.length > ROOT_CAP) return { ok: false, reason: `${rootPath} is ${text.length.toLocaleString("en-US")} characters, over the ${ROOT_CAP.toLocaleString("en-US")} limit`, rootPath, length: text.length };
-  const bad = branchIdentity(s.clonePath, s.branch);
+  const bad = identity(s.clonePath, s.branch);
   if (bad) return { ok: false, reason: bad, rootPath, length: text.length };
   return { ok: true, rootPath, rootDir: resolve(rootPath, ".."), branch: s.branch, text };
 }
 
 /** Checks branch identity, ensures `file` is a regular file strictly inside `clonePath`, then reads and checks against `room`. */
-export function roleStatus(c: Pick<ProjectConfig, "clonePath" | "branch">, file: string, room: number): RoleStatus {
+export function roleStatus(c: Pick<ProjectConfig, "clonePath" | "branch">, file: string, room: number, identity: BranchCheck = branchIdentity): RoleStatus {
   const path = c.clonePath ? resolve(c.clonePath, file) : file;
   if (!c.clonePath || !c.branch) return { ok: false, path, reason: "clonePath and branch are not both set" };
-  const bad = branchIdentity(c.clonePath, c.branch);
+  const bad = identity(c.clonePath, c.branch);
   if (bad) return { ok: false, path, reason: bad };
   let cloneReal: string;
   try { cloneReal = realpathSync(c.clonePath); } catch { return { ok: false, path, reason: `${c.clonePath} cannot be read` }; }
@@ -600,17 +611,36 @@ export function skillNames(skillsRoot: string): string[] {
   try { return readdirSync(skillsRoot, { withFileTypes: true }).filter(e => !e.name.startsWith(".") && (e.isDirectory() || e.isSymbolicLink())).map(e => e.name).sort(); } catch { return []; }
 }
 
+/** For one operation: each skills folder is listed once and each skill is scanned once. */
+export function skillReads() {
+  const listed = new Map<string, string[]>(), scanned = new Map<string, Scan>();
+  return {
+    names(root: string) {
+      let names = listed.get(root);
+      if (!names) listed.set(root, names = skillNames(root));
+      return names;
+    },
+    scan(root: string, name: string) {
+      const key = join(root, name);
+      let scan = scanned.get(key);
+      if (!scan) scanned.set(key, scan = scanSkill(root, name));
+      return scan;
+    },
+  };
+}
+export type SkillReads = ReturnType<typeof skillReads>;
+
 export type Skipped = { name: string; reason: string };
 export type Evaluation = { selectable: string[]; skipped: Skipped[] };
 
 /** The reconciliation rule: a name is selectable only if linked here, valid, quiet for the grace period and clash-free. */
-export function evaluateSkills(source: Source, linkedDir: string, now: number, clashes: ReadonlyMap<string, string>, graceMs = GRACE_MS): Evaluation {
+export function evaluateSkills(source: Source, linkedDir: string, now: number, clashes: ReadonlyMap<string, string>, graceMs = GRACE_MS, reads = skillReads()): Evaluation {
   const root = skillsRootOf(source), selectable: string[] = [], skipped: Skipped[] = [];
-  for (const name of skillNames(root)) {
+  for (const name of reads.names(root)) {
     if (RESERVED_SKILLS.includes(name)) { skipped.push({ name, reason: "reserved for the plugin's own skill" }); continue; }
     const clash = clashes.get(name);
     if (clash) { skipped.push({ name, reason: `also a skill of another enabled project (${clash})` }); continue; }
-    const scan = scanSkill(root, name);
+    const scan = reads.scan(root, name);
     if (scan.error) { skipped.push({ name, reason: "invalid: " + scan.error }); continue; }
     const link = join(linkedDir, name);
     let linkCtime: number;

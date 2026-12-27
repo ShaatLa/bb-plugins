@@ -9,6 +9,14 @@ import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/tes
 import plugin from "./server";
 import { GRACE_MS, OWN_SKILL, ROOT_CAP, githubHttps, httpsOrigin, httpsReadArgs, httpsReadEnv, makeReadDir, neutralHttps, prepEnv, realProbes, runGit, scanSkill, sourceGet, usableReadBase, type GitResult, type Limits, type Probes } from "./rules-core";
 
+/** The paths the plugin read and listed, so a case can count them. */
+const fsSeen = vi.hoisted(() => ({ files: [] as string[], dirs: [] as string[] }));
+vi.mock("node:fs", async original => {
+  const fs = await original() as typeof import("node:fs");
+  const noting = <T extends (...args: any[]) => any>(into: string[], call: T) => ((...args: any[]) => { into.push(String(args[0])); return call(...args); }) as T;
+  return { ...fs, readFileSync: noting(fsSeen.files, fs.readFileSync), readdirSync: noting(fsSeen.dirs, fs.readdirSync) };
+});
+
 const dirs: string[] = [], cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const c of cleanups.splice(0)) await c(); for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
 
@@ -1675,3 +1683,38 @@ it("launches from the own source, and refuses a stale one", async () => {
   expect(synced.stdout).toContain(`Synced: ${tip} -> ${git(o.origin, "rev-parse", "main")}`);
   expect((await mint()).token).toEqual(expect.any(String));
 }, 20_000);
+
+it("reads each SKILL.md and lists each skills folder once a selection, and reads them again for the next", async () => {
+  const h = await setup(), names = Array.from({ length: 8 }, (_, i) => `skill-${i}`);
+  const clone = makeClone("r", names), other = makeClone("r", ["theirs"]);
+  await h.configure("proj_example", { clonePath: clone });
+  await h.configure("proj_other", { clonePath: other });
+  const count = () => {
+    const root = (dir: string) => fsSeen.dirs.filter(path => path === join(dir, ".bb/skills")).length;
+    return { read: fsSeen.files.filter(path => path.endsWith("SKILL.md")).length, listed: [root(clone), root(other)] };
+  };
+  const select = () => { fsSeen.files.length = 0; fsSeen.dirs.length = 0; return h.skills("proj_example"); };
+  h.old();
+  expect(select()).toEqual([OWN_SKILL, ...names]);
+  expect(count()).toEqual({ read: 9, listed: [1, 1] });
+
+  await sleep(SETTLE);
+  writeSkill(clone, "skill-0", fm("skill-0", null)); // no longer valid
+  rmSync(join(h.linkedDir, "skill-1"));
+  symlinkSync(join(clone, "elsewhere"), join(h.linkedDir, "skill-1")); // points somewhere else
+  writeSkill(other, "skill-2"); // the same name in another project
+  writeSkill(clone, OWN_SKILL); // the reserved name
+  writeSkill(clone, "added");
+  const changed = Math.floor(lstatSync(join(skillDir(clone, "skill-0"), "SKILL.md")).ctimeMs);
+  const rest = names.slice(3);
+  h.justInside(changed);
+  expect(select()).toEqual([OWN_SKILL, ...rest]);
+  // That call linked the new and the mislinked skill; a new link does not offer a skill before the wait ends.
+  expect(readdirSync(h.linkedDir)).toEqual(expect.arrayContaining(["added", "skill-1"]));
+  h.justInside(changed);
+  expect(select()).toEqual([OWN_SKILL, ...rest]);
+  h.setClock(Date.now() + GRACE_MS + 1);
+  expect(select()).toEqual([OWN_SKILL, "added", "skill-1", ...rest]);
+  // "theirs", and the valid skills of this project; the clashing and reserved names are not read.
+  expect(count().listed).toEqual([1, 1]);
+});
