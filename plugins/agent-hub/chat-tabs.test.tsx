@@ -87,6 +87,16 @@ it('opens links Work Board hands over in bb\'s browser', () => {
   expect(event.defaultPrevented).toBe(true);
   expect(slot.navigateCalls).toContainEqual({ method: 'openUrl', url: 'https://example.com/' });
 });
+it.each([true, false])('opens a file Work Board hands over in the right panel, and leaves it to download when the panel does not open (opened: %s)', opened => {
+  const { slot } = setup(WorkBoardTab, {}, { openFilePreview: () => opened });
+  const host = slot.container.querySelector<HTMLElement>('[data-work-board-host]')!, file = document.createElement('button');
+  host.append(file);
+  const target = { kind: 'host', hostId: 'host', path: '/files/notes.md' };
+  const event = new CustomEvent('work-board:open-file', { bubbles: true, cancelable: true, detail: { target } });
+  file.dispatchEvent(event);
+  expect(event.defaultPrevented).toBe(opened);
+  expect(slot.navigateCalls).toContainEqual({ method: 'experimental_openFilePreview', options: { target, location: null } });
+});
 it('says Work Board is unavailable when nothing fills the host', async () => {
   vi.useFakeTimers();
   try {

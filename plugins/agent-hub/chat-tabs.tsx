@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
-import { useBbNavigate, useSdk, experimental_useTabVisible as useTabVisible, experimental_useRpcQuery as useQuery, experimental_useRpcMutation as useMutation, experimental_InfoSection as InfoSection, experimental_InfoList as InfoList, experimental_InfoListRow as InfoListRow, experimental_DetailRow as DetailRow, experimental_Icon as Icon, experimental_Diff as Diff, experimental_FileLink as FileLink } from '@get-bb/plugin-sdk/app';
+import { useBbNavigate, useSdk, experimental_useTabVisible as useTabVisible, experimental_useRpcQuery as useQuery, experimental_useRpcMutation as useMutation, experimental_InfoSection as InfoSection, experimental_InfoList as InfoList, experimental_InfoListRow as InfoListRow, experimental_DetailRow as DetailRow, experimental_Icon as Icon, experimental_Diff as Diff, experimental_FileLink as FileLink, type ExperimentalLiveFileTarget } from '@get-bb/plugin-sdk/app';
 import { useOpenChat } from './open-chat';
 import { gitContract, unavailable, type GitFile, type GitTarget } from './tab-contracts';
 
@@ -156,10 +156,12 @@ export function WorkBoardTab() {
     observer.observe(node, { attributes: true, attributeFilter: ['data-work-board-ready'] });
     sync();
     const timer = setTimeout(() => setState(old => old === 'ready' ? old : 'unavailable'), 3000);
-    // Work Board renders from its app overlay, outside this page's surface, so its links would leave bb; this surface opens them in bb's browser.
+    // Work Board renders from its app overlay, outside this page's surface, so its links would leave bb and its files would download; this surface opens them in bb's browser and right panel.
     const open = (event: Event) => { const url = (event as CustomEvent<{ url?: unknown }>).detail?.url; if (typeof url === 'string' && navigate.current.openUrl(url)) event.preventDefault(); };
+    const openFile = (event: Event) => { const target = (event as CustomEvent<{ target?: ExperimentalLiveFileTarget }>).detail?.target; if (target && navigate.current.experimental_openFilePreview({ target, location: null })) event.preventDefault(); };
     node.addEventListener('work-board:open-url', open);
-    return () => { observer.disconnect(); clearTimeout(timer); node.removeEventListener('work-board:open-url', open); };
+    node.addEventListener('work-board:open-file', openFile);
+    return () => { observer.disconnect(); clearTimeout(timer); node.removeEventListener('work-board:open-url', open); node.removeEventListener('work-board:open-file', openFile); };
   }, [visible, chat.threadId]);
   if (!chat.threadId) return <Empty>No chat open</Empty>;
   if (!visible) return <></>;
