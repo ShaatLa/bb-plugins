@@ -200,6 +200,13 @@ export function createRulesSource(bb: BbPluginApi, settings: Settings, env: Rule
       const st = statusOf(id, c, identity);
       return st.ok ? rootText(st) : `The project process root was not injected: ${st.reason}.`;
     },
+    /** Why a new session of the project would not get its root rules, or null when it would. */
+    rootProblem(id: string): string | null {
+      const c = settings.config(id);
+      if (!c.enabled) return "the rules source is off";
+      const st = statusOf(id, c);
+      return st.ok ? null : st.reason;
+    },
     /** The project skills a new session is offered. */
     skills(id: string): string[] {
       const c = settings.config(id), source = c.enabled ? sourceOf(c) : null;

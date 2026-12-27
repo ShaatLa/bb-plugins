@@ -28,10 +28,16 @@ import { createStaffing } from "./staffing";
 import { createStaffingV2 } from "./staffing-v2";
 import { createFamilyNotices } from "./family-notices";
 import { createTierStart, tierStartInput, tierStartOutput } from "./tier-start";
+import { createRoleStart, roleListInput, roleListOutput, roleStartInput } from "./role-start";
 import { readLinkedTracker } from "./work-board";
 
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 const admission = /^agent-admission v1 token=([a-f0-9]{64})$/;
+const admissionPrompt = (token: string, brief: string) => {
+  const lines = brief.split("\n");
+  lines.splice(1, 0, `agent-admission v1 token=${token}`);
+  return lines.join("\n");
+};
 const sourceFields = textConfigSchemas(isAbsolute, path => !isAbsolute(path));
 const unset = z.literal("");
 const roleFilePath = z.string().min(1).max(500).refine(isProcessPath, "Use a file path relative to the process clone");
@@ -76,6 +82,8 @@ export const rpcContract = defineRpcContract({
   "config.get": { experimental_description: 'Read a project setting, e.g. {"projectId":"proj_example","key":"enabled"}. Omit key to read all fields for that project.', input: configGetInput, output: projectValues.partial() },
   "config.set": { experimental_description: 'Change one project setting, e.g. {"projectId":"proj_example","key":"ttlMinutes","value":15}. Set or remove one model tier with {"projectId":"proj_example","key":"modelTiers.example","value":"codex/model-example"} or value "".', input: configSetInput, output: projectValues.partial() },
   "tiers.start.v1": { experimental_description: "Start a root session using the first available model in a named tier from a registry project.", input: tierStartInput, output: tierStartOutput },
+  "roles.list.v1": { experimental_description: 'For plugins: the roles the launch template lets the calling plugin start without a card, with the host and folder of each, e.g. {"projectId":"proj_example"}.', input: roleListInput, output: roleListOutput },
+  "roles.start.v1": { experimental_description: 'For plugins: start a permitted role without a card or parent in a Card-mode project, e.g. {"projectId":"proj_example","role":"responder","tier":"simple","title":"Example","brief":"Answer the question."}.', input: roleStartInput, output: tierStartOutput },
   start: { experimental_description: 'Run the project builder in Script mode, or build the launch from a card in Card mode. Set dryRun explicitly to validate without minting or launching, e.g. {"projectId":"proj_example","parentThreadId":"thr_example","args":[],"dryRun":true}.', input: startInput, output: startOutput },
   "activeCards.capabilities.v1": { input: z.object({}).strict(), output: z.object({ protocol: z.literal(1), cardStarts: z.literal("required") }).strict() },
   "activeCards.reconcile.v1": { input: reconcileInput, output: reconcileOutput },
@@ -189,13 +197,24 @@ Use the configured workflow. Changing gate settings to get a child started chang
   db.exec(`CREATE TABLE IF NOT EXISTS admissions (thread TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS tokens (digest TEXT PRIMARY KEY, project TEXT NOT NULL, parent TEXT NOT NULL, brief TEXT NOT NULL, expires INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS gate_token_arms (digest TEXT PRIMARY KEY, arm TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS gate_admission_arms (thread TEXT PRIMARY KEY, arm TEXT NOT NULL);`);
+    CREATE TABLE IF NOT EXISTS gate_admission_arms (thread TEXT PRIMARY KEY, arm TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS gate_role_sessions (digest TEXT PRIMARY KEY, project TEXT NOT NULL, role TEXT NOT NULL, thread TEXT);
+    CREATE INDEX IF NOT EXISTS gate_role_sessions_thread ON gate_role_sessions(project, thread);`);
+  // A session started without a card has no ledger row. Its row stays, so the role text returns after compaction.
+  const roleSession = db.prepare<[string, string], { role: string }>("SELECT role FROM gate_role_sessions WHERE project = ? AND thread = ?");
+  // Unconsumed, expired or not: a plugin spawn that waited too long is refused, never treated as a person's window.
+  const pendingRole = db.prepare<[string, string]>(
+    "SELECT 1 FROM gate_role_sessions JOIN tokens USING (digest) WHERE digest = ? AND gate_role_sessions.project = ?");
+  const addRoleSession = db.prepare("INSERT INTO gate_role_sessions (digest, project, role) VALUES (?, ?, ?)");
+  const bindRoleSession = db.prepare("UPDATE gate_role_sessions SET thread = ? WHERE digest = ?");
+  const dropRoleSession = db.prepare("DELETE FROM gate_role_sessions WHERE digest = ? AND thread IS NULL");
+  const dropUnusedRoleSessions = db.prepare("DELETE FROM gate_role_sessions WHERE thread IS NULL AND digest NOT IN (SELECT digest FROM tokens)");
   const metrics = await createMetrics(bb, db);
   const ledger = createActiveCardLedger(db);
   const activity = createLaunchActivity(bb, db);
   // bb keeps one instruction provider per plugin and cuts its text at 32,768 characters, so the root goes first.
   bb.agents.contributeInstructions(({ projectId, threadId }) => {
-    const role = threadId ? ledger.roleOf(projectId, threadId) : null;
+    const role = threadId ? ledger.roleOf(projectId, threadId) ?? roleSession.get(projectId, threadId)?.role : null;
     const parts = [
       () => ownRules.instructions(projectId),
       () => role ? rolePart(projectId, role)?.fullText ?? null : null,
@@ -221,6 +240,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
     const digest = hash(token);
     proofs.revoke(digest);
     removeToken.run(digest);
+    dropRoleSession.run(digest);
   });
   const consume = db.transaction((token: string, project: string, parent: string, brief: string, thread: string, cardRequired: boolean) => {
     const digest = hash(token), briefDigest = hash(brief);
@@ -231,6 +251,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
     if (!result.changes) return false;
     proofs.revoke(digest);
     ledger.consume(digest, thread);
+    bindRoleSession.run(thread, digest);
     remember.run(thread);
     return true;
   });
@@ -242,7 +263,9 @@ Use the configured workflow. Changing gate settings to get a child started chang
   const expireTokens = db.transaction((now: number, limit: number) => {
     expireTokenProofs.run(now, limit);
     expireManagerProofs.run(now, limit);
-    return expireTokenRows.run(now, limit).changes;
+    const expired = expireTokenRows.run(now, limit).changes;
+    dropUnusedRoleSessions.run();
+    return expired;
   });
   const insertToken = db.transaction((digest: string, project: string, parent: string, brief: string, expiresAt: number, activeCardAttemptId?: string, verifiedCardAdmission = false, verifiedManagerAdmission = false) => {
     const now = Date.now(), briefDigest = hash(brief);
@@ -264,9 +287,17 @@ Use the configured workflow. Changing gate settings to get a child started chang
     if (verifySource) await verifySource();
     const token = randomBytes(32).toString("hex"), expiresAt = Date.now() + policy(projectId).ttl;
     insertToken(hash(token), projectId, parentThreadId, brief, expiresAt, activeCardAttemptId, verifiedCardAdmission, verifiedManagerAdmission);
-    const lines = brief.split("\n");
-    lines.splice(1, 0, `agent-admission v1 token=${token}`);
-    return { token, expiresAt, prompt: lines.join("\n") };
+    return { token, expiresAt, prompt: admissionPrompt(token, brief) };
+  };
+  const addRoleAdmission = db.transaction((digest: string, project: string, role: string, brief: string, expiresAt: number) => {
+    // No parent: `mint` requires one, so no ordinary admission matches a parentless start.
+    insertToken(digest, project, "", brief, expiresAt, undefined, false, true);
+    addRoleSession.run(digest, project, role);
+  });
+  const admitRole = (projectId: string, role: string, brief: string) => {
+    const token = randomBytes(32).toString("hex");
+    addRoleAdmission(hash(token), projectId, role, brief, Date.now() + policy(projectId).ttl);
+    return { prompt: admissionPrompt(token, brief), revoke: () => revoke(token) };
   };
   const requireProject = async (projectId: string) => {
     if (!(await bb.sdk.projects.list()).some(project => project.id === projectId)) throw new Error("Unknown project. Run bb project list and pass an existing project ID");
@@ -482,6 +513,10 @@ Use the configured workflow. Changing gate settings to get a child started chang
   bb.onDispose(() => { recoveryStop.abort(); clearInterval(recoveryTimer); });
   void recoverOutstanding().catch(() => undefined);
   createRetention(bb, db, expireTokens, metrics.invalidateReports).schedule();
+  const roleStart = createRoleStart(bb, {
+    policy, resolveSource: enrollment.resolve, rootProblem: ownRules.rootProblem, rolePart, admit: admitRole, activity,
+    record: (projectId, reason) => metrics.record(projectId, "start", reason),
+  });
   const readActivity = async (projectId: string, windowMs: number) => {
     await requireProject(projectId);
     return activity.read(projectId, windowMs, policy(projectId).enabled);
@@ -506,6 +541,8 @@ Use the configured workflow. Changing gate settings to get a child started chang
     "preview.options": ({ projectId }, context) => briefPreview.options(projectId, context.experimental_signal),
     preview: (input, context) => briefPreview.preview(input, context.experimental_signal),
     "tiers.start.v1": (input, context) => createTierStart(bb, policy, activity)(input, context.experimental_signal),
+    "roles.list.v1": (input, context) => roleStart.list(input, context.experimental_caller, context.experimental_signal),
+    "roles.start.v1": (input, context) => roleStart.start(input, context.experimental_caller, context.experimental_signal),
     mint: (input, context) => mint(input, async () => {
       const rules = policy(input.projectId);
       const source = await enrollment.resolve(input.projectId, { signal: context.experimental_signal, sync: true });
@@ -611,8 +648,11 @@ Use the configured workflow. Changing gate settings to get a child started chang
     // Answered before the policy is built: building it parses and checks the project's tier and role maps.
     if (config[`enabled_${ctx.project.id}`] !== true || admitted.get(ctx.thread.id)) return { action: "proceed" };
     const rules = policy(ctx.project.id);
+    const lines = ctx.input.text.split("\n"), parent = ctx.parentThreadId, token = admission.exec(lines[1] ?? "")?.[1];
+    // A plugin's role start has no parent, and its admission is spent however the host labels the spawn.
+    const roleStarting = !!token && pendingRole.get(hash(token), ctx.project.id) !== undefined;
     // Core labels agent CLI starts as user/no-sender; only non-CLI human windows are exempt, and before any history read.
-    if (ctx.initiator === "user" && ctx.senderThreadId === null && ctx.parentThreadId === null && ctx.origin !== "cli" && ctx.origin !== "mixed") {
+    if (!roleStarting && ctx.initiator === "user" && ctx.senderThreadId === null && ctx.parentThreadId === null && ctx.origin !== "cli" && ctx.origin !== "mixed") {
       remember.run(ctx.thread.id);
       return { action: "proceed" };
     }
@@ -642,10 +682,9 @@ Use the configured workflow. Changing gate settings to get a child started chang
       metrics.record(ctx.project.id, "dispatch", refusal.reasonCode, { parentThreadId: ctx.parentThreadId });
       return { action: "reject", message: `Spawn Gate: ${refusal.message}` };
     }
-    const lines = ctx.input.text.split("\n"), parent = ctx.parentThreadId, token = admission.exec(lines[1] ?? "")?.[1];
     const hasMarker = lines[1]?.startsWith("agent-admission ");
     lines.splice(1, 1);
-    if (parent && token) {
+    if (token && (parent || roleStarting)) {
       // A token with a proof is checked against that proof alone, strictly, so a template change or a missing
       // saved check cannot strand a launch `start` already verified. Any other token needs the saved check.
       let required = false;
@@ -658,7 +697,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
           return { action: "reject", message: `Spawn Gate (${error.reasonCode}): ${error.message}` };
         }
       }
-      const result = consume(token, ctx.project.id, parent, lines.join("\n"), ctx.thread.id, required);
+      const result = consume(token, ctx.project.id, parent ?? "", lines.join("\n"), ctx.thread.id, required);
       if (result === true) return { action: "proceed" };
       if (result === "unverified_card") {
         const error = cardAdmissionRequired();

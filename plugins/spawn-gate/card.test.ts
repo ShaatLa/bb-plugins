@@ -317,3 +317,17 @@ it("builds a cardless manager from the task without the card template", async ()
 it("directs ordered tier requests to the tier launch RPC", async () => {
   await refusal(buildFromCard(context(base, { tiers: { mid: ["codex/model-a", "claude-code/model-b"] } })), "ordered_tier_requires_rpc", "tiers.start.v1");
 });
+
+it("permits a start without a card on an exact role only, with an absolute folder and no worktree", () => {
+  const parse = (roles: unknown) => parseTemplate(template({ ...rules, roles }), "t.md").rules.roles;
+  expect(parse({ responder: { cardlessPlugins: ["slack"], cardlessFolder: "/srv/answers" } }))
+    .toEqual({ responder: { cardlessPlugins: ["slack"], cardlessFolder: "/srv/answers" } });
+  for (const [roles, message] of [
+    [{ "*": { cardlessPlugins: ["slack"] } }, "requires an exact role"],
+    [{ responder: { cardlessPlugins: [] } }, "roles.responder.cardlessPlugins"],
+    [{ responder: { cardlessPlugins: ["slack"], cardlessFolder: "answers" } }, "Use an absolute path"],
+    [{ responder: { cardlessFolder: "/srv/answers" } }, "name cardlessPlugins too"],
+    [{ responder: { cardlessPlugins: ["slack"], cardlessFolder: "/srv/answers", worktree: true } }, "has no fixed folder"],
+    [{ "*": { worktree: true }, responder: { cardlessPlugins: ["slack"], cardlessFolder: "/srv/answers" } }, "has no fixed folder"],
+  ] as const) expect(() => parse(roles)).toThrow(message);
+});

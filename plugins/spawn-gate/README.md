@@ -290,6 +290,22 @@ Use `--plan-part "Build > Checks"` to select a section of the current
 approved Work Board plan. Spawn Gate validates it and pins the version in the
 child's brief.
 
+### Starts without a card
+
+Some work has no card yet, such as a session that answers questions from
+another tool. The template can permit a role for it:
+
+```json
+"roles": {"responder": {"cardlessPlugins": ["example-plugin"], "cardlessFolder": "/srv/answers"}}
+```
+
+The listed plugins can then start that role with `roles.start.v1` (and find it
+with `roles.list.v1`), with no card and no parent. The project's model tiers,
+the role's template limits and its role file apply. `cardlessFolder` is
+optional; put a `.claude/settings.json` there to limit what the session may do.
+Add these keys only after installing this version. See
+[START-CONTRACT.md](START-CONTRACT.md#starts-without-a-card).
+
 ## Start command and RPC
 
 ```sh

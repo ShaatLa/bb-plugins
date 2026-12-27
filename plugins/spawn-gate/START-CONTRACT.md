@@ -264,6 +264,8 @@ line; the brief template follows. See [examples/card/brief.md](examples/card/bri
 | `parentNotifications` | `auto`, `stuck` (default) or `off`. |
 | `roles.<role>` | `worktree` (always a new managed worktree), `tiers` (only these `tier` or `tier:effort` values), `aboveTiers` (need `--reason`). `roles["*"]` gives defaults; a role's own entry replaces them field by field. See also the exact-role `grants` field below. |
 | `providers.<providerId>` | `roles` that may start it and a forced `permissionMode`. |
+| `roles.<role>.cardlessPlugins` | 1-16 plugin ids that may start the role without a card (see Starts without a card). Exact roles only: `roles["*"]` with it is `invalid_template`. |
+| `roles.<role>.cardlessFolder` | Absolute path of the folder such a session works in. `invalid_template` when relative, without `cardlessPlugins`, or when the role (with `roles["*"]`) is a `worktree` role. |
 | `taskRoles` | Up to 16 `{pattern, role}`: a case-insensitive JavaScript regular expression on `--task` and the brief file that requires the role. |
 | `quotaLimits` | Ignored legacy compatibility input. |
 
@@ -715,6 +717,60 @@ operator writes a local grant.
   dispatch failure event it recorded for the same project and parent within five minutes after that marker, each with
   the number of such events or `not-recorded`. Those events carry no attempt ID, so they corroborate by project, parent
   and time only, and the second is not proof it was this child. No time is substituted for another or taken from now. The audit holds only these times, a limits note and digests, no raw record content.
+
+## Starts without a card
+
+In a Card-mode project with enforcement on, a plugin named in a role's
+`cardlessPlugins` can start that role with no card and no parent. The two RPCs
+accept plugin callers only; there is no command for them. Every other start is
+checked as before. An installed version that predates these keys refuses the
+whole template as `invalid_template`, so add them only after the upgrade.
+
+`roles.list.v1`, input `{projectId}`, returns
+`{outcome:"success", roles:[{role, hostId, folder}]}`: the roles the calling
+plugin may start (never `manager`, possibly none). `hostId` and `folder` are
+where a start would run; `folder` is `null` for a worktree role and for a
+personal project without `cardlessFolder`. A refusal is
+`{outcome:"refused", reasonCode, message, retryable}`. It records nothing.
+Spawn Gate does not read `.claude/settings.json` in the folder: limiting and
+checking the session's tools is the caller's part.
+
+`roles.start.v1`, input `{projectId, role, tier, title, brief, reasoningLevel?,
+permissionMode?, expected?:{hostId, folder}}`, answers as `tiers.start.v1`
+does: `{outcome:"success", threadId, hostId, providerId, model}` or
+`{outcome:"refused", tier, reasonCode, message, retryable, skipped}`. `tier` is
+one of the project's own model tiers, scalar or ordered, and candidates are
+chosen as for `tiers.start.v1`. The template's `tiers` and `aboveTiers` apply
+(the input has no reason, so an above-default tier is refused), and so do
+`providers.<id>.roles` and `permissionMode`, which also supplies the default
+mode. Pass the pair from `roles.list.v1` as `expected` to refuse the start when
+the host or folder has changed since the caller checked it.
+
+A `worktree` role gets a managed worktree on the default branch; otherwise the
+session works in `cardlessFolder`, or without one in the project's checkout on
+the host `tiers.start.v1` would use (a personal workspace for the personal
+project). The admission is a one-use token bound to the project and the exact
+brief, with no parent. The session receives the project's root rules and its
+role file from the first turn, also after compaction; a start that could not
+deliver either is refused. Each start and refusal of a known project is counted
+in `report` as a `start` without parent or card, and the launch shows in
+`activity`.
+
+| Reason code | Retryable | Refused because |
+| --- | --- | --- |
+| `plugin_caller_required` | false | The caller is a session or a command |
+| `unknown_project` | false | The project does not exist |
+| `wrong_mode` | false | Enforcement is off or the method is not Card |
+| `manager_role` | false | `role` is `manager` (start only) |
+| `invalid_builder_config`, `invalid_template`, `card_policy_unverified` | `card_policy_unverified` only | The template cannot be read at the verified rules-source commit, or there are no model tiers |
+| `role_not_cardless` | false | The role has no `cardlessPlugins` |
+| `caller_not_allowed` | false | The calling plugin is not listed |
+| `unknown_tier`, `tier_not_allowed`, `reason_required` | false | The project has no such tier, or the role may not use it |
+| `placement_unavailable` | true | The project's root execution host cannot be determined |
+| `workspace_changed` | true | `expected` differs from where the session would start |
+| `project_rules_unavailable` | false | The root rules file would not be injected |
+| `role_file_unavailable` | false | No `roleFiles.<role>`, role files are off, or the file cannot be injected |
+| `tier_unavailable` | see `tiers.start.v1` | No candidate in the tier is available |
 
 ## Selection events
 

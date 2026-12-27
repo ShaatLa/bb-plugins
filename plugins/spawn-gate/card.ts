@@ -16,6 +16,9 @@ const role = z.object({
   tiers: z.array(z.string().regex(/^[a-z][a-z0-9-]{0,31}(?::[a-z0-9_-]{1,32})?$/, "Use <tier> or <tier>:<effort>")).max(64).optional(),
   aboveTiers: z.array(tierName).max(64).optional(),
   grants: z.string().max(2_000).optional(),
+  // Plugins that may start this role without a card (`roles.start.v1`), and the folder such a session works in.
+  cardlessPlugins: z.array(z.string().regex(/^[a-z0-9][a-z0-9_-]{0,99}$/)).min(1).max(16).optional(),
+  cardlessFolder: z.string().max(1_000).refine(isAbsolute, "Use an absolute path").optional(),
 }).strict();
 const frontMatter = z.object({
   version: z.literal(1),
@@ -30,6 +33,9 @@ const frontMatter = z.object({
 }).strict();
 // Own keys only: a role or provider may be named like an Object.prototype member.
 const own = <T>(record: Record<string, T> | undefined, key: string) => record && Object.hasOwn(record, key) ? record[key] : undefined;
+/** A role's entry over `roles["*"]`, field by field, as a launch reads it. */
+export const mergedRole = (rules: { roles?: Record<string, z.infer<typeof role> | undefined> }, name: string): z.infer<typeof role> =>
+  ({ ...own(rules.roles, "*"), ...own(rules.roles, name) });
 
 const placeholders = new Set(["card", "role", "tier", "Tier", "tierLevel", "effort", "parent", "task", "consumers", "boundary", "reason", "dependencies", "roleFile", "processRoot", "roleGrants"]);
 const optional = new Set(["consumers", "boundary", "reason", "roleFile", "roleGrants"]);
@@ -46,7 +52,12 @@ export function parseTemplate(text: string, path: string) {
   try { json = JSON.parse(lines.slice(1, end).join("\n")); } catch (error) { throw invalid(`the front matter is not JSON (${(error as Error).message})`); }
   const parsed = frontMatter.safeParse(json);
   if (!parsed.success) throw invalid(parsed.error.issues.map(issue => `${issue.path.join(".") || "front matter"}: ${issue.message}`).join("; "));
-  for (const [role, { grants }] of Object.entries(parsed.data.roles ?? {})) {
+  for (const [role, { grants, cardlessPlugins, cardlessFolder }] of Object.entries(parsed.data.roles ?? {})) {
+    if (cardlessPlugins && role === "*") throw invalid("roles.*.cardlessPlugins: a start without a card requires an exact role");
+    if (cardlessFolder !== undefined) {
+      if (!cardlessPlugins) throw invalid(`roles.${role}.cardlessFolder: name cardlessPlugins too`);
+      if (mergedRole(parsed.data, role).worktree) throw invalid(`roles.${role}.cardlessFolder: a worktree role has no fixed folder`);
+    }
     if (grants === undefined) continue;
     if (role === "*") throw invalid('roles.*.grants: grants require an exact role');
     const unknown = [...grants.matchAll(token)].find(([, name]) => name && !grantPlaceholders.has(name));
@@ -196,7 +207,7 @@ export async function buildFromCard(context: CardContext) {
   });
   const { rules, body } = parseTemplate(text, context.templateFile);
   const lookup = async () => readCard(await context.showCard(args.card!), args.card!, context.projectId);
-  const roleRules = { ...own(rules.roles, "*"), ...own(rules.roles, args.role) };
+  const roleRules = mergedRole(rules, args.role);
   const { providerId } = resolveTier(context.tiers, args.tier);
   if (roleRules.tiers && !roleRules.tiers.includes(args.tier) && !roleRules.tiers.includes(`${args.tier}:${args.effort}`)) {
     throw new StartRefusal("tier_not_allowed", `A ${args.role} may start only: ${roleRules.tiers.map(item => item.replace(":", " ")).join(", ")}.`);

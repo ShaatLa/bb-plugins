@@ -397,7 +397,7 @@ it("lets another plugin read the roles but not change them", async () => {
   await expect(f.rpc("roles.save", { role: "review", text: "x", expected: "x" }, peer)).rejects.toThrow("not by a plugin");
   await expect(f.rpc("roles.add", { key: "security", label: "Security", text: "x", modelsFrom: "impl" }, peer)).rejects.toThrow("not by a plugin");
   await expect(f.rpc("roles.delete", { role: "review" }, peer)).rejects.toThrow("not by a plugin");
-  expect(f.harness.registrations.experimental_publishedRpcMethods.map(entry => entry.method).filter(name => name.startsWith("roles."))).toEqual([]);
+  expect(f.harness.registrations.experimental_publishedRpcMethods.map(entry => entry.method).filter(name => name.startsWith("roles."))).toEqual(["roles.list.v1", "roles.start.v1"]);
 });
 
 it("signs in with the Push account's token and clears other credential helpers", async () => {

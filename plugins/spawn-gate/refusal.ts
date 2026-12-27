@@ -9,6 +9,8 @@ type RefusalCode = RetryableCode | "card_lead_occupied" | "card_admission_requir
   "invalid_builder_output" | "provider_not_allowed" | "invalid_machine" |
   "invalid_placement" | "heavy_slots_unsupported" | "unknown_tier" | "ordered_tier_requires_rpc" | "model_not_current" | "tier_required" | "invalid_arguments" | "preview_brief_file" | "invalid_template" | "card_not_found" | "card_not_open" |
   "wrong_project" | "tier_not_allowed" | "reason_required" | "invalid_permission_mode" | "role_needs_worktree" |
+  "plugin_caller_required" | "unknown_project" | "manager_role" | "role_not_cardless" | "caller_not_allowed" | "placement_unavailable" |
+  "workspace_changed" | "project_rules_unavailable" | "role_file_unavailable" |
   "invalid_environment" | "invalid_brief_path" | "unreadable_brief" | "role_required" | "plan_not_approved" | "plan_part_not_found" | "session_role_not_in_catalog" | `builder:${string}`;
 
 export class StartRefusal extends Error {

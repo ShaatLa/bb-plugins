@@ -61,7 +61,7 @@ it("registers none of the removed staffing, profile or strength surfaces", async
   const registered = h.harness.registrations;
   // The registered inventory is exactly the ordinary surface.
   expect(registered.experimental_publishedRpcMethods.map(entry => entry.method)).toEqual([
-    "settings.read", "settings.write", "config.get", "config.set", "tiers.start.v1", "start", "activeCards.capabilities.v1", "activeCards.reconcile.v1",
+    "settings.read", "settings.write", "config.get", "config.set", "tiers.start.v1", "roles.list.v1", "roles.start.v1", "start", "activeCards.capabilities.v1", "activeCards.reconcile.v1",
     "activeCards.operatorClose.v1", "activeCards.operatorCloseGrant.v1", "start.v2", "report", "preview.options", "preview", "source.get", "source.detail", "mint",
   ]);
   expect(registered.agentTools).toEqual([]);
