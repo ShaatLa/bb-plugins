@@ -8,8 +8,6 @@ import { useActivityPoll, useAdvisoryRecheck } from "../../shell/activity-poll.j
 import { ActivityStatus } from "./activity-status.js";
 import type { RoleAvailability } from "../../session-roles/guidance";
 import { TaskSessions } from "./sessions.js";
-import { QueueBlock } from "./queue-block.js";
-import { ScheduleBlock } from "./schedule-block.js";
 import { PausedBlock, pauseDetailsFor } from "./paused.js";
 import { isActiveThread } from "./meta.js";
 import { DependenciesSection } from "./dependencies";
@@ -62,7 +60,7 @@ import {
   DetailsSection,
   type TaskPropertyUpdate,
 } from "./rail.js";
-import { DispatchControl } from "./threads.js";
+import { StartBlock } from "./start-block.js";
 import { useWideDetail } from "./use-wide-detail.js";
 import { DetailToasts, useDetailToasts } from "./toast.js";
 import { DelayedLoading } from "@/components/ui/delayed-loading";
@@ -433,10 +431,6 @@ function TaskDetail({
   );
   useActivityPoll(activity.refresh, activity.isFetching, !!activity.data?.activity?.attachedCount || !!activity.data?.taskThreads.some(isActiveThread));
   useAdvisoryRecheck(activity.data ? [activity.data] : undefined, () => activity.refresh());
-  const presets = useTasksQuery(
-    async (query) => (await query.call("listPresets")).presets,
-    ["projects:changed"],
-  );
   // Pull-request lookups only matter for a task with attached threads.
   const hasThreads = (threads.data?.length ?? 0) > 0;
   hasThreadsRef.current = hasThreads;
@@ -566,14 +560,11 @@ function TaskDetail({
   const activityStatus = <>
     <ActivityStatus key={task.id} task={task} onStatusChange={(status) => void updateTask({ status })} activity={activity.data?.activity} advisories={activity.data?.advisories} isFetching={activity.isFetching} error={activity.error} />
     <TaskSessions key={task.id} task={task} threads={threads.data ?? []} pullRequests={pullRequests.data?.pullRequests} unavailableThreadIds={pullRequests.data?.unavailableThreadIds ?? []} />
-    {!task.archivedAt ? <>
-      <QueueBlock key={`queue-${task.id}`} taskId={task.id} projectId={task.projectId} taskKey={task.key} queue={activity.data?.queue} />
-      <ScheduleBlock key={`start-${task.id}`} taskId={task.id} projectId={task.projectId} taskKey={task.key} start={activity.data?.scheduledStart} queuedForExecutor={activity.data?.queue?.kind === "executor"} />
-    </> : null}
+    {!task.archivedAt && project ? (
+      <StartBlock key={`start-${task.id}`} taskId={task.id} projectId={task.projectId} taskKey={task.key} closed={isClosedStatus(project, task.status)}
+        hasLead={activity.data ? threads.data?.some((thread) => thread.role === "lead" && !thread.historicalLead) : undefined} queue={activity.data?.queue} start={activity.data?.scheduledStart} blockedBy={activity.data?.blockedBy} />
+    ) : null}
     <PausedBlock key={task.id} pauses={shownPauses(activity.data?.pauses, activity.data?.blockedBy)} details={pauseDetailsFor(pauseDetails, task.id)} names={pauseDetails.data?.names} questions={questions.data} resume={async () => { await rpc.call("resumeTask", { taskId: task.id, actor: "owner", ownerResumeNow: true }); await pauseDetails.refresh(); }} extend={async (reason, durationMs) => { await rpc.call("pauseTask", { taskId: task.id, reason, durationMs, actor: "owner", keepEvent: true }); await pauseDetails.refresh(); }} onError={push} />
-    {!task.archivedAt ? <div className="mb-4">
-      <DispatchControl taskId={task.id} projectId={task.projectId} threads={threads.data ?? []} presets={presets.data} onError={push} align="start" className="w-full" />
-    </div> : null}
   </>;
 
   // Mounted once, in the rail beside the content or in the Details section above it.

@@ -47,7 +47,8 @@ function render(surface: "main" | "side" = "main", withThread = false, queued = 
       listQuestions: () => ({ questions: [] }),
       listComments: () => ({ comments: [] }),
       listBbProjects: () => ({ bbProjects: [] }),
-      listTaskCardMeta: () => ({ metadata: queued || pauses.length ? [{ taskId: task.id, taskThreads: [], ...(queued ? { queue: { threadId: "thr_example", position: 2 } } : {}), ...(pauses.length ? { pauses } : {}) }] : [] }),
+      listTaskCardMeta: () => ({ metadata: [{ taskId: task.id, taskThreads: [], ...(queued ? { queue: { kind: "executor", threadId: "thr_example", position: 2 } } : {}), ...(pauses.length ? { pauses } : {}) }] }),
+      getScheduledStart: () => ({ scheduledStart: null }),
       queueRemove: () => ({}),
       projectQueueList: () => (queuesPending ? new Promise(() => {}) : { entries: [1, 2, 3, 4].map((position) => ({ taskId: position === 2 ? task.id : `other-${position}`, position, threadId: "thr_example" })) }),
     },
@@ -63,48 +64,35 @@ const rail = () => document.querySelector('aside[aria-label="Task details"]');
 const callCount = (slot: ReturnType<typeof render>, method: string) => slot.rpcCalls.filter((call) => call.method === method).length;
 
 describe("task view layout", () => {
-  it.each([480, 640])("shows Status and Activity in the status card, and Queue and Start as their own sections at %ipx", async (width) => {
+  it.each([480, 640])("shows Status and Activity in the status card, and Start as its own section at %ipx", async (width) => {
     setWidth(width);
     const slot = render("main", true, false, false, task, [{ signal: "owner_question", reason: "waiting", until: null, targets: [] }]);
     const activity = await slot.findByRole("region", { name: "Task activity status" });
     expect(within(activity).getByText("Status")).toBeTruthy();
     expect(within(activity).getByText("Activity")).toBeTruthy();
     for (const label of ["Queue", "Start", "Sessions"]) expect(within(activity).queryByText(label)).toBeNull();
-    expect(within(activity).queryByRole("button", { name: "Add to queue" })).toBeNull();
-    const sessions = slot.getByRole("region", { name: "Sessions" });
-    const queue = slot.getByRole("region", { name: "Queue" });
-    const start = slot.getByRole("region", { name: "Start" });
-    const paused = await slot.findByRole("region", { name: "Paused" });
-    // Each empty section is a header with its icon on the right, and a muted None below.
-    expect(within(queue).getByRole("button", { name: "Add to queue" }).title).toBe("Add to queue");
-    expect(within(start).getByRole("button", { name: "Start now" }).title).toBe("Start now");
-    for (const section of [queue, start]) expect(within(section).getAllByText("None")).toHaveLength(1);
-    expect(slot.getAllByRole("button", { name: "Add to queue" })).toHaveLength(1);
-    expect(activity.compareDocumentPosition(sessions) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(sessions.compareDocumentPosition(queue) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(queue.compareDocumentPosition(start) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(start.compareDocumentPosition(paused) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(paused.compareDocumentPosition(slot.getByRole("button", { name: "Open thread Example worker" })) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
-    fireEvent.click(within(queue).getByRole("button", { name: "Add to queue" }));
-    expect(await slot.findByRole("dialog", { name: "Add to a work queue" })).toBeTruthy();
+    const start = await slot.findByRole("region", { name: "Start" });
+    expect(slot.queryByRole("region", { name: "Queue" })).toBeNull();
+    expect(within(start).getByRole("button", { name: "Start lead" })).toBeTruthy();
+    expect(within(start).getByRole("button", { name: "Add to queue" })).toBeTruthy();
+    expect(slot.queryByRole("button", { name: "Send to thread…" })).toBeNull();
+    expect(slot.getByRole("button", { name: "Open thread Example worker" })).toBeTruthy();
   });
-  it("keeps Sessions with its add icon and one None, before the dispatch control", async () => {
+  it("keeps Sessions with its add icon and one None, before the Start section", async () => {
     const slot = render();
     const sessions = await slot.findByRole("region", { name: "Sessions" });
     expect(within(sessions).getByRole("button", { name: "Send to another thread" }).title).toMatch(/send.*thread/i);
     expect(within(sessions).getAllByText("None")).toHaveLength(1);
-    expect(sessions.compareDocumentPosition(slot.getByRole("button", { name: "Send to thread…" })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(sessions.compareDocumentPosition(await slot.findByRole("region", { name: "Start" })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
-  it.each(["main", "side"] as const)("orders the status card, Sessions, Queue, Start and Paused in the %s view", async (surface) => {
+  it.each(["main", "side"] as const)("orders the status card, Sessions, Start and Paused in the %s view", async (surface) => {
     const slot = render(surface, true, false, false, task, [{ signal: "owner_question", reason: "waiting", until: null, targets: [] }]);
     const paused = await slot.findByRole("region", { name: "Paused" });
     const activity = slot.getByRole("region", { name: "Task activity status" });
     const sessions = slot.getByRole("region", { name: "Sessions" });
-    const queue = slot.getByRole("region", { name: "Queue" });
-    const start = slot.getByRole("region", { name: "Start" });
+    const start = await slot.findByRole("region", { name: "Start" });
     expect(activity.compareDocumentPosition(sessions) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(sessions.compareDocumentPosition(queue) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(queue.compareDocumentPosition(start) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(sessions.compareDocumentPosition(start) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(start.compareDocumentPosition(paused) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
   it("truncates a long unbroken preset name to one line inside the Sessions card", async () => {
@@ -114,33 +102,28 @@ describe("task view layout", () => {
     expect(line.className).toContain("truncate");
     expect(line.className).toContain("min-w-0");
   });
-  it("renders neither Queue nor Start on an archived task, and Sessions has no add and no detach", async () => {
+  it("renders no Start on an archived task, and Sessions has no add and no detach", async () => {
     const slot = render("main", true, false, false, { ...task, archivedAt: "2026-07-16T00:00:00.000Z" });
     const sessions = await slot.findByRole("region", { name: "Sessions" });
     await within(sessions).findByRole("button", { name: "Open thread Example worker" });
-    expect(slot.queryByRole("region", { name: "Queue" })).toBeNull();
     expect(slot.queryByRole("region", { name: "Start" })).toBeNull();
-    expect(slot.queryByRole("button", { name: "Add to queue" })).toBeNull();
-    expect(slot.queryByRole("button", { name: "Start now" })).toBeNull();
     expect(within(sessions).queryByRole("button", { name: "Send to another thread" })).toBeNull();
     expect(within(sessions).queryByRole("button", { name: /^Unassign/ })).toBeNull();
   });
   it("shows the lead without a place while the queue loads", async () => {
     const slot = render("main", false, true, true);
-    const queue = await slot.findByRole("region", { name: "Queue" });
-    await waitFor(() => expect(queue.textContent).toContain("Example worker"));
-    expect(queue.textContent).not.toContain("#2");
+    const start = await slot.findByRole("region", { name: "Start" });
+    await waitFor(() => expect(start.textContent).toContain("Example worker"));
+    expect(start.textContent).not.toContain("#2");
     expect(callCount(slot, "projectQueueList")).toBeGreaterThan(0);
   });
-  it.each([480, 640])("shows the queue position on one truncated line in the Queue section at %ipx", async (width) => {
+  it.each([480, 640])("shows the queue place and the session in the Start section at %ipx", async (width) => {
     setWidth(width);
     const slot = render("main", false, true);
-    const queue = await slot.findByRole("region", { name: "Queue" });
-    await waitFor(() => expect(queue.textContent).toContain("2 of 4 · Example worker"));
-    const place = within(queue).getByTitle("2 of 4 · Example worker");
-    expect(within(place).getByRole("button", { name: "Example worker" })).toBeTruthy();
-    expect(slot.getAllByRole("button", { name: "Remove from queue" })).toHaveLength(1);
-    fireEvent.click(within(queue).getByRole("button", { name: "Remove from queue" }));
+    const start = await slot.findByRole("region", { name: "Start" });
+    await waitFor(() => expect(start.textContent).toContain("2 of 4 · Example worker"));
+    expect(within(start).getByRole("button", { name: "Example worker" })).toBeTruthy();
+    fireEvent.click(within(start).getByRole("button", { name: "Take out of the queue" }));
     await waitFor(() => expect(slot.rpcCalls).toContainEqual(expect.objectContaining({ method: "queueRemove", input: { taskId: task.id, actor: "owner" } })));
   });
   it.each(["main", "side"] as const)("shows the rail beside the content at 640px in the %s view", async (surface) => {

@@ -6,8 +6,9 @@ import { gateReconcileOutput, GATE_PLUGIN } from "../shared/active-gate";
 import { PluginCliError, type BbPluginApi, type ExperimentalPluginRpcHandlerContext, type PluginRpcHandlers } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { publishCommentsChanged, publishTasksChanged } from "../api";
-import { DelegationError, agentTarget, dispatchToTarget, attachThread, presetSpawnEnvironment, presetTarget, publishThreadsChanged, type DispatchTarget } from "../delegate";
+import { DelegationError, agentTarget, dispatchToTarget, attachThread, presetSpawnEnvironment, presetTarget, publishThreadsChanged, takeVacantLead, type DispatchTarget } from "../delegate";
 import { cardComment, createOnceNotices, type NoticeRow, type Why } from "../notices/once";
+import { prepareUnassignedBuilderArgs } from "../queue/auto-unassigned";
 import { startQueuedCard, resolveQueueStart } from "../queue/executor-start";
 import { currentStay, managerOf, rowOf, START_QUEUE } from "../queue/store";
 import { inspectStartEligibility, removeStartedStartQueueCard, requireWaitingForStart } from "../queue/start-eligibility";
@@ -15,7 +16,7 @@ import type { tasksRpcContract, ScheduledStartInfo, StartAgent } from "../shared
 import { errorMessage } from "../shared/errors";
 import { taskMarkdownLink } from "../shared/task-link";
 import { firstReachable, searchAttentionMarker } from "../steer";
-import { StartRefusal, checkAgent } from "./agent";
+import { checkAgent } from "./agent";
 import { callStart, callStartV2, isDefiniteRefusal, isRetryableRefusal, reasonCodeOf, resolveMode } from "./policy";
 import {
   AUTO_UNASSIGNED_ORIGIN, CARD_REFUSED_NOTICE, SCHEDULES_REMOVED, activeStart, assertMayEdit, cardFacts, claimManualStart, currentStart, getStart, markAttached, markerOf, recordOutcome,
@@ -24,7 +25,7 @@ import {
 import { splitArgs, withoutFinalPeriod } from "./when";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
-type Names = "scheduleStart" | "startNow" | "resolveQueueStart" | "changeScheduledStart" | "cancelScheduledStart" | "resolveScheduledStart" | "getScheduledStart" | "scheduleOptions" | "checkScheduledStart" | "listScheduledStartLog";
+type Names = "scheduleStart" | "startNow" | "resolveQueueStart" | "changeScheduledStart" | "cancelScheduledStart" | "resolveScheduledStart" | "getScheduledStart" | "scheduleOptions" | "listScheduledStartLog";
 /** The removed scheduling calls keep their names, so a caller hears what to use instead of "unknown method". */
 const removed = (): never => { throw new Error(SCHEDULES_REMOVED); };
 
@@ -71,7 +72,7 @@ export function toInfo(start: ScheduledStart): ScheduledStartInfo {
   };
 }
 
-type LaunchInput = { kind: "gate"; args?: string[] | undefined } | ({ kind: "agent"; brief?: string | undefined } & StartAgent);
+type LaunchInput = { kind: "gate"; args?: string[] | undefined } | ({ kind: "agent"; brief?: string | undefined; lead?: boolean | undefined } & StartAgent);
 
 export function scheduleHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<PluginRpcHandlers<typeof tasksRpcContract>, Names> {
   const db = bb.storage.database();
@@ -108,7 +109,7 @@ export function scheduleHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Pl
       return { mode: "spawn_gate", args };
     }
     if (mode !== "preset") throw new Error("Spawn Gate launches this project's sessions: start with the gate launch, not an agent");
-    const { kind: _kind, brief, ...picked } = input;
+    const { kind: _kind, brief, lead: _lead, ...picked } = input;
     return { mode: "preset", agent: await checkAgent(bb, bbProjectId, picked), ...(brief?.trim() ? { brief: brief.trim() } : {}) };
   }
   async function parentFor(setter: string, projectId: string) {
@@ -138,6 +139,15 @@ export function scheduleHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Pl
       if (executor) throw new Error(`${cardFacts(db, taskId)?.key ?? taskId} is queued for ${executor}: the session already exists, so no builder arguments or agent apply. Start it with bb work-board start ${cardFacts(db, taskId)?.key ?? taskId}, or take it out of the queue first`);
       const ctx = await context(taskId);
       const { card } = ctx;
+      // Start lead: what the automatic queue would launch for this card, whatever role the project's own arguments name.
+      const takeLead = input.kind === "lead" || (input.kind === "agent" && input.lead === true);
+      let requested: LaunchInput;
+      if (input.kind !== "lead") requested = input;
+      else {
+        const prepared = prepareUnassignedBuilderArgs(db, card.projectId, card.key);
+        if (!prepared.ok) throw new Error(prepared.reason);
+        requested = { kind: "gate", args: prepared.args };
+      }
       if (card.archived || card.closed) throw new Error(`${card.key} is closed or archived; a closed card cannot be started`);
       const existing = activeStart(db, taskId);
       if (existing) throw new Error(existing.state === "unknown" ? `${card.key} has a start whose outcome is unknown: resolve the previous start first (${resolveCommand(card.key)})` : `a start for ${card.key} is already in progress or unresolved`);
@@ -145,12 +155,12 @@ export function scheduleHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Pl
       if (blockers.length) throw new Error(`${card.key} is blocked by ${blockers.map((blocker) => `${blocker.key} (${blocker.status})`).join(", ")}; only Done predecessors let it start`);
       const parentThreadId = await parentFor(actor, card.projectId);
       // With a limit on, a Spawn Gate start needs Spawn Gate's fresh capability: the slot is reserved by Spawn Gate itself, never by Work Board.
-      const gated = input.kind === "gate" && ctx.mode === "spawn_gate" && getLimit(db, card.projectId).limit !== null;
+      const gated = requested.kind === "gate" && ctx.mode === "spawn_gate" && getLimit(db, card.projectId).limit !== null;
       if (gated && !(await readGateCapability(bb)).ok) throw new PluginCliError(SPAWN_GATE_HOLD, { code: LIMIT_CODE });
       // The full limit is answered in Work Board's own words and code, before Spawn Gate's dry run would answer it in the builder's.
       if (gated && !overLimit) precheckGateStart(db, { taskId, ...(await readFactsIfLimited(bb, store, card.projectId)) });
       // Nothing is stored before the builder or the agent catalog accepts the launch.
-      const launchSpec = await prepare(input, ctx, parentThreadId, gated && overLimit);
+      const launchSpec = await prepare(requested, ctx, parentThreadId, gated && overLimit);
       const current = startQueueStay ? await requireWaitingForStart(bb, taskId) : undefined;
       const limited = await readFactsIfLimited(bb, store, card.projectId);
       const start = db.transaction(() => {
@@ -162,7 +172,7 @@ export function scheduleHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Pl
         // A card that needs a new project slot is refused here, in the transaction that would claim the start, before anything launches.
         const excepted = gated && precheckGateStart(db, { taskId, ...limited, overLimit });
         if (!gated) admit(db, { taskId, path: "manual start", actor, ...limited, overLimit });
-        return claimManualStart(db, { taskId, launch: launchSpec, setter: actor, parentThreadId, overLimit: excepted });
+        return claimManualStart(db, { taskId, launch: launchSpec, setter: actor, parentThreadId, overLimit: excepted, takeLead });
       })();
       publish(taskId, start.projectId);
       try { await launch(bb, store, db, start); } catch (error) {
@@ -262,20 +272,9 @@ export function scheduleHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Pl
     async scheduleOptions({ projectId }) {
       const project = store.tasks.getProject(projectId);
       if (!project) throw new Error("Project not found");
-      const defaultArgs = startArgsSetting(db, projectId);
-      if (!project.linkedBbProjectId) return { mode: null, error: "The project is not linked to a bb project", defaultArgs };
-      try { return { mode: await resolveMode(bb, project.linkedBbProjectId), defaultArgs }; } catch (error) {
-        return { mode: null, error: errorMessage(error), defaultArgs };
-      }
-    },
-    async checkScheduledStart({ taskId, launch: input, actor }) {
-      try {
-        const ctx = await context(taskId);
-        await prepare(input, ctx, await parentFor(actor, ctx.card.projectId));
-        return { ok: true, mode: ctx.mode };
-      } catch (error) {
-        const message = errorMessage(error), code = error instanceof StartRefusal ? error.code : reasonCodeOf(message);
-        return { ok: false, error: message, ...(code ? { reasonCode: code } : {}) };
+      if (!project.linkedBbProjectId) return { mode: null, error: "The project is not linked to a bb project" };
+      try { return { mode: await resolveMode(bb, project.linkedBbProjectId) }; } catch (error) {
+        return { mode: null, error: errorMessage(error) };
       }
     },
   };
@@ -354,6 +353,7 @@ async function launch(bb: BbPluginApi, store: TasksApiStore, db: Database, start
       taskId: start.taskId, parentThreadId: parent,
       extraInstructions: [start.extraInstructions, markerOf(start.launchId!)].filter(Boolean).join("\n\n"),
       // The environment and slot reads inside the dispatch take time: the claimed stay is checked again right before the spawn, and again where the session is linked.
+      takeLead: start.takeLead,
       beforeSpawn: () => { if (queueStayMoved(db, start)) throw new DelegationError("spawn_target_invalid", `${card.key} changed in the queue while the start was prepared; nothing was started`); },
       mayAttach: () => !queueStayMoved(db, start),
       onStale: () => `A session {thread} was launched for this card, but the card changed in the queue meanwhile, so it was not attached or moved; check that session.`,
@@ -405,6 +405,7 @@ async function attachLaunched(bb: BbPluginApi, store: TasksApiStore, db: Databas
       const attached = await attachThread(bb, store, { taskId: start.taskId, threadId: start.threadId! }, undefined, {
         mayAttach: () => { won = claim(); return won && !queueStayMoved(db, start); },
         onStale: () => { if (won) comment(); },
+        attached: () => { const task = start.takeLead ? store.tasks.getTask(start.taskId) : undefined; if (task) takeVacantLead(db, store.tasks, task, start.threadId!); },
       });
       if (!attached.attached) { if (won) publishTasksChanged(bb, start.taskId, start.projectId); continue; }
       if (stay?.threadId === START_QUEUE)

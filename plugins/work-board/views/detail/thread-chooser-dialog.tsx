@@ -7,8 +7,6 @@ import { useTasksRpc } from "../../shell/data";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { CheckboxField } from "../manage/shared";
-import { storeDefaultThread, useDefaultThread } from "./thread-preference";
 
 type Thread = Awaited<ReturnType<ReturnType<typeof useSdk>["threads"]["list"]>>[number];
 const titleOf = (thread: Thread) => thread.title || thread.titleFallback || "Untitled thread";
@@ -46,8 +44,6 @@ export function ThreadChooserDialog(props: { onClose: () => void } & (
   const [error, setError] = useState<string | null>(null);
   const [mode, setMode] = useState<keyof typeof MODES>("send");
   const assignOnly = mode === "assign";
-  const defaultThread = useDefaultThread(trackerProjectId ?? "");
-  const [remember, setRemember] = useState(defaultThread !== null);
   const [settingsManager, setSettingsManager] = useState<string | null>(null);
   const [fetched, setFetched] = useState<Thread>();
   const [idMatch, setIdMatch] = useState<Thread>();
@@ -116,7 +112,6 @@ export function ThreadChooserDialog(props: { onClose: () => void } & (
         return;
       }
       await rpc.call(assignOnly ? "taskThreadsAttach" : "delegateToThread", { taskId: props.taskId, threadId });
-      if (!assignOnly) storeDefaultThread(props.projectId, remember ? { id: threadId, title } : null);
       onClose();
     } catch (cause) {
       setError(errorMessage(cause));
@@ -153,11 +148,6 @@ export function ThreadChooserDialog(props: { onClose: () => void } & (
           ))}
         </fieldset> : null}
         <Input aria-label="Filter loaded threads or enter a thread ID" placeholder="Filter loaded threads or paste thr_…" value={query} onChange={(event) => setQuery(event.target.value)} />
-        {props.kind === "task" && !assignOnly ? <fieldset disabled={sending} className="space-y-1">
-          <CheckboxField checked={remember} onCheckedChange={setRemember} label="Use this thread by default" />
-          <p className="text-xs text-muted-foreground">Remember the selected thread for this project on this device.</p>
-          {defaultThread ? <Button size="sm" variant="ghost" onClick={() => { storeDefaultThread(props.projectId, null); setRemember(false); }}>Clear default thread</Button> : null}
-        </fieldset> : null}
         {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
         <div className="max-h-72 space-y-1 overflow-y-auto" aria-busy={loading || sending}>
           {isManager && managerId && !filter ? <Button variant="ghost" className="h-auto w-full justify-start py-2 text-left" onClick={() => void dispatch("", NO_MANAGER)}>{NO_MANAGER}</Button> : null}

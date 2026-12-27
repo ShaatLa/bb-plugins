@@ -6,6 +6,7 @@ import type { StartAgent } from "../shared/contract";
 import { isDoneIn } from "../db/status-sql";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { cardComment } from "../notices/once";
+import { currentLeadOf } from "../session-roles/service";
 import { formatStartTime, withoutFinalPeriod } from "./when";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -34,13 +35,15 @@ export interface ScheduledStart {
   autoAttachBlocked: string | null;
   /** The owner confirmed this start above a full active-card limit. */
   overLimit: boolean;
+  /** Start lead: the launched session takes the card's vacant lead slot. */
+  takeLead: boolean;
   createdAt: string; updatedAt: string;
 }
 interface Row {
   id: string; task_id: string; project_id: string; start_at: string; mode: StartMode; builder_args: string | null; agent: string | null; extra_instructions: string | null;
   setter: string; state: StartState; launch_id: string | null; attempted_at: string | null; thread_id: string | null; parent_thread_id: string | null;
   attached: number; error: string | null; reason_code: string | null; manual: number; queue_stay: string | null;
-  origin: string | null; retry_after: string | null; auto_attach_blocked: string | null; over_limit: number; created_at: string; updated_at: string;
+  origin: string | null; retry_after: string | null; auto_attach_blocked: string | null; over_limit: number; take_lead: number; created_at: string; updated_at: string;
 }
 /** The notice of such a refusal; it goes to the project's manager only. */
 export const CARD_REFUSED_NOTICE = "card_refused";
@@ -55,7 +58,7 @@ export const toStart = (row: Row): ScheduledStart => ({
   builderArgs: row.builder_args ? (JSON.parse(row.builder_args) as string[]) : null, agent: row.agent ? (JSON.parse(row.agent) as StartAgent) : null, extraInstructions: row.extra_instructions,
   setter: row.setter, state: row.state, launchId: row.launch_id, attemptedAt: row.attempted_at,
   threadId: row.thread_id, parentThreadId: row.parent_thread_id, attached: row.attached === 1, error: row.error, reasonCode: row.reason_code, manual: row.manual === 1, queueStay: row.queue_stay,
-  origin: row.origin, retryAfter: row.retry_after, autoAttachBlocked: row.auto_attach_blocked, overLimit: row.over_limit === 1,
+  origin: row.origin, retryAfter: row.retry_after, autoAttachBlocked: row.auto_attach_blocked, overLimit: row.over_limit === 1, takeLead: row.take_lead === 1,
   createdAt: row.created_at, updatedAt: row.updated_at,
 });
 
@@ -105,7 +108,13 @@ export function assertMayEdit(db: Database, start: ScheduledStart, actor: string
   throw new Error(`Only the setter (${start.setter}), the project's manager or the owner may resolve this start`);
 }
 
-export interface NewStart { taskId: string; launch: Launch; setter: string; parentThreadId: string; overLimit?: boolean }
+export interface NewStart { taskId: string; launch: Launch; setter: string; parentThreadId: string; overLimit?: boolean; takeLead?: boolean }
+
+/** A start for the card's vacant lead slot that may still attach its session: one in progress or unresolved, or the one that launched `threadId`. */
+export function takesLeadSlot(db: Database, taskId: string, threadId: string): boolean {
+  return Boolean(db.prepare<[string, string], { one: number }>(
+    "SELECT 1 AS one FROM scheduled_starts WHERE task_id=? AND take_lead=1 AND (state IN ('launching','unknown') OR thread_id=?)").get(taskId, threadId));
+}
 
 /** Predecessors of a card that are not Done (a canceled or reopened one still blocks), as keys with their statuses. */
 export function unfinishedPredecessors(db: Database, taskId: string): { key: string; status: string }[] {
@@ -127,10 +136,12 @@ export function claimManualStart(db: Database, input: NewStart): ScheduledStart 
     if (blockers.length) throw new Error(`${card.key} is blocked by ${blockers.map((blocker) => `${blocker.key} (${blocker.status})`).join(", ")}; only Done predecessors let it start`);
     const sending = unsettledQueueDelivery(db, input.taskId);
     if (sending) throw new Error(`${unsettledText(sending, card.key)}; wait for it or resolve it first (bb work-board start ${card.key} --resolve sent|not-sent)`);
+    const lead = input.takeLead ? currentLeadOf(db, input.taskId) : undefined;
+    if (lead) throw new Error(`${card.key} already has a lead (${lead}); nothing was started`);
     const at = new Date().toISOString(), id = randomUUID();
     try {
-      db.prepare<(string | number | null)[]>("INSERT INTO scheduled_starts(id,task_id,project_id,start_at,mode,builder_args,agent,extra_instructions,setter,state,launch_id,attempted_at,parent_thread_id,manual,queue_stay,over_limit,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'launching',?,?,?,1,?,?,?,?)")
-        .run(id, input.taskId, card.projectId, at, ...launchColumns(input.launch), input.setter, randomUUID(), at, input.parentThreadId, currentStay(db, input.taskId)?.stay ?? "", input.overLimit ? 1 : 0, at, at);
+      db.prepare<(string | number | null)[]>("INSERT INTO scheduled_starts(id,task_id,project_id,start_at,mode,builder_args,agent,extra_instructions,setter,state,launch_id,attempted_at,parent_thread_id,manual,queue_stay,over_limit,take_lead,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'launching',?,?,?,1,?,?,?,?,?)")
+        .run(id, input.taskId, card.projectId, at, ...launchColumns(input.launch), input.setter, randomUUID(), at, input.parentThreadId, currentStay(db, input.taskId)?.stay ?? "", input.overLimit ? 1 : 0, input.takeLead ? 1 : 0, at, at);
     } catch (error) {
       if (/UNIQUE/.test(String(error))) throw new Error(`a start for ${card.key} is already in progress or unresolved`);
       throw error;

@@ -96,7 +96,7 @@ it("lists returning cards above the ready ones with why each is back, and marks 
   expect(within(card(returning, "EXA-9").closest<HTMLElement>("[data-row]")!).getByText("Next")).toBeTruthy();
   // A queued card that is back from a pause is listed once, and can still leave the queue.
   expect(order(menu, "Waiting")).toEqual([]);
-  fireEvent.click(within(returning).getByRole("button", { name: "Remove EXA-8 from the queue" }));
+  fireEvent.click(within(returning).getByRole("button", { name: "Take EXA-8 out of the queue" }));
   await waitFor(() => expect(state.calls).toEqual([["queueRemove", { taskId: "task8", actor: "owner" }]]));
 });
 it("marks the next card instead of saying that it waits for a free place", async () => {
@@ -134,13 +134,28 @@ it("sets each status apart under its title, with an icon and a color for a refus
   }
   expect(card(menu, "EXA-1").getAttribute("title")).toBe("EXA-1 · Card 1");
 });
+it("keeps the remove button's column in every row, centred and hidden, with no number column outside Ready to start", async () => {
+  state.returning = [{ taskId: "task8", key: "EXA-8", title: "Card 8", cause: "background_ended", at: "2026-01-02T03:04:05.000Z" }];
+  state.queues = [entry(1), { ...entry(8, 2), waiting: paused }, { ...entry(3), waiting: paused }];
+  render(<WorkWindow projectId="proj_example" />);
+  const menu = await open();
+  for (const [region, columns, titleColumn] of [["Ready to start", "grid-cols-[20px_minmax(0,1fr)_auto_20px]", "col-start-2"], ["Waiting", "grid-cols-[minmax(0,1fr)_auto_20px]", "col-start-1"], ["Returning", "grid-cols-[minmax(0,1fr)_auto_20px]", "col-start-1"]] as const) {
+    const row = within(menu).getByRole("region", { name: region }).querySelector<HTMLElement>("[data-row]")!;
+    expect(row.className).toContain(columns);
+    expect(row.querySelector("[data-card]")!.parentElement!.className.split(" ")).toContain(titleColumn);
+    const remove = within(row).getByRole("button", { name: /out of the queue/, hidden: true });
+    expect(remove.title).toBe("Take out of the queue. The card stays on the board.");
+    expect(remove.className.split(" ")).toEqual(expect.arrayContaining(["invisible", "group-hover/row:visible", "col-start-[-2]", "row-span-2", "self-center"]));
+    expect(remove.className.split(" ")).not.toContain("hidden");
+  }
+});
 it("moves to the adjacent member of its group using that card's underlying rank", async () => {
   state.queues = [entry(1, 1, null), { ...entry(2, 2, null), waiting: { reason: "auto_skipped", detail: "the card is paused" } }, entry(3, 3, null)];
   render(<WorkWindow projectId="proj_example" />);
   const menu = await open();
   fireEvent.keyDown(card(menu, "EXA-3"), { key: "ArrowUp", altKey: true });
   await waitFor(() => expect(state.calls).toContainEqual(["queueMove", { taskId: "task3", position: 1, actor: "owner" }]));
-  fireEvent.click(screen.getByRole("button", { name: "Remove EXA-2 from the queue" }));
+  fireEvent.click(screen.getByRole("button", { name: "Take EXA-2 out of the queue" }));
   await waitFor(() => expect(state.calls).toContainEqual(["queueRemove", { taskId: "task2", actor: "owner" }]));
 });
 const openQueue = async () => {
@@ -174,7 +189,7 @@ it("gives a waiting card no icon and no way to reorder it, and says which number
   for (const item of items) { expect(item.getAttribute("aria-keyshortcuts")).toBe("Delete"); fireEvent.keyDown(item, { key: "ArrowUp", altKey: true }); fireEvent.keyDown(item, { key: "ArrowDown", altKey: true }); }
   expect(state.calls).toHaveLength(0);
   fireEvent.keyDown(items[0]!, { key: "Delete" });
-  fireEvent.click(within(waiting).getByRole("button", { name: "Remove EXA-4 from the queue" }));
+  fireEvent.click(within(waiting).getByRole("button", { name: "Take EXA-4 out of the queue" }));
   await waitFor(() => expect(state.calls).toEqual([["queueRemove", { taskId: "task2", actor: "owner" }], ["queueRemove", { taskId: "task4", actor: "owner" }]]));
   fireEvent.click(items[2]!);
   expect(state.go).toHaveBeenCalledWith({ kind: "task", taskKey: "EXA-5" });

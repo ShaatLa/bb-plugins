@@ -4,7 +4,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { makeTask, rpcInput, taskTab } from "../../test-fixtures.js";
-import { storeDefaultThread } from "./thread-preference.js";
 import { PR_FOCUS_STALE_MS } from "./index.js";
 import { stubDetailWidth } from "./test-width.js";
 
@@ -51,7 +50,7 @@ const task = makeTask({
 });
 
 describe("existing thread dispatch", () => {
-  it("works without presets and dispatches the selected running thread", async () => {
+  it("dispatches the selected running thread from the Sessions add button", async () => {
     const slot = renderSlot(app.navPanels[0]!, { subPath: "task/TSK-5" }, {
       rpc: detailRpc({ listTaskThreads: () => ({ taskThreads: [] }), delegateToThread: () => ({ threadId: "thr_running" }) }),
       sdk: { threads: { list: async () => [{
@@ -63,16 +62,11 @@ describe("existing thread dispatch", () => {
         runtime: { displayStatus: "active" }, pinSortKey: null, queuedWork: "none",
       }] } },
     });
-    fireEvent.click((await slot.findAllByRole("button", { name: "Send to thread…" }))[0]!);
-    fireEvent.click(await slot.findByRole("checkbox", { name: "Use this thread by default" }));
+    fireEvent.click(await slot.findByRole("button", { name: "Send to another thread" }));
+    expect(slot.queryByRole("checkbox", { name: "Use this thread by default" })).toBeNull();
     fireEvent.click(await slot.findByRole("button", { name: /Current work/ }));
     await waitFor(() => expect(slot.rpcCalls).toContainEqual({ method: "delegateToThread", input: { taskId: TASK_ID, threadId: "thr_running" } }));
     await waitFor(() => expect(slot.queryByRole("dialog")).toBeNull());
-    const savedButtons = await slot.findAllByRole("button", { name: "Send task to Current work" });
-    expect(savedButtons).toHaveLength(1);
-    fireEvent.click(savedButtons[0]!);
-    await waitFor(() => expect(slot.rpcCalls.filter(({ method }) => method === "delegateToThread")).toHaveLength(2));
-    expect(slot.queryByRole("dialog")).toBeNull();
   });
 
   it("keeps the picker open and displays a failed send", async () => {
@@ -80,62 +74,37 @@ describe("existing thread dispatch", () => {
       rpc: detailRpc({ listTaskThreads: () => ({ taskThreads: [] }), delegateToThread: () => { throw new Error("Thread unavailable"); } }),
       sdk: { threads: { list: async () => [] } },
     });
-    fireEvent.click((await slot.findAllByRole("button", { name: "Send to thread…" }))[0]!);
-    fireEvent.click(await slot.findByRole("checkbox", { name: "Use this thread by default" }));
+    fireEvent.click(await slot.findByRole("button", { name: "Send to another thread" }));
     fireEvent.change(await slot.findByRole("textbox", { name: "Filter loaded threads or enter a thread ID" }), { target: { value: "thr_running" } });
     fireEvent.click(await slot.findByRole("button", { name: "Send to thr_running" }));
     expect((await slot.findByRole("alert")).textContent).toContain("Thread unavailable");
     expect(slot.queryByRole("dialog")).not.toBeNull();
-    fireEvent.click(slot.getByRole("button", { name: "Close" }));
-    expect(slot.queryByRole("button", { name: "Send task to Existing thread" })).toBeNull();
   });
 
-  it("scopes the default to the task project and restores it after reopening", async () => {
-    storeDefaultThread(PROJECT_ID, { id: "thr_saved", title: "Project worker" });
-    const other = renderSlot(app.navPanels[0]!, { subPath: "task/TSK-5" }, {
-      rpc: detailRpc({ listTaskThreads: () => ({ taskThreads: [] }), getTaskByKey: () => ({ task: { ...task, projectId: "01HZZZZZZZZZZZZZZZZZZZZZP2" } }) }),
-    });
-    await other.findAllByRole("button", { name: "Send to thread…" });
-    expect(other.queryByRole("button", { name: "Send task to Project worker" })).toBeNull();
-    other.lifecycle.unmount();
-    const reopened = renderSlot(app.navPanels[0]!, { subPath: "task/TSK-5" }, { rpc: detailRpc({ listTaskThreads: () => ({ taskThreads: [] }) }), sdk: { threads: { list: async () => [] } } });
-    expect(await reopened.findAllByRole("button", { name: "Send task to Project worker" })).toHaveLength(1);
-    fireEvent.click(reopened.getAllByRole("button", { name: "Choose another thread" })[0]!);
-    await reopened.findByRole("dialog");
-    fireEvent.click(reopened.getByRole("button", { name: "Clear default thread" }));
-    expect(reopened.getByRole("checkbox", { name: "Use this thread by default" }).getAttribute("aria-checked")).toBe("false");
-    fireEvent.click(reopened.getByRole("button", { name: "Close" }));
-    expect(reopened.getAllByRole("button", { name: "Send to thread…" })).toHaveLength(1);
-    expect(reopened.rpcCalls.filter(({ method }) => method === "delegateToThread")).toHaveLength(0);
-  });
 });
 
-it.each(["working", "idle", "failed"])("opens an attached %s thread and hides new-session dispatch until detachment", async (liveStatus) => {
-  storeDefaultThread(PROJECT_ID, { id: "thr_other", title: "Other default" });
+it.each(["working", "idle", "failed"])("opens an attached %s lead and offers no start until it is gone", async (liveStatus) => {
   let attached = true;
   const slot = renderSlot(app.navPanels[0]!, { subPath: "task/TSK-5" }, {
     rpc: detailRpc({
-      listPresets: () => ({ presets: [{ id: "01HZZZZZZZZZZZZZZZZZZZZZE1", name: "New worker", providerId: "claude-code", modelId: "claude-sonnet-5", reasoningLevel: "medium", serviceTier: null, permissionMode: "accept-edits", environmentKind: "new-worktree", baseBranch: "main", machineId: null, instructions: "", builtin: false, createdAt: "2026-07-15T00:00:00.000Z" }] }),
-      listTaskThreads: () => ({ taskThreads: attached ? [{ ...taskThreadRow(THREAD_ROW_ID, "thr_worker000", "Worker"), liveStatus }] : [] }),
+      listTaskThreads: () => ({ taskThreads: attached ? [{ ...taskThreadRow(THREAD_ROW_ID, "thr_worker000", "Worker"), liveStatus, role: "lead" }] : [], retiredLeads: [] }),
+      listTaskCardMeta: () => ({ metadata: [{ taskId: TASK_ID, attachmentCount: 0, taskThreads: [], threadHealth: { failed: [] } }] }),
+      getScheduledStart: () => ({ scheduledStart: null }),
     }),
   });
   const buttons = await slot.findAllByRole("button", { name: "Open thread Worker" });
   expect(buttons).toHaveLength(1);
-  expect(slot.queryByRole("button", { name: "New worker" })).toBeNull();
-  expect(slot.queryByRole("button", { name: "Choose dispatch preset" })).toBeNull();
+  expect(slot.queryByRole("region", { name: "Start" })).toBeNull();
   fireEvent.click(buttons[0]!);
   expect(slot.navigateCalls).toEqual([{ method: "toThread", threadId: "thr_worker000" }]);
-  expect(slot.rpcCalls.filter(({ method }) => method === "delegateToThread")).toHaveLength(0);
   attached = false;
   await slot.behavior.emitRealtime("threads:changed", { taskId: TASK_ID });
-  await slot.findAllByRole("button", { name: "Send task to Other default" });
+  await slot.findByRole("button", { name: "Start lead" });
   expect(slot.queryByRole("button", { name: "Open thread Worker" })).toBeNull();
-  expect(await slot.findAllByRole("button", { name: "New worker" })).toHaveLength(1);
-  expect(slot.getAllByRole("button", { name: "Choose dispatch preset" })).toHaveLength(1);
   attached = true;
   await slot.behavior.emitRealtime("threads:changed", { taskId: TASK_ID });
   await slot.findAllByRole("button", { name: "Open thread Worker" });
-  expect(slot.queryByRole("button", { name: "New worker" })).toBeNull();
+  await waitFor(() => expect(slot.queryByRole("region", { name: "Start" })).toBeNull());
 });
 
 function taskThreadRow(id: string, threadId: string, title: string) {
@@ -809,33 +778,6 @@ it.each(["central", "thread"])("groups status, linked sessions and dispatch in t
 });
 
 
-it("has one chooser button and no chevron without a linked or default thread, and no Assign thread button", async () => {
-  const slot = renderSlot(app.navPanels[0]!, { subPath: "task/TSK-5" }, {
-    rpc: detailRpc({ listTaskThreads: () => ({ taskThreads: [] }) }),
-    sdk: { threads: { list: async () => [] } },
-  });
-  const buttons = await slot.findAllByRole("button", { name: "Send to thread…" });
-  expect(buttons).toHaveLength(1);
-  expect(slot.queryByRole("button", { name: "Choose another thread" })).toBeNull();
-  expect(slot.queryByRole("button", { name: "Assign thread" })).toBeNull();
-  fireEvent.click(buttons[0]!);
-  await slot.findByRole("dialog", { name: "Send to a thread" });
-  expect(slot.getByRole("radio", { name: "Send the task" })).toHaveProperty("checked", true);
-});
-
-it("offers a chevron to another thread when a default is remembered, and opens the chooser from it only", async () => {
-  storeDefaultThread(PROJECT_ID, { id: "thr_saved", title: "Project worker" });
-  const slot = renderSlot(app.navPanels[0]!, { subPath: "task/TSK-5" }, {
-    rpc: detailRpc({ listTaskThreads: () => ({ taskThreads: [] }), delegateToThread: () => ({ threadId: "thr_saved" }) }),
-    sdk: { threads: { list: async () => [] } },
-  });
-  fireEvent.click((await slot.findAllByRole("button", { name: "Send task to Project worker" }))[0]!);
-  await waitFor(() => expect(slot.rpcCalls).toContainEqual({ method: "delegateToThread", input: { taskId: TASK_ID, threadId: "thr_saved" } }));
-  expect(slot.queryByRole("dialog")).toBeNull();
-  fireEvent.click(slot.getAllByRole("button", { name: "Choose another thread" })[0]!);
-  await slot.findByRole("dialog", { name: "Send to a thread" });
-});
-
 it("opens the chooser from the sessions block when a thread is linked", async () => {
   const slot = renderSlot(app.navPanels[0]!, { subPath: "task/TSK-5" }, { rpc: detailRpc(), sdk: { threads: { list: async () => [] } } });
   expect(await slot.findAllByRole("button", { name: "Open thread Worker" })).toHaveLength(1);
@@ -848,10 +790,9 @@ it("assigns responsibility from the chooser without sending a turn or changing t
     rpc: detailRpc({ listTaskThreads: () => ({ taskThreads: [] }), taskThreadsAttach: () => ({ threadId: "thr_manager" }) }),
     sdk: { threads: { list: async () => [] } },
   });
-  fireEvent.click((await slot.findAllByRole("button", { name: "Send to thread…" }))[0]!);
+  fireEvent.click(await slot.findByRole("button", { name: "Send to another thread" }));
   fireEvent.click(await slot.findByRole("radio", { name: "Only assign (no message)" }));
   await slot.findByRole("dialog", { name: "Assign a thread" });
-  expect(slot.queryByRole("checkbox", { name: "Use this thread by default" })).toBeNull();
   fireEvent.change(slot.getByRole("textbox", { name: "Filter loaded threads or enter a thread ID" }), { target: { value: "thr_manager" } });
   fireEvent.click(slot.getByRole("button", { name: "Assign to thr_manager" }));
   await waitFor(() => expect(slot.rpcCalls).toContainEqual({ method: "taskThreadsAttach", input: { taskId: TASK_ID, threadId: "thr_manager" } }));
@@ -871,7 +812,7 @@ it("offers no separate id button for a pasted id whose row is already listed", a
         runtime: { displayStatus: "active" }, pinSortKey: null, queuedWork: "none",
       }] } },
   });
-  fireEvent.click((await slot.findAllByRole("button", { name: "Send to thread…" }))[0]!);
+  fireEvent.click(await slot.findByRole("button", { name: "Send to another thread" }));
   fireEvent.change(await slot.findByRole("textbox", { name: "Filter loaded threads or enter a thread ID" }), { target: { value: "thr_example" } });
   expect(await slot.findByRole("button", { name: /Example worker/ })).toBeTruthy();
   expect(slot.queryByRole("button", { name: "Send to thr_example" })).toBeNull();
@@ -892,7 +833,7 @@ describe("the project's manager in the thread chooser", () => {
       rpc: detailRpc({ listTaskThreads: () => ({ taskThreads: [] }), getAttentionSettings: settings }),
       sdk: { threads: { list: async (input) => input?.threadIds ? all.filter(({ id }) => input.threadIds!.includes(id)) : loaded.map((id) => all.find((item) => item.id === id)!) } },
     });
-    fireEvent.click((await slot.findAllByRole("button", { name: "Send to thread…" }))[0]!);
+    fireEvent.click(await slot.findByRole("button", { name: "Send to another thread" }));
     const dialog = await slot.findByRole("dialog");
     await within(dialog).findByRole("button", { name: /Alpha worker/ });
     return { slot, dialog, names: () => within(dialog).getAllByRole("button").map((button) => button.textContent).filter((text) => /worker|coordinator/.test(text ?? "")) };

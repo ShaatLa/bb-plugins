@@ -17,7 +17,7 @@ export const SPAWN_GATE_PLUGIN_ID = "spawn-gate";
 const isSpawnGate = (caller: RoleCaller | undefined) => caller?.kind === "plugin" && caller.pluginId === SPAWN_GATE_PLUGIN_ID;
 
 /** The path of a role write, as the card history names it. */
-export type RolePath = "owner app" | "manager CLI" | "manager RPC" | "Spawn Gate RPC" | "self role tool" | "lead role tool" | "created-card claim" | "created-card attach" | "role restore" | "queue start";
+export type RolePath = "owner app" | "manager CLI" | "manager RPC" | "Spawn Gate RPC" | "self role tool" | "lead role tool" | "created-card claim" | "created-card attach" | "role restore" | "queue start" | "lead start";
 /** A lead handed over inside one write: the incumbent stays on the card as a former lead. */
 export type LeadTransfer = { taskId: string; taskKey: string; previousThreadId: string; successorThreadId: string };
 /** `host` is what the host said about the project's cards, read before the transaction; the slot check in the write uses it. */
@@ -26,6 +26,9 @@ export type RoleWriteContext = { store: TasksStore; path: RolePath; actor: strin
   admitted?: boolean };
 /** What one role write did: the lead it handed over, and whether it was admitted above the limit by the owner's confirmed exception. */
 export type RoleWrite = { transfer: LeadTransfer | null; exception: boolean };
+
+export const currentLeadOf = (db: Database, taskId: string): string | undefined =>
+  db.prepare<[string], { thread_id: string }>("SELECT thread_id FROM task_threads WHERE task_id=? AND role='lead' AND historical_lead=0").get(taskId)?.thread_id;
 
 type Row = { role: string | null; historical_lead: number };
 const rowOf = (db: Database, taskId: string, threadId: string) =>

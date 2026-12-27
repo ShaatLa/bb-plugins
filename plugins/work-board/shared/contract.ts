@@ -1103,10 +1103,13 @@ export const cardScheduledStartSchema = z.object({
 }).strict();
 const startLaunchInputSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("gate"), args: z.array(z.string()).max(64).optional() }).strict(),
-  z.object({ kind: z.literal("agent"), brief: z.string().max(20_000).optional(), ...startAgentSchema.shape }).strict(),
+  z.object({ kind: z.literal("agent"), brief: z.string().max(20_000).optional(), lead: z.literal(true).optional(), ...startAgentSchema.shape }).strict(),
 ]);
-/** A start now launches through Spawn Gate's builder or an agent, or, for the first card of an executor queue, sends the card to that session (`thread`, no arguments). */
-const startNowLaunchSchema = z.discriminatedUnion("kind", [startLaunchInputSchema.options[0], startLaunchInputSchema.options[1], z.object({ kind: z.literal("thread") }).strict()]);
+/**
+ * A start now launches through Spawn Gate's builder or an agent, or, for the first card of an executor queue, sends the card to that session (`thread`, no arguments).
+ * `lead` (or an agent with `lead: true`) fills the card's vacant lead slot with what the automatic queue would launch.
+ */
+const startNowLaunchSchema = z.discriminatedUnion("kind", [startLaunchInputSchema.options[0], startLaunchInputSchema.options[1], z.object({ kind: z.literal("thread") }).strict(), z.object({ kind: z.literal("lead") }).strict()]);
 /** A manual start of a queued card to its executor session: `sent`, a definite `failed`, or an `unknown` outcome that only a person resolves. */
 export const queueStartSchema = z.object({ id: z.string(), taskId: idSchema, threadId: z.string(), state: z.enum(["sending", "sent", "failed", "unknown"]), error: z.string().optional() }).strict();
 export type QueueStartInfo = z.infer<typeof queueStartSchema>;
@@ -1212,15 +1215,10 @@ export const tasksRpcContract = {
     input: z.object({ taskId: idSchema }).strict(),
     output: z.object({ scheduledStart: scheduledStartSchema.nullable() }).strict(),
   },
-  // What a start form needs: how the project's sessions launch (null when the policy could not be read) and the defaults.
+  // How the project's sessions launch (null when the policy could not be read).
   scheduleOptions: {
     input: z.object({ projectId: idSchema }).strict(),
-    output: z.object({ mode: z.enum(["spawn_gate", "preset"]).nullable(), error: z.string().optional(), defaultArgs: z.string() }).strict(),
-  },
-  // The dry run of a start form's Check button; a refusal is the answer, not a failure.
-  checkScheduledStart: {
-    input: z.object({ taskId: idSchema, launch: startLaunchInputSchema, actor: z.string().min(1) }).strict(),
-    output: z.object({ ok: z.boolean(), mode: z.enum(["spawn_gate", "preset"]).optional(), error: z.string().optional(), reasonCode: z.string().optional() }).strict(),
+    output: z.object({ mode: z.enum(["spawn_gate", "preset"]).nullable(), error: z.string().optional() }).strict(),
   },
   pauseTask: {
     /** At most one event: `untilMerged` is a PR URL, `untilDone` a task id. `keepEvent` carries the replaced pause's event over (Extend). */

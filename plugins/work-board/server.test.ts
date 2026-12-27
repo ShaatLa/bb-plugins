@@ -146,7 +146,7 @@ describe("Tasks plugin scaffold", () => {
     expect(schedules.map(job => job.name).sort()).toEqual(["active-card-auto-limit", "active-card-limits", "archive-finished-reviews", "attention-reconcile", "auto-archive-tasks", "capacity-waits", "git-pr-sync", "held-check-answers", "lead-idle", "manager-claim-notices", "manager-rotation", "pause-samples", "pause-signals", "plan-debt", "plan-iteration-notices", "plan-reduction-notices", "queue-scan", "scheduled-starts", "start-queue", "storage-maintenance", "working-not-started"]);
     // Recurring cards and timed card starts moved to bb automations: no schedule command is listed, and the removed RPC names stay only to answer with that.
     expect(cli!.commands.filter(cmd => /^schedule(?: |$)/.test(cmd.name))).toEqual([]);
-    expect(rpcMethods.filter(method => /schedule/i.test(method)).sort()).toEqual(["cancelScheduledStart", "changeScheduledStart", "checkScheduledStart", "getScheduledStart", "listScheduledStartLog", "resolveScheduledStart", "scheduleOptions", "scheduleStart"]);
+    expect(rpcMethods.filter(method => /schedule/i.test(method)).sort()).toEqual(["cancelScheduledStart", "changeScheduledStart", "getScheduledStart", "listScheduledStartLog", "resolveScheduledStart", "scheduleOptions", "scheduleStart"]);
     expect(harness.logEntries).toEqual([
       {
         level: "info",

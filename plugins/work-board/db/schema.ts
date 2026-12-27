@@ -439,6 +439,8 @@ export const MIGRATIONS: readonly Migration[] = [
   "UPDATE git_sync_projects SET payload=json_remove(payload, '$.titleDiscovery');",
   // A Start now the owner confirmed above a full active-card limit: Spawn Gate's reserve for exactly this launch admits it.
   "ALTER TABLE scheduled_starts ADD COLUMN over_limit INTEGER NOT NULL DEFAULT 0;",
+  // Start lead: the launched session takes the card's vacant lead slot, whenever it gets attached.
+  "ALTER TABLE scheduled_starts ADD COLUMN take_lead INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

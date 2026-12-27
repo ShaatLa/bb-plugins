@@ -9,6 +9,7 @@ import { errorMessage } from "../../shared/errors";
 import { isWaiting, readyPlace } from "../../shared/queue-place";
 import { useTasksQuery, useTasksRpc } from "../../shell/data";
 import { useTaskStatuses } from "../../shell/task-statuses";
+import { LEAVE_QUEUE_TIP, LeaveQueueIcon } from "../leave-queue-icon";
 import { useThreadName } from "../queue-chip";
 import { queueReason, ReasonIcon } from "../queue-reason";
 import { StatusIcon } from "../status-icon";
@@ -114,17 +115,21 @@ const keepInList: Modifier = ({ transform, draggingNodeRect, scrollableAncestorR
   return { ...transform, x: 0, y: Math.min(Math.max(transform.y, box.top - draggingNodeRect.top), box.bottom - draggingNodeRect.bottom) };
 };
 
+// The queue's rows keep a column for the remove button whether it shows or not, so hovering moves nothing. Only a ready row has a number.
+const READY_COLUMNS = "grid-cols-[20px_minmax(0,1fr)_auto_20px]";
+const PLAIN_COLUMNS = "grid-cols-[minmax(0,1fr)_auto_20px]";
+
 type Handle = { ref: (node: HTMLElement | null) => void; props: Record<string, unknown> };
 
 /** A ready row under @dnd-kit sortable: it follows the pointer and the other rows slide apart. */
 function SortableRow({ id, disabled, children }: { id: string; disabled: boolean; children: (handle: Handle) => ReactNode }) {
   const { attributes, listeners, isDragging, setActivatorNodeRef, setNodeRef, transform, transition } = useSortable({ id, disabled });
-  return <div ref={setNodeRef} data-row style={{ transform: CSS.Translate.toString(transform), transition }} data-dragging={isDragging || undefined} className={cn(ROW, isDragging && "z-20 rounded-md bg-popover shadow-md ring-1 ring-border")}>{children({ ref: setActivatorNodeRef, props: { ...attributes, ...listeners } })}</div>;
+  return <div ref={setNodeRef} data-row style={{ transform: CSS.Translate.toString(transform), transition }} data-dragging={isDragging || undefined} className={cn(ROW, READY_COLUMNS, isDragging && "z-20 rounded-md bg-popover shadow-md ring-1 ring-border")}>{children({ ref: setActivatorNodeRef, props: { ...attributes, ...listeners } })}</div>;
 }
 
 function RemoveButton({ cardKey, onClick }: { cardKey: string; onClick: () => void }) {
-  return <button type="button" tabIndex={-1} title="Remove from the queue" aria-label={`Remove ${cardKey} from the queue`} onClick={onClick}
-    className="hidden size-5 shrink-0 cursor-pointer place-items-center group-focus-within/row:grid group-hover/row:grid [@media(hover:none)]:grid"><Icon name="Trash2" className="size-3.5" /></button>;
+  return <button type="button" tabIndex={-1} title={LEAVE_QUEUE_TIP} aria-label={`Take ${cardKey} out of the queue`} onClick={onClick}
+    className="invisible col-start-[-2] row-span-2 row-start-1 grid size-5 cursor-pointer place-items-center self-center text-muted-foreground group-focus-within/row:visible group-hover/row:visible [@media(hover:none)]:visible"><LeaveQueueIcon /></button>;
 }
 
 const RETURN_TEXT = { pause_ended: "Pause ended at", resume_requested: "Resume requested at", background_ended: "Background run ended at", event: "The awaited event happened at" } as const;
@@ -168,7 +173,7 @@ export function QueueSections({ projectId, queue, startCap, onOpenCard }: { proj
             }}><Icon name="DragDropVertical" aria-hidden className="size-3.5" /></button> : null}
         </span>
       ) : null}
-      <CardTitle fastTrack={entry.fastTrack} cardKey={entry.key} title={entry.title} onOpen={() => onOpenCard(entry.key)} data-queue-card={entry.taskId}
+      <CardTitle className={isReady ? undefined : "col-start-1"} fastTrack={entry.fastTrack} cardKey={entry.key} title={entry.title} onOpen={() => onOpenCard(entry.key)} data-queue-card={entry.taskId}
         aria-keyshortcuts={`${handle ? "ArrowLeft " : ""}${isReady ? "Alt+ArrowUp Alt+ArrowDown Delete" : "Delete"}`}
         onKeyDown={(event) => {
           if (handle) step(event, "ArrowLeft", "[data-handle]");
@@ -179,9 +184,10 @@ export function QueueSections({ projectId, queue, startCap, onOpenCard }: { proj
           if (moves) { const other = neighbour(event); if (other) void move(entry.taskId, other.position, cardFocus); }
           else void remove(entry.taskId, { taskId: (rows[index + 1] ?? rows[index - 1])?.taskId ?? null, settled: (list) => !list.some((item) => item.taskId === entry.taskId) });
         }} />
-      <Status>{entry.urgent ? <Tag kind="Urgent" /> : null}{entry.next ? <Tag kind="Next" /> : null}<RemoveButton cardKey={entry.key} onClick={() => void remove(entry.taskId)} /></Status>
+      <Status className={isReady ? undefined : "col-start-2"}>{entry.urgent ? <Tag kind="Urgent" /> : null}{entry.next ? <Tag kind="Next" /> : null}</Status>
+      <RemoveButton cardKey={entry.key} onClick={() => void remove(entry.taskId)} />
       {entry.threadId || reason ? (
-        <div className={cn(LINE, tone)}>
+        <div className={cn(LINE, !isReady && "col-start-1", tone)}>
           {reason ? <ReasonIcon kind={reason.kind} /> : null}
           <div className="flex min-w-0 flex-wrap items-center gap-x-2.5">
             {entry.threadId ? <LeadName threadId={entry.threadId} working={working[entry.threadId]} /> : null}
@@ -197,10 +203,11 @@ export function QueueSections({ projectId, queue, startCap, onOpenCard }: { proj
     {returning.length ? (
       <Section title="Returning" count={returning.length}>
         {returning.map((card) => (
-          <div key={card.taskId} data-row className={ROW}>
-            <CardTitle fastTrack={card.fastTrack} cardKey={card.key} title={card.title} onOpen={() => onOpenCard(card.key)} />
-            <Status>{card.urgent ? <Tag kind="Urgent" /> : null}{card.next ? <Tag kind="Next" /> : null}{entries.some((entry) => entry.taskId === card.taskId) ? <RemoveButton cardKey={card.key} onClick={() => void remove(card.taskId)} /> : null}</Status>
-            <div className={LINE}>{RETURN_TEXT[card.cause]} {changeTime(card.at)}</div>
+          <div key={card.taskId} data-row className={cn(ROW, PLAIN_COLUMNS)}>
+            <CardTitle className="col-start-1" fastTrack={card.fastTrack} cardKey={card.key} title={card.title} onOpen={() => onOpenCard(card.key)} />
+            <Status className="col-start-2">{card.urgent ? <Tag kind="Urgent" /> : null}{card.next ? <Tag kind="Next" /> : null}</Status>
+            {entries.some((entry) => entry.taskId === card.taskId) ? <RemoveButton cardKey={card.key} onClick={() => void remove(card.taskId)} /> : null}
+            <div className={cn(LINE, "col-start-1")}>{RETURN_TEXT[card.cause]} {changeTime(card.at)}</div>
           </div>
         ))}
       </Section>
@@ -215,10 +222,10 @@ export function QueueSections({ projectId, queue, startCap, onOpenCard }: { proj
               <div>{ready.map((entry, index) => <SortableRow key={entry.taskId} id={entry.taskId} disabled={pending !== null}>{(handle) => renderRow(entry, index, ready, true, handle)}</SortableRow>)}</div>
             </SortableContext>
           </DndContext>
-        ) : ready.map((entry, index) => <div key={entry.taskId} data-row className={ROW}>{renderRow(entry, index, ready, true)}</div>)}
+        ) : ready.map((entry, index) => <div key={entry.taskId} data-row className={cn(ROW, READY_COLUMNS)}>{renderRow(entry, index, ready, true)}</div>)}
       </Section>
       <Section title="Waiting" count={waiting.length}>
-        {waiting.map((entry, index) => <div key={entry.taskId} data-row className={ROW}>{renderRow(entry, index, waiting, false)}</div>)}
+        {waiting.map((entry, index) => <div key={entry.taskId} data-row className={cn(ROW, PLAIN_COLUMNS)}>{renderRow(entry, index, waiting, false)}</div>)}
       </Section>
     </> : (
       <Section title="Queue" count={0}><Note>Queue is empty</Note></Section>

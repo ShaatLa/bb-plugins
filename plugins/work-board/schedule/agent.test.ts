@@ -42,10 +42,8 @@ describe("an agent start", () => {
     expect((await f.startNow({ ...f.viaAgent, reasoningLevel: "ultra" })).scheduledStart.agent?.reasoningLevel).toBe("ultra");
   });
 
-  it("answers a check with the reason code, and refuses an agent in a Script-mode project", async () => {
+  it("refuses an agent in a Script-mode project", async () => {
     const f = ownSpawn();
-    expect(await f.call("checkScheduledStart", { taskId: f.task.id, launch: f.viaAgent, actor: "owner" })).toMatchObject({ ok: true, mode: "preset" });
-    expect(await f.call("checkScheduledStart", { taskId: f.task.id, launch: { ...f.viaAgent, model: "custom-model" }, actor: "owner" })).toMatchObject({ ok: false, reasonCode: "model_unknown" });
     f.world.installed = true;
     await expect(f.startNow(f.viaAgent)).rejects.toThrow(/Spawn Gate launches this project's sessions/);
   });

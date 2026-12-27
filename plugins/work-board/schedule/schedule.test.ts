@@ -311,13 +311,9 @@ describe("recording and reading", () => {
     expect((await f.call("getScheduledStart", { taskId: f.task.id })).scheduledStart).toMatchObject({ state: "unknown" });
   });
 
-  it("answers a check with the builder's refusal inline, and reports the policy-read error in the options", async () => {
+  it("says how the project launches, and reports the policy-read error", async () => {
     const f = fixture();
-    f.world.start = async () => { throw rpcError("handler_error", 'builder.py exited 1: {"reasonCode":"no_scope"}'); };
-    expect(await f.call("checkScheduledStart", { taskId: f.task.id, launch: f.gate, actor: "owner" })).toMatchObject({ ok: false, reasonCode: "no_scope" });
-    f.world.start = undefined;
-    expect(await f.call("checkScheduledStart", { taskId: f.task.id, launch: f.gate, actor: "owner" })).toMatchObject({ ok: true, mode: "spawn_gate" });
-    expect(await f.call("scheduleOptions", { projectId: f.tracker.id })).toMatchObject({ mode: "spawn_gate", defaultArgs: "--card {key} --role impl" });
+    expect(await f.call("scheduleOptions", { projectId: f.tracker.id })).toEqual({ mode: "spawn_gate" });
     f.world.configFail = true;
     expect(await f.call("scheduleOptions", { projectId: f.tracker.id })).toMatchObject({ mode: null, error: expect.stringContaining("could not read") });
   });

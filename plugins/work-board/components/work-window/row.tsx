@@ -6,9 +6,9 @@ import { cn } from "@/lib/utils";
 export const ROW = "group/row relative grid min-h-7 grid-cols-[20px_minmax(0,1fr)_auto] items-center gap-x-2 px-3 py-1 hover:bg-state-hover focus-within:bg-state-hover";
 export const LINE = "col-span-2 col-start-2 flex min-w-0 items-start gap-1.5 text-[11px] leading-4 text-muted-foreground";
 
-export function CardTitle({ cardKey, title, tip, onOpen, fastTrack, ...rest }: { cardKey: string; title?: string | undefined; tip?: string | undefined; onOpen: () => void; fastTrack?: boolean | undefined } & Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, "title">) {
+export function CardTitle({ cardKey, title, tip, onOpen, fastTrack, className, ...rest }: { cardKey: string; title?: string | undefined; tip?: string | undefined; onOpen: () => void; fastTrack?: boolean | undefined } & Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, "title">) {
   return (
-    <div className="relative col-start-2 flex min-w-0 items-center gap-1">
+    <div className={cn("relative col-start-2 flex min-w-0 items-center gap-1", className)}>
       <button type="button" data-card {...rest} title={[title ? `${cardKey} · ${title}` : cardKey, tip].filter(Boolean).join("\n")} onClick={onOpen}
         className="absolute inset-0 w-full cursor-pointer rounded-sm text-left focus-visible:outline focus-visible:-outline-offset-1 focus-visible:outline-ring">
         <span className="sr-only">{cardKey}{title ? ` ${title}` : ""}</span>
@@ -26,8 +26,8 @@ export function Tag({ kind }: { kind: keyof typeof TAGS }) {
 }
 
 /** The right side of a row. */
-export function Status({ children }: { children?: ReactNode }) {
-  return <span className="col-start-3 flex items-center gap-1.5 whitespace-nowrap text-muted-foreground">{children}</span>;
+export function Status({ children, className }: { children?: ReactNode; className?: string | undefined }) {
+  return <span className={cn("col-start-3 flex items-center gap-1.5 whitespace-nowrap text-muted-foreground", className)}>{children}</span>;
 }
 
 /** A section with a header that stays on top while its rows scroll under it. */

@@ -12,7 +12,8 @@ import { recordThreadLink } from "../lifecycle/thread-links";
 import { DEFAULT_TASK_STATUSES, statusLabel } from "../shared/statuses.js";
 import { effectiveInProgressStatus, getWorkflowPolicy, startsFromStatus } from "../shared/workflow-policy";
 import type { BbPluginApi, ExperimentalPluginRpcHandlerContext } from "@get-bb/plugin-sdk";
-import { applyRoleOnAttach, checkRoleOnAttach, correctRoleWrite, type LeadTransfer, type RolePath, writeAgentRole } from "../session-roles/service";
+import { applyRoleOnAttach, checkRoleOnAttach, correctRoleWrite, currentLeadOf, SPAWN_GATE_PLUGIN_ID, type LeadTransfer, type RolePath, writeAgentRole } from "../session-roles/service";
+import { takesLeadSlot } from "../schedule/store";
 import { noticeFormerLead } from "../session-roles/notice";
 import { applyLeadStart } from "../session-roles/lead-start";
 import { activeTriage } from "../triage/store";
@@ -366,6 +367,20 @@ export function publishThreadsChanged(bb: BbPluginApi, taskId: string): void {
 type SdkThread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>>;
 
 /**
+ * The launched session of a Start lead takes the card's lead slot only while it is empty, so nobody is demoted; false when another session holds it.
+ * The start took the card's place under the limit when it was claimed, so the limit is not asked again. Call it inside the transaction that links the session.
+ */
+export function takeVacantLead(db: ReturnType<BbPluginApi["storage"]["database"]>, store: TasksApiStore["tasks"], task: Pick<Task, "id" | "key">, threadId: string): boolean {
+  const lead = currentLeadOf(db, task.id);
+  if (lead !== undefined) return lead === threadId;
+  const own = db.prepare<[string, string], { role: string | null }>("SELECT role FROM task_threads WHERE task_id=? AND thread_id=?").get(task.id, threadId)?.role ?? null;
+  const context = { store, actor: "Work Board", path: "lead start" as const, admitted: true };
+  if (own === null) applyRoleOnAttach(db, task, threadId, LEAD_ROLE, context);
+  else writeAgentRole(db, task, threadId, own, LEAD_ROLE, context);
+  return true;
+}
+
+/**
  * The write of an attach that may ask for a role, inside the caller's transaction (a refusal throws before anything is written): the role checks, the slot check, the link
  * (an existing link, a title-discovered one included, is reused and promoted to a manual link) and the role. Used by the attach RPC and by Spawn Gate's settlement of an attempt.
  */
@@ -382,6 +397,11 @@ export function writeAttach(bb: BbPluginApi, store: TasksApiStore, input: { task
       "SELECT id FROM scheduled_starts WHERE task_id=? AND origin='auto_unassigned' AND thread_id=? AND auto_attach_blocked IS NOT NULL LIMIT 1",
     ).get(task.id, thread.id);
     if (unsafeChild) throw new Error("This session was blocked from attaching as lead by an automatic launch refusal and cannot be attached via taskThreadsAttach.");
+  }
+  // A session started for the vacant lead slot never replaces a lead who took it meanwhile.
+  if (role === LEAD_ROLE && input.caller?.kind === "plugin" && input.caller.pluginId === SPAWN_GATE_PLUGIN_ID && takesLeadSlot(db, task.id, thread.id)) {
+    const lead = currentLeadOf(db, task.id);
+    if (lead && lead !== thread.id) throw new Error(`${task.key} already has a current lead (${lead}), so the session started for its vacant lead slot does not replace it`);
   }
   const existing = Boolean(store.tasks.getTaskThreadByThreadId(task.id, thread.id));
   const title = truncateToWidth(thread.title ?? thread.titleFallback ?? delegatedThreadTitle(task), MAX_DELEGATED_THREAD_TITLE_WIDTH);
@@ -453,6 +473,8 @@ export async function dispatchToTarget(
     /** Read inside the transaction that links the new session: false leaves the card alone (no link, no move), because the spawn belongs to a stay the card has left. */
     mayAttach?: (() => boolean) | undefined;
     onStale?: (() => string) | undefined;
+    /** Start lead: the new session takes the card's vacant lead slot. */
+    takeLead?: boolean | undefined;
   },
   target: DispatchTarget,
 ): Promise<{ threadId: string }> {
@@ -538,19 +560,23 @@ export async function dispatchToTarget(
       createdForTask: true,
     });
 
+    // As at a queue start: a lead's start decides where a Backlog or triaged card goes, so the dispatch move below does not.
+    const fromBacklog = store.tasks.getTask(task.id)?.status === BACKLOG_STATUS;
+    const leadStarted = input.takeLead === true && takeVacantLead(bb.storage.database(), store.tasks, task, thread.id);
+    const leadPlaced = leadStarted && (fromBacklog || Boolean(activeTriage(bb.storage.database(), task.id)));
     // The spawn above took time: the card and the project are read again here, so a card canceled meanwhile stays canceled.
     const current = store.tasks.getTask(task.id) ?? task;
     // The card may have changed projects meanwhile; its own project decides the target status.
     const freshProject = store.tasks.getProject(current.projectId) ?? project;
     const inProgress = effectiveInProgressStatus(freshProject);
-    const dodRefusal = inProgress && startsFromStatus(freshProject, current.status) ? store.tasks.dodGate(current, inProgress) : null;
+    const dodRefusal = !leadPlaced && inProgress && startsFromStatus(freshProject, current.status) ? store.tasks.dodGate(current, inProgress) : null;
     if (dodRefusal) {
       skippedDod = dodRefusal;
       skippedMove = true;
       store.tasks.createComment({ taskId: task.id, kind: "system", authorName: "Work Board", body: `Automatic status move skipped: ${dodRefusal}` });
     }
-    else if (startsFromStatus(freshProject, current.status) && inProgress && store.tasks.planGate(current, inProgress)) skippedMove = true;
-    else if (startsFromStatus(freshProject, current.status) && inProgress) {
+    else if (!leadPlaced && startsFromStatus(freshProject, current.status) && inProgress && store.tasks.planGate(current, inProgress)) skippedMove = true;
+    else if (!leadPlaced && startsFromStatus(freshProject, current.status) && inProgress) {
       store.tasks.updateTask(task.id, { status: inProgress, statusLog: { by: "Work Board", cause: `dispatched to ${target.name}` } });
     }
 
@@ -777,7 +803,7 @@ export async function recordExistingDispatch(
 type Context = Pick<ExperimentalPluginRpcHandlerContext, "experimental_caller"> & { path?: "manager CLI" };
 
 /** Read inside the attach transaction, after the host read: false leaves the card alone and only `onStale` runs (in that same transaction). */
-export interface AttachGuard { mayAttach(): boolean; onStale(): void }
+export interface AttachGuard { mayAttach(): boolean; onStale(): void; /** Runs in that transaction once the session is linked. */ attached?(): void }
 
 /**
  * The one path of `taskThreadsAttach`. A caller that attaches a session on behalf of a claimed start passes a guard: the thread read
@@ -808,6 +834,7 @@ export async function attachThread(
   store.transaction(() => {
     if (guard && !guard.mayAttach()) { stale = true; guard.onStale(); return; }
     ({ transfer, existing } = writeAttach(bb, store, { task, thread, role: input.role, authorization: input.authorization, caller: context?.experimental_caller, path: context?.path, host }));
+    guard?.attached?.();
   });
   if (stale) {
     publishCommentsChanged(bb, task.id);

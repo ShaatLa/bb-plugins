@@ -18,11 +18,9 @@ Settings → Work Board → General exposes the shared `defaultScreen`: `last-pr
 
 On the Tasks page the project (and task) header's `Board | List` toggle switches the main area between the full-width board (the default) and the list.
 
-## Default existing thread
+## Sending a card to a session from the app
 
-The task detail's existing-thread control appears above the preset. In its picker, `Use this thread by default` remembers the selected thread for that tracker project on this device after a successful send. The main button then sends directly to that thread; its arrow opens the thread picker immediately, with `Clear default thread` inside that picker. Defaults are UI preferences and do not alter CLI dispatch: the CLI still requires exactly one explicit `--thread` or `--preset`.
-
-When a task already has an attached thread, the primary existing-thread button becomes `Go to thread` and opens the first thread from the task’s live-first thread list without dispatching again. The arrow still opens the thread picker.
+**+** in the card's Sessions section opens the thread picker: **Send the task** or **Only assign (no message)**. A card with no lead has a **Start** section instead: **Start lead** launches a lead session, and **Add to queue** queues the card, also to an open session. The CLI is unaffected: it takes exactly one explicit `--thread` or `--preset`.
 
 ## Worker assignment recovery (0.7.2)
 
