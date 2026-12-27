@@ -326,7 +326,9 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
     "delivery.page": async i => {
       const o=await options(), current=read.rangeBounds(i.range,o.now);
       const report=await economics(db,sdk,{projectId:i.projectId,from:new Date(current.from).toISOString(),to:new Date(current.to).toISOString()},{...o,recordedFrom:read.recordedFrom(db,o.now)},read.shiftWindow(current,i.range,1));
-      return {...report,timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone};
+      // The page lists nothing of the previous period: its rows stay here, the number of PRs goes instead.
+      const {cards:_cards,prs,...previous}=report.previous;
+      return {...report,previous:{...previous,prCount:prs.length},timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone};
     },
     "delivery.trend": async i => { const o=await options(); return trend(db,sdk,i,{...o,recordedFrom:read.recordedFrom(db,o.now)}); },
     watchlist: async () => {

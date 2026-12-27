@@ -2,6 +2,8 @@ import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { describe, expect, it, vi } from 'vitest';
 import { registerRpc } from './rpc.js';
 import { registerCli } from './cli.js';
+import { economics } from './delivery.js';
+import { recordedFrom } from './store/read.js';
 import { MIGRATIONS } from './store/schema.js';
 import { createStore } from './store/write.js';
 import type { z } from 'zod';
@@ -1024,5 +1026,43 @@ describe('batched reads over RPC', () => {
         await expect(harness.behavior.callRpc('costs.sum',{ spans,includeDescendants })).resolves.toMatchObject({ threadCount,cost:{ tokens:{ freshIn } } });
       }
     } finally { await harness.lifecycle.dispose(); }
+  });
+});
+
+describe('delivery.page', () => {
+  const D=86_400_000, now=Date.parse('2026-12-24T12:30:00Z'), iso=(n:number)=>new Date(n).toISOString();
+  const bytes=(v:unknown)=>Buffer.byteLength(JSON.stringify(v));
+  type Report=Awaited<ReturnType<typeof economics>>;
+  /** One closed task with one merged PR for each age in days; usage is recorded from `recorded` days ago. */
+  async function read(ages:number[],recorded=40) {
+    const cards=ages.map((age,i)=>{const at=now-age*D;return {key:`EXA-${i+1}`,title:'Example',type:'task',closedAt:iso(at),outcome:'done',statuses:[{status:'planning',from:iso(at-3_600_000),to:iso(at)},{status:'done',from:iso(at),to:null}],sessions:[],reviews:[],prs:[{repository:'owner/repo',number:i+1,url:`https://example.com/${i+1}`,role:'delivers',state:'merged',mergedAt:iso(at-1000)}],gaps:[]};});
+    const sdk={plugins:{list:async()=>({plugins:[{id:'work-board',enabled:true,version:'0.257.0'}]}),callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[{id:'tracker',linkedBbProjectId:'proj_example'}]}:{cards,nextCursor:null}},threads:{list:async()=>[]}};
+    const { bb,harness }=createFakePluginHost({ pluginId:'tokenomos',sdk:sdk as never });
+    const db=bb.storage.database(); bb.storage.migrate(db,MIGRATIONS);
+    registerRpc(bb,db,bb.settings.define({ rawRetentionDays:{ type:'number',default:30,label:'Raw' }, referenceModel:{ type:'string',default:'claude-sonnet-5-5',label:'Reference' }, includeOutsideBb:{ type:'boolean',default:false,label:'Outside' }, priceOverrides:{ type:'string',default:'{}',label:'Overrides' } }));
+    db.prepare('INSERT INTO usage_hourly(hour) VALUES (?)').run(now-recorded*D);
+    const clock=vi.spyOn(Date,'now').mockReturnValue(now);
+    try {
+      const page=await harness.behavior.callRpc('delivery.page',{projectId:'tracker',range:'week'}) as Omit<Report,'previous'>&{previous:Omit<Report['previous'],'cards'|'prs'>&{prCount:number};timeZone:string};
+      const full=await economics(db,sdk as never,{projectId:'tracker',from:page.current.from,to:page.current.to},{now,rawRetentionDays:30,overrides:{},priceOverridesError:null,recordedFrom:recordedFrom(db,now)},{from:Date.parse(page.previous.from),to:Date.parse(page.previous.to)});
+      const published=await harness.behavior.callRpc('delivery.economics.v1',{projectId:'tracker',from:page.previous.from,to:page.previous.to}) as Report;
+      return { page,full:{...full,timeZone:page.timeZone},published };
+    } finally { clock.mockRestore(); await harness.lifecycle.dispose(); }
+  }
+  it.each([
+    ['both periods filled',[1,2,8,9],40,{current:2,previous:2}],
+    ['PRs merged only in the previous period',[8,9],40,{current:0,previous:2}],
+    ['an unavailable comparison',[1],1,{current:1,previous:0}],
+  ])('sends the previous period without its rows: %s', async (_name,ages,recorded,count) => {
+    const { page,full,published }=await read(ages,recorded);
+    const { cards,prs,...aggregates }=full.previous;
+    expect([full.current.prs.length,prs.length,cards.length]).toEqual([count.current,count.previous,count.previous]);
+    expect(page).toEqual({...full,previous:{...aggregates,prCount:count.previous}});
+    expect(bytes(full)-bytes(page)).toBe(bytes(cards)+bytes(prs)+'"cards":,"prs":,'.length-`"prCount":${prs.length},`.length);
+    expect(page.previous.available).toBe(recorded===40);
+    if(!page.previous.available) expect(page.previous.doneCards).toBeNull();
+    // The public report keeps every row of the same window.
+    expect(published.current.prs).toHaveLength(count.previous);
+    expect(published.current.cards).toHaveLength(count.previous);
   });
 });

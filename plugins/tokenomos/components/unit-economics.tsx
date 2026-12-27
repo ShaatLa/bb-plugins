@@ -103,7 +103,7 @@ function Models({rows,roleName,mark,fmt}:{rows:ModelRows;roleName:(id:string)=>s
 const duration=(n:number|null,t:ReturnType<typeof useT>)=>n===null?'—':n===0?'0':fmtSpan(n,t);
 
 /** Where the cycle of a closed task went, as the average share of each part. */
-function CardTime({current,previous,range,mark}:{current:Period;previous:Period;range:Range;mark:Mark}) {
+function CardTime({current,previous,range,mark}:{current:Period;previous:Pick<Period,'cardTime'>;range:Range;mark:Mark}) {
  const t=useT(), w=UNIT_WORDS[t.lang];
  const {shares,coverage}=current.cardTime, before=previous.cardTime.shares;
  return <Card><Hint text={w.cardTimeHint}><h2 tabIndex={0} className={HEADING}>{w.cardTime}</h2></Hint>
@@ -185,16 +185,16 @@ function Report({project,range}:{project:string;range:Range}) {
 
  type Stat=typeof c.medianDirectUsd;
  const value=(s:Stat,kind:'money'|'time')=>s.samples<5?'—':fmt(s.value,kind,s.partial,s.estimated);
- const cur=asTrendPeriod(c), prev=asTrendPeriod(p);
- const metrics=METRICS.filter(m=>m.id!=='pr'||c.prs.length>0||p.prs.length>0);
+ const cur=asTrendPeriod(c);
+ const metrics=METRICS.filter(m=>m.id!=='pr'||c.prs.length>0||p.prCount>0);
  const hints:Record<Metric['id'],string>={full:w.fullHint,direct:w.directHint,cycle:`${w.cycleHint} ${w.work}: ${value(c.medianWorkMs,'time')}`,quality:w.qualityHint,closed:w.closedHint,pr:w.prHint};
 
  const rows=c.cards.filter(x=>x.type==='task'&&x.outcome==='done'&&x.closedAt!==null&&x.closedAt>=c.from&&x.closedAt<c.to).sort((a,b)=>(sort==='cost'?(b.directCost.usd??-1)-(a.directCost.usd??-1):(b.cycleMs??-1)-(a.cycleMs??-1)));
  const roles=[...c.roles].sort((a,b)=>(b.total.usd??-1)-(a.total.usd??-1));
  const pieces=c.spendGroups.map((x,i)=>({...x,name:roleName(x.role),color:x.role==='unknown'?'var(--border)':x.role==='coordination'?'light-dark(#0891b2, #22d3ee)':seriesColor(i+1)}));
 
- const canceled=(x:typeof c)=>x.losses&&{cost:x.losses.canceled.cost,count:x.losses.canceled.cards};
- const failed=(x:typeof c)=>x.losses?.failed&&{cost:x.losses.failed.cost,count:x.losses.failed.sessions};
+ const canceled=(x:Pick<Period,'losses'>)=>x.losses&&{cost:x.losses.canceled.cost,count:x.losses.canceled.cards};
+ const failed=(x:Pick<Period,'losses'>)=>x.losses?.failed&&{cost:x.losses.failed.cost,count:x.losses.failed.sessions};
 
  const cell=CELL, th=TH;
  const wait=(r:Period['cards'][number],n:number|undefined)=>mark(duration(n??null,t),!!r.timeSplit?.coverage.partial);
@@ -202,7 +202,7 @@ function Report({project,range}:{project:string;range:Range}) {
  {(c.projectSpend?.partial)&&<Muted>{w.partial}</Muted>}{c.projectSpend?.estimated&&<Muted>{w.estimated}</Muted>}
  {/* The key closes an open window when the project or the range changes. */}
  <div key={`${project}:${range}`} className={TILES}>
- {metrics.map(m=><Tile key={m.id} metric={m} label={w[m.id]} hint={hints[m.id]} project={project} range={range} timeZone={timeZone} current={cur} previous={prev}/>)}
+ {metrics.map(m=><Tile key={m.id} metric={m} label={w[m.id]} hint={hints[m.id]} project={project} range={range} timeZone={timeZone} current={cur} previous={p}/>)}
  </div>
  <CardTime current={c} previous={p} range={range} mark={mark}/>
  <Card><h2 className={TITLE}>{w.spend}: {fmt(c.projectSpend?.usd??null,'money',c.projectSpend?.partial,c.projectSpend?.estimated,true)}</h2><div className={BAR}>{pieces.map(x=><div key={x.role} style={{flex:Math.max(0,x.total.usd??0),background:x.color}} title={x.name}/>)}</div><div className={SPEND_LEGEND}>{pieces.map(x=><div key={x.role} className="flex justify-between gap-3 text-sm"><span className="flex items-center gap-2"><span aria-hidden className="inline-block size-2.5 rounded-sm" style={{background:x.color}} />{x.role==='coordination'?<Hint text={w.coordHint}><span tabIndex={0} className="border-b border-dotted">{x.name}</span></Hint>:x.name}</span><span>{fmt(x.total.usd,'money',x.total.partial,x.total.estimated,true)} · {mark(fmt(x.share.value,'percent'),x.share.partial)}</span></div>)}</div><div className={FOOT}><Hint text={w.reworkHint}><span tabIndex={0} className="border-b border-dotted">{w.rework}</span></Hint>: {fmt(c.quality.rework?.usd??null,'money',c.quality.rework?.partial,c.quality.rework?.estimated,true)} · {mark(fmt(c.reworkShare.value,'percent'),c.reworkShare.partial)}; {w.previous}: {p.codeRejections?<>{fmt(p.quality.rework?.usd??null,'money',p.quality.rework?.partial,p.quality.rework?.estimated,true)} · {mark(fmt(p.reworkShare.value,'percent'),p.reworkShare.partial)}</>:w.noData}</div></Card>

@@ -394,8 +394,22 @@ export async function trend(db:Database,sdk:PluginBbSdk,input:{projectId:string;
   if(!windows.length) return {periods:[]};
   const {p,bbProjectId,cards,managers}=await history(sdk,{projectId:input.projectId,from:input.to,to:input.to},to);
   const data=await loadData(db,cards,managers,bbProjectId,windows.at(-1)!.from,windows[0]!.to,o);
+  // One walk hands each window the units that touch it. A card's whole-life cost still reads the full index by session.
+  const byWindow=windows.map(():Unit[]=>[]); let unitNo=0;
+  for(const u of data.usage.units) {
+    if(++unitNo%2000===0) await yieldLoop();
+    // The windows never overlap and go back in time: halving finds how many of them end after the unit starts.
+    let ends=0, past=windows.length;
+    while(ends<past) { const mid=(ends+past)>>1; if(windows[mid]!.to>u.from) ends=mid+1; else past=mid; }
+    // The oldest of those is the only one a point can be in. A billed hour goes on to newer windows while it outlasts one.
+    for(let i=ends-1;i>=0;i--) {
+      const w=windows[i]!;
+      if(u.hourly?overlap(u.from,u.to,w.from,w.to)>0:u.from>=w.from) byWindow[i]!.push(u);
+      if(!u.hourly||w.to>=u.to) break;
+    }
+  }
   const periods=[];
-  for(const past of windows) { const full=await period(cards,managers,p,past.from,past.to,o,data,null,new Map()); periods.push(trendPeriodSchema.parse({...full,prCount:full.prs.length})); }
+  for(const [i,past] of windows.entries()) { const full=await period(cards,managers,p,past.from,past.to,o,{...data,usage:{...data.usage,units:byWindow[i]!}},null,new Map()); periods.push(trendPeriodSchema.parse({...full,prCount:full.prs.length})); }
   return {periods};
 }
 
@@ -419,7 +433,7 @@ export async function exportDelivery(db:Database,sdk:PluginBbSdk,input:z.infer<t
     row.spans.push(...spans); sessionRows.set(key,row);
   }
   const sessions=[...sessionRows.values()];
-  const prs=report.prs.map(({url:_url,cards:_cards,...row}):ExportPr=>({...row,cardKeys:capture.relevant.filter(({c})=>c.prs.some(pr=>pr.role==='delivers'&&pr.repository===row.repository&&pr.number===row.number&&pr.mergedAt!==null&&ms(pr.mergedAt)>=from&&ms(pr.mergedAt)<to)).map(({c})=>c.key)}));
+  const prs=report.prs.map(({url:_url,cards:linked,...row}):ExportPr=>({...row,cardKeys:linked.map(c=>c.key)}));
   const spend=data.usage.units.flatMap((u):ExportSpend[]=>{
     const a=u.hourly?Math.max(u.from,from):u.from,b=u.hourly?Math.min(u.to,to):u.to;
     if(u.hourly?a>=b:a<from||a>=to) return [];

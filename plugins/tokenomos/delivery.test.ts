@@ -7,6 +7,7 @@ import { MIGRATIONS } from './store/schema.js';
 import { economics, exportDelivery, trend } from './delivery.js';
 import { registerRpc } from './rpc.js';
 import { registerCli } from './cli.js';
+import { historySchema, trendPeriodSchema } from './delivery-contract.js';
 import { deliveryBrief } from './brief.js';
 
 const D=86_400_000, now=Date.parse('2026-12-24T00:00:00Z'), iso=(n:number)=>new Date(n).toISOString();
@@ -934,4 +935,81 @@ it.each([
     expect(exported.manifest.cardTime).toEqual(page.current.cardTime);
     expect(cli.medianWorkMs).toEqual(page.current.medianWorkMs);
   }finally{clock.mockRestore();await fake.harness.lifecycle.dispose();}
+});
+
+it('sums each past window of the trend from its own units, over gaps, a clock change and a billed hour on the edge',async()=>{
+  const zone=process.env.TZ; process.env.TZ='Europe/Nicosia';
+  const db=new Database(':memory:'); try {
+    for(const sql of MIGRATIONS) db.exec(sql);
+    db.prepare('INSERT INTO cursor(name,value) VALUES (?,?)').run('backfill-progress',JSON.stringify({processedThreads:1,totalThreads:1,done:true,startedAt:now}));
+    // 2 April 2026, 12:30: the clock moved forward on 29 March, inside the six past days.
+    const moment=+new Date(2026,3,2,12,30), local=(day:number,hour:number,minute=0)=>+new Date(2026,2,day,hour,minute);
+    const raw=db.prepare("INSERT INTO usage_raw(key,ts,thread_id,project_id,provider,model,fresh_in) VALUES (?,?,?,'proj_example','claude-code','claude-sonnet-5-5',?)");
+    const hourly=db.prepare("INSERT INTO usage_hourly(hour,provider,model,project_id,thread_id,calls,fresh_in) VALUES (?,'claude-code','claude-sonnet-5-5','proj_example',?,1,?)");
+    // 31 March first, as the trend returns them. Raw usage is kept from 29 March 13:00, what is older is billed by the hour.
+    const days=[31,30,29,28,27,26];
+    const cards=days.map((day,i)=>{const thread=`thr_${day}`, close=local(day,10);
+      hourly.run(local(20,9),thread,1_000_000);
+      if(day>29) { raw.run(thread,local(day,9),thread,(i+1)*1_000_000); raw.run(`in${day}`,local(day,12,15),'',1_000_000); raw.run(`out${day}`,local(day,12,45),'',8_000_000); }
+      else { hourly.run(local(day,9),thread,(i+1)*1_000_000); hourly.run(local(day,12),'',1_000_000); hourly.run(local(day,20),'',8_000_000); }
+      return {...c,key:`EXA-${i+1}`,closedAt:iso(close),statuses:[{status:'planning',from:iso(local(20,8)),to:iso(close)},{status:'done',from:iso(close),to:null}],sessions:[{threadId:thread,role:'executor',spans:[{from:iso(local(20,8)),to:iso(close)}]}],prs:[],reviews:[]};
+    });
+    const source=sdk({callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[project]}:{cards,nextCursor:null}});
+    const options={...settings,now:moment,rawRetentionDays:4};
+    const {periods}=await trend(db,source,{projectId:'tracker',range:'day',to:iso(moment)},options);
+    expect(periods.map(p=>[p.from,p.to])).toEqual(days.map(day=>[iso(local(day,0)),iso(local(day,12,30))]));
+    expect(Date.parse(periods[2]!.to)-Date.parse(periods[2]!.from)).toBe(11.5*3_600_000);
+    // $2 a million tokens. The project: the task's day plus the coordination before 12:30, half of an hour billed across it.
+    expect(periods.map(p=>p.fullCostPerDoneCardUsd)).toEqual(days.map((day,i)=>2*(i+1)+(day>29?2:1)));
+    // The task: its whole life, the hour of 20 March included.
+    expect(periods.map(p=>p.medianDirectUsd.value)).toEqual(days.map((_,i)=>2*(i+2)));
+    // The report of one window alone reads every unit: the trend answers the same.
+    for(const past of periods) { const {current}=await economics(db,source,{projectId:'tracker',from:past.from,to:past.to},options); expect(past).toEqual(trendPeriodSchema.parse({...current,prCount:current.prs.length})); }
+  } finally {db.close(); if(zone===undefined) delete process.env.TZ; else process.env.TZ=zone;}
+});
+
+it('splits a billed hour between two past days that both touch it',async()=>{
+  const zone=process.env.TZ; process.env.TZ='Asia/Kolkata';
+  const db=fixture(); try {
+    // Half an hour off UTC: the billed hour from 23:30 to 00:30 touches the day that ends at 23:50 and the next one.
+    db.exec('DELETE FROM usage_raw; DELETE FROM turns');
+    const moment=+new Date(2026,3,2,23,50), hour=+new Date(2026,2,30,23,30);
+    db.prepare("INSERT INTO usage_hourly(hour,provider,model,project_id,thread_id,calls,fresh_in) VALUES (?,'claude-code','claude-sonnet-5-5','proj_example','',1,6000000)").run(hour);
+    const cards=[30,31].map((day,i)=>{const close=+new Date(2026,2,day,10);return {...c,key:`EXA-${i+1}`,closedAt:iso(close),statuses:[{status:'planning',from:iso(close-D),to:iso(close)},{status:'done',from:iso(close),to:null}],sessions:[],prs:[],reviews:[]};});
+    const source=sdk({callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[project]}:{cards,nextCursor:null}});
+    const {periods}=await trend(db,source,{projectId:'tracker',range:'day',to:iso(moment)},{...settings,now:moment,rawRetentionDays:1});
+    // $12 for the hour, newest first: 30 of its minutes are in 31 March, 20 in 30 March.
+    expect(periods.slice(0,2).map(p=>p.fullCostPerDoneCardUsd)).toEqual([6,4]);
+  } finally {db.close(); if(zone===undefined) delete process.env.TZ; else process.env.TZ=zone;}
+});
+
+it('exports the card keys of each PR in history order, once for each card',async()=>{
+  const db=fixture();try {
+    const link=(number:number,over:Record<string,unknown>={})=>({...c.prs[0]!,number,mergedAt:input.from,...over});
+    const card=(key:string,prs:ReturnType<typeof link>[])=>({...c,key,prs});
+    const cards=[card('EXA-3',[link(1)]),card('EXA-1',[link(1),link(2),link(2)]),card('EXA-2',[link(1,{repository:'owner/other'}),link(2)]),
+      card('EXA-4',[link(1,{role:'related'}),link(2,{mergedAt:iso(now-D-1)}),link(3,{mergedAt:input.to}),link(4,{mergedAt:null,state:'open'})])];
+    const source=sdk({callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[project]}:{cards,nextCursor:null}});
+    const {prs}=await exportDelivery(db,source,input,settings);
+    expect(prs.map(p=>[p.repository,p.number,p.cardKeys])).toEqual([['owner/repo',1,['EXA-3','EXA-1']],['owner/repo',2,['EXA-1','EXA-2']],['owner/other',1,['EXA-2']]]);
+    expect(JSON.stringify(prs)).not.toMatch(/https|Example|"url"|"title"|"cards"/);
+  }finally{db.close();}
+});
+
+it('builds the card keys without reading every card again for each PR',async()=>{
+  const db=fixture(), parse=historySchema.parse.bind(historySchema);
+  let reads=0;
+  const spy=vi.spyOn(historySchema,'parse').mockImplementation((value:unknown)=>{const page=parse(value);for(const card of page.cards){const {prs}=card;Object.defineProperty(card,'prs',{get:()=>{reads++;return prs;}});}return page;});
+  try {
+    const counts:number[]=[];
+    for(const n of [100,500,1000]) {
+      const cards=Array.from({length:n},(_,i)=>({...c,key:`EXA-${i+1}`,sessions:[],reviews:[],prs:[{...c.prs[0]!,number:i+1}]}));
+      reads=0;
+      const {prs}=await exportDelivery(db,sdk({callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[project]}:{cards,nextCursor:null}}),input,settings);
+      expect(prs.flatMap(p=>p.cardKeys)).toEqual(cards.map(x=>x.key));
+      counts.push(reads/n);
+    }
+    expect(counts[0]).toBeGreaterThan(0);
+    expect(counts).toEqual([counts[0],counts[0],counts[0]]);
+  }finally{spy.mockRestore();db.close();}
 });

@@ -1066,13 +1066,16 @@ describe.each(LANGS)("plan size alert (%s)", (lang) => {
 const noStat={value:null,samples:0,partial:false,estimated:false};
 const noWaits={cardTime:{shares:null,samples:0,coverage:{partial:false,reasons:[]}},prSummary:{merged:0,openToMergeMs:noStat,changedLines:noStat,changedFiles:noStat,buildMs:noStat,queueMs:noStat,reruns:{total:null,prs:null,samples:0,partial:false}}};
 
+/** The previous period as `delivery.page` sends it: the number of PRs in place of the card and PR rows. */
+const earlierPage = <P extends { cards: unknown[]; prs: unknown[] }>({ cards: _cards, prs, ...p }: P) => ({ ...p, prCount: prs.length });
+
 describe.each(LANGS)('Unit economics (%s)', lang => {
   it('selects a tracker, shows sample and partial states, and sorts task rows', async () => {
     const stat=(value:number|null,samples=6,partial=false)=>({value,samples,partial,estimated:false});
     const cov={partial:false,reasons:[]};
     const mkrow=(key:string,usd:number,cycleMs:number,type='task')=>({key,title:'Example',type,closedAt:'2026-11-02T00:00:00.000Z',outcome:'done',reviewCount:2,directCost:cost(usd),cycleMs,cycleCoverage:cov,workMs:3600000,sessionCount:2,coverage:cov,timeSplit:null});
     const period={from:'2026-11-01T00:00:00.000Z',to:'2026-11-04T00:00:00.000Z',available:true,coverage:{partial:true,reasons:['partial']},projectSpend:cost(20,1000,8000,500,{partial:true}),spendGroups:['check','impl','review','lead','manager','other','coordination'].map(role=>({role,total:cost(2),share:{value:.1,partial:false,estimated:false}})),directSpend:cost(12),coordination:cost(8),doneCards:2,fullCostPerDoneCardUsd:10,fullCostCoverage:{...cov,estimated:false},medianDirectUsd:stat(4,2),medianCycleMs:stat(7200000,2),medianWorkMs:stat(3600000,2),medianPrUsd:stat(null,0),reworkShare:{value:.05,partial:false,estimated:false},cards:[mkrow('EXA-1',4,7200000),mkrow('EXA-2',8,3600000),mkrow('EXA-3',100,100,'epic')],...noWaits,prs:[],prCoverage:cov,roles:[{role:'impl',total:cost(9),share:{value:.45,partial:false,estimated:false},sessions:2,medianUsd:stat(1,2,true),p90Usd:stat(2),medianWorkMs:stat(120000),medianLifetimeMs:stat(240000),medianTokens:stat(12000000)}],quality:{firstApprovals:1,reviewed:2,withoutVerdict:0,firstApprovalFraction:.5,rework:cost(1),coverage:cov},losses:null,models:[]};
-    const {slot}=await page('week/provider',{'delivery.projects':()=>({projects:[{id:'tracker',name:'Example'}]}),'delivery.page':()=>({version:1,trackerId:'tracker',bbProjectId:'proj_example',sharedSpendPool:false,priceVersion:'1',current:period,previous:period,comparison:{full:0,direct:0,cycle:0,quality:0,closed:0,pr:null},differencesCoverage:{...cov,estimated:false},differences:{projectSpendUsd:0,directSpendUsd:0,coordinationUsd:0,doneCards:0,fullCostPerDoneCardUsd:0,firstApprovalFraction:0,reworkUsd:0}})},lang);
+    const {slot}=await page('week/provider',{'delivery.projects':()=>({projects:[{id:'tracker',name:'Example'}]}),'delivery.page':()=>({version:1,trackerId:'tracker',bbProjectId:'proj_example',sharedSpendPool:false,priceVersion:'1',current:period,previous:earlierPage(period),comparison:{full:0,direct:0,cycle:0,quality:0,closed:0,pr:null},differencesCoverage:{...cov,estimated:false},differences:{projectSpendUsd:0,directSpendUsd:0,coordinationUsd:0,doneCards:0,fullCostPerDoneCardUsd:0,firstApprovalFraction:0,reworkUsd:0}})},lang);
     fireEvent.mouseDown(slot.getByRole('tab',{name:'Unit economics'}),{button:0});
     const trigger=await slot.findByRole('combobox',{name:lang==='ru'?'Проект':'Project'});
     fireEvent.keyDown(trigger,{key:'Enter'});
@@ -1125,7 +1128,7 @@ describe.each(LANGS)('Unit economics (%s)', lang => {
   it('does not mark complete approval rates or spend as partial for an unknown role',async()=>{
     const stat={value:4,samples:6,partial:false,estimated:false},cov={partial:true,reasons:['role_unknown']},clean={partial:false,reasons:[]},share={value:.5,partial:false,estimated:false};
     const period={from:'2026-11-01T00:00:00.000Z',to:'2026-11-04T00:00:00.000Z',available:true,coverage:cov,projectSpend:cost(20),directSpend:cost(12),coordination:cost(8),doneCards:6,fullCostPerDoneCardUsd:3,fullCostCoverage:{...clean,estimated:false},medianDirectUsd:{...stat,partial:true},medianCycleMs:stat,medianWorkMs:stat,medianPrUsd:stat,reworkShare:share,spendGroups:[],cards:[],...noWaits,prs:[],prCoverage:clean,roles:[],quality:{firstApprovals:2,reviewed:4,withoutVerdict:2,firstApprovalFraction:.5,rework:cost(1),coverage:cov},losses:null,models:[]};
-    const {slot}=await page('week/provider',{'delivery.projects':()=>({projects:[{id:'tracker',name:'Example'}]}),'delivery.page':()=>({current:period,previous:period,comparison:{full:0,direct:0,cycle:0,quality:0,closed:0,pr:0}})},lang);
+    const {slot}=await page('week/provider',{'delivery.projects':()=>({projects:[{id:'tracker',name:'Example'}]}),'delivery.page':()=>({current:period,previous:earlierPage(period),comparison:{full:0,direct:0,cycle:0,quality:0,closed:0,pr:0}})},lang);
     fireEvent.mouseDown(slot.getByRole('tab',{name:'Unit economics'}),{button:0});
     const trigger=await slot.findByRole('combobox',{name:lang==='ru'?'Проект':'Project'});fireEvent.keyDown(trigger,{key:'Enter'});fireEvent.keyDown(await within(document.body).findByRole('option',{name:'Example'}),{key:'Enter'});
     const label=await slot.findByText(lang==='ru'?'Принято с первого ревью':'Accepted on first review');
@@ -1164,7 +1167,7 @@ describe.each(LANGS)('Unit economics waits and PR path (%s)', lang => {
   async function open(current: ReturnType<typeof period>, previous = period()) {
     const { slot } = await page('week/provider', {
       'delivery.projects': () => ({ projects: [{ id: 'tracker', name: 'Example' }] }),
-      'delivery.page': () => ({ current, previous }),
+      'delivery.page': () => ({ current, previous: earlierPage(previous) }),
     }, lang);
     fireEvent.mouseDown(slot.getByRole('tab', { name: 'Unit economics' }), { button: 0 });
     fireEvent.keyDown(await slot.findByRole('combobox', { name: ru ? 'Проект' : 'Project' }), { key: 'Enter' });
@@ -1209,6 +1212,26 @@ describe.each(LANGS)('Unit economics waits and PR path (%s)', lang => {
     expect(cells(402).slice(1, 5)).toEqual(['—', '—', '—', '—']);
   });
 
+  it('lists only the current period and tells an unavailable previous PR cost from none', async () => {
+    const label = ru ? 'Стоимость PR' : 'PR cost', was = ru ? 'было' : 'was';
+    const tile = (slot: Awaited<ReturnType<typeof open>>) => slot.getByText(label).closest('button')!.textContent!;
+    const current = period({ cards: [row('EXA-1', 0, null)], prs: [pr(421)], prSummary: summary({ merged: 1 }) });
+    const both = await open(current, period({ cards: [row('EXA-9', 0, null)], prs: [pr(9, { cards: [{ key: 'EXA-9', title: 'Earlier' }] })], medianPrUsd: stat(2) }));
+    expect(tile(both)).toContain(`${was} ${ru ? '$2,00' : '$2.00'}`);
+    const links = both.getAllByRole('link').map(a => a.getAttribute('href')).filter(h => /example\.com|work-board\/task/.test(h!));
+    expect(links).toEqual(['https://example.com/421', '/plugins/work-board/work-board/task/EXA-7', '/plugins/work-board/work-board/task/EXA-1']);
+    cleanup();
+    // PRs merged only in the previous period: the tile stands, the current period has no PR path.
+    const earlier = await open(period(), period({ prs: [pr(9)] }));
+    expect(tile(earlier)).toContain(ru ? 'нет PR' : 'no PRs');
+    expect(tile(earlier)).toContain(`${was} ${ru ? '$3,00' : '$3.00'}`);
+    expect(earlier.queryByText(ru ? 'Путь PR' : 'PR path')).toBeNull();
+    cleanup();
+    expect(tile(await open(current, period()))).toContain(`${was} ${ru ? 'нет PR' : 'no PRs'}`);
+    cleanup();
+    expect(tile(await open(current, period({ available: false, doneCards: null })))).toContain(`${was} ${ru ? 'нет данных' : 'no data'}`);
+  });
+
   it('keeps the rest of the PR path when there are no build times', async () => {
     const slot = await open(period({ prs: [pr(421, { buildMs: null, queueMs: null, reruns: null })], prSummary: summary({ merged: 1, buildMs: stat(null, true), queueMs: stat(null, true), reruns: { total: null, prs: null, samples: 0, partial: true } }) }));
     expect(slot.getByTestId('pr-ci').textContent).toContain(ru ? 'нет данных' : 'no data');
@@ -1239,7 +1262,7 @@ describe.each(LANGS)('Unit economics losses and models (%s)', lang => {
   async function open(current: ReturnType<typeof period>, previous: ReturnType<typeof period>) {
     const { slot } = await page('week/provider', {
       'delivery.projects': () => ({ projects: [{ id: 'tracker', name: 'Example' }] }),
-      'delivery.page': () => ({ current, previous }),
+      'delivery.page': () => ({ current, previous: earlierPage(previous) }),
     }, lang);
     fireEvent.mouseDown(slot.getByRole('tab', { name: 'Unit economics' }), { button: 0 });
     fireEvent.keyDown(await slot.findByRole('combobox', { name: ru ? 'Проект' : 'Project' }), { key: 'Enter' });
@@ -1337,7 +1360,7 @@ describe.each(LANGS)('Unit economics trend window (%s)', lang => {
   async function open(current = period(0), previous = period(1), periods = [past(2), past(3), past(4)], timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone) {
     const view = await page('week/provider', {
       'delivery.projects': () => ({ projects: [{ id: 'tracker', name: 'Example' }] }),
-      'delivery.page': () => ({ current, previous, timeZone }),
+      'delivery.page': () => ({ current, previous: earlierPage(previous), timeZone }),
       'delivery.trend': () => ({ periods }),
     }, lang);
     fireEvent.mouseDown(view.slot.getByRole('tab', { name: 'Unit economics' }), { button: 0 });
@@ -1481,7 +1504,7 @@ describe.each(LANGS)('Unit economics trend window (%s)', lang => {
     const user = userEvent.setup();
     const view = await page('week/provider', {
       'delivery.projects': () => ({ projects: [{ id: 'tracker', name: 'Example' }] }),
-      'delivery.page': () => ({ current: period(0), previous: period(1), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }),
+      'delivery.page': () => ({ current: period(0), previous: earlierPage(period(1)), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }),
       'delivery.trend': () => { throw Error('offline'); },
     }, lang);
     fireEvent.mouseDown(view.slot.getByRole('tab', { name: 'Unit economics' }), { button: 0 });
@@ -1551,7 +1574,7 @@ describe("loading skeleton", () => {
       reworkShare: share, spendGroups: [], roles: [], losses: null, models: [], cards: [], prs: [], cardTime: { shares: { work: .5, ownerWait: .1, pause: .1, other: .3 }, samples: 6, coverage: clean },
       quality: { firstApprovals: 3, reviewed: 6, withoutVerdict: 0, firstApprovalFraction: .5, rework: cost(1), coverage: clean },
     };
-    const data = gated(() => ({ current: period, previous: period }));
+    const data = gated(() => ({ current: period, previous: earlierPage(period) }));
     const { slot } = await page("week/provider", {
       "delivery.projects": () => ({ projects: [{ id: "tracker", name: "Example" }] }),
       "delivery.page": data.handler,
