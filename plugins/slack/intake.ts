@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { download, extracted, storedFiles } from "./files";
 import { askResult } from "./actions";
+import { title } from "./messages";
 import { pastStart, taskState, type Board } from "./board";
 import { z } from "zod";
 import { SlackError, type Slack, type Identity } from "./slack";
@@ -96,8 +97,9 @@ export class Intake {
       return askResult(s, row);
     }
     const url = await this.api.permalink(link, row.root);
+    const heading = await title(this.api, this.identity.bot, row);
     if (!this.valid(link)) return;
-    const task = await this.board.create(link, row, s.context(row), url);
+    const task = await this.board.create(link, row, heading, s.context(row), url);
     if (!this.valid(link)) return;
     const failures: string[] = [];
     if (task) {

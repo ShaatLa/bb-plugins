@@ -110,13 +110,13 @@ export class Board {
       throw new Error("Work Board attachment upload failed: " + response.status);
     }
   }
-  async create(link: Link, row: Row, context: string, permalink: string) {
+  async create(link: Link, row: Row, title: string, context: string, permalink: string) {
     const result = await this.rpc(
       "createTask",
       {
         projectId: link.project,
         idempotencyKey: ["slack", link.team, link.channel, row.root].join("/"),
-        title: row.text.replace(/\s+/g, " ").slice(0, 120),
+        title,
         description:
           "Slack · " +
           row.user +

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { storedFiles } from "./files";
 import type { Slack } from "./slack";
 import type { Session } from "./socket";
 import type { Job, Link, Row, Store } from "./store";
@@ -73,6 +74,57 @@ const thread = z.object({
     }),
   ),
 });
+const userName = (api: Slack, id: string) =>
+  read(
+    api,
+    "user:" + id,
+    async () => {
+      const { user } = userInfo.parse(await api.call("users.info", { user: id }));
+      return user.profile?.display_name || user.profile?.real_name || user.name;
+    },
+    "",
+  );
+const channelOf = (api: Slack, id: string) =>
+  read(
+    api,
+    "channel:" + id,
+    async () => {
+      const { channel } = channelInfo.parse(await api.call("conversations.info", { channel: id }));
+      return { name: channel.name, private: channel.is_private as boolean | null };
+    },
+    { name: "", private: null },
+  );
+
+// What else Slack writes in angle brackets: <@user>, <#channel> and <!group, broadcast or date>, each maybe with |label.
+const code = /<([@#!])([^<>|\s]+)(?:\|([^<>]*))?>/g;
+/** A task title from a message, without the bot's mention and Slack's codes. */
+export async function title(api: Slack, bot: string, row: Row) {
+  // A bot's rich text leaves mentions as bare ids, without the brackets. Those inside links stay as they are.
+  const bare = /(?<![A-Za-z0-9<\/=])[@#][UWCGS](?=[A-Z0-9]*\d)[A-Z0-9]{7,}(?![A-Za-z0-9])/g;
+  const text = row.alert ? row.text.replace(bare, "<$&>") : row.text;
+  const names = await Promise.all(
+    [...text.matchAll(code)].map(async ([, sign, id, label]) => {
+      if (sign === "!") return label || (/^(here|channel|everyone)$/.test(id) ? "@" + id : "");
+      if (sign === "@" && id === bot) return "";
+      const name = label || (sign === "@" ? await userName(api, id) : (await channelOf(api, id)).name);
+      return name && sign + name.replace(/^[@#]/, "");
+    }),
+  );
+  // \0 marks a removed code, so that formatting or brackets directly around it go too.
+  let left = text.replace(code, () => names.shift() || "\0"),
+    before = "";
+  while (left !== before) {
+    before = left;
+    left = left.replace(/([*_~`])\0(?:[\s,:;]*\0)*\1|\(\0(?:[\s,:;]*\0)*\)|\[\0(?:[\s,:;]*\0)*\]/g, "\0");
+  }
+  const shown = plain(left.replaceAll("\0", ""))
+    .replace(/\s+/g, " ")
+    // A removed mention leaves its comma or colon behind.
+    .replace(/^[\s,:;]+/, "")
+    .trim();
+  return (shown || storedFiles(row.files)[0]?.name || "Сообщение из Slack").slice(0, 120);
+}
+
 // `posted` is our clock right after Slack accepted the post, so it is close to the post's own time.
 const postWindow = 5_000;
 
@@ -142,30 +194,8 @@ export async function messages(store: Store, session: Session | null, id: string
     const answered = job.state === "answered";
     const stored = answered && row.reply !== null ? { text: labels(row.reply), at: job.posted! } : null;
     const [channel, author, url, past] = await Promise.all([
-      slack
-        ? read(
-            slack.api,
-            "channel:" + link.channel,
-            async () => {
-              const { channel } = channelInfo.parse(
-                await slack.api.call("conversations.info", { channel: link.channel }),
-              );
-              return { name: channel.name, private: channel.is_private as boolean | null };
-            },
-            { name: "", private: null },
-          )
-        : { name: "", private: null },
-      slack
-        ? read(
-            slack.api,
-            "user:" + row.user,
-            async () => {
-              const { user } = userInfo.parse(await slack.api.call("users.info", { user: row.user }));
-              return user.profile?.display_name || user.profile?.real_name || user.name;
-            },
-            "",
-          )
-        : "",
+      slack ? channelOf(slack.api, link.channel) : { name: "", private: null },
+      slack ? userName(slack.api, row.user) : "",
       slack ? read(slack.api, "url:" + link.id + row.ts, () => slack.api.permalink(link, row.ts), "") : "",
       slack && answered && !stored
         ? read(slack.api, "reply:" + job.id, () => pastReply(store, slack, link, job), null)

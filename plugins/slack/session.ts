@@ -262,7 +262,7 @@ export class Sessions {
           projectId: linked,
           role: config.role,
           tier: config.tier,
-          title: "Slack answerer · " + found.prefix,
+          title: "Slack · " + found.prefix,
           brief,
           permissionMode: "accept-edits",
         },

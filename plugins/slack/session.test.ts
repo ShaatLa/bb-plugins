@@ -97,7 +97,7 @@ it("starts one session for the first message with exact input, then reuses it", 
     projectId: linked,
     role: "slack-responder",
     tier: "light",
-    title: "Slack answerer · EXA",
+    title: "Slack · EXA",
     brief: expect.stringContaining(marker(first.id)),
     permissionMode: "accept-edits",
   });
@@ -375,7 +375,7 @@ it("finds a launch that never returned by its marker only, also after the linked
         {
           data: {
             requestId: "r",
-            input: [{ text: threadId === "thr_lost" ? marker(first.id) : "Slack answerer · EXA" }],
+            input: [{ text: threadId === "thr_lost" ? marker(first.id) : "Slack · EXA" }],
           },
         },
       ] as never,

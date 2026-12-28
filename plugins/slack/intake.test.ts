@@ -3,6 +3,7 @@ import { fixture, identity, message } from "./fixture";
 import { receive } from "./socket";
 import { interact } from "./actions";
 import { recover } from "./slack";
+import { title } from "./messages";
 import type { Row } from "./store";
 
 it("sends all human text to the manager without assigning meaning in the plugin", async () => {
@@ -214,4 +215,51 @@ it("names in Russian why a file was not attached to the task", async () => {
       text: expect.stringContaining("Не удалось приложить: report.txt: не удалось скачать файл (404); huge.png: файл больше 10 МиБ"),
     }),
   );
+});
+
+it.each([
+  ["<@UBOT>, fix the export", "fix the export"],
+  ["<@UBOT|assistant>: fix <https://example.com/a?b=1&amp;c=2|the export>", "fix the export"],
+  ["See <https://example.com/a?b=1&amp;c=2> now", "See https://example.com/a?b=1&c=2 now"],
+  ["Ask <@UKNOWN> and <@UGONE> in <#CKNOWN|> not <#CGONE>", "Ask @Sam and in #requests not"],
+  ["<!here> <!subteam^SONE|@support> <!subteam^STWO> due <!date^1700000000^{date}|today> &lt;b&gt;", "@here @support due today <b>"],
+  ["<@UBOT> <@UGONE>", "Сообщение из Slack"],
+  ["*<@UBOT>*", "Сообщение из Slack"],
+  ["*_<@UBOT>_* ~<@UGONE>, <@UBOT>~", "Сообщение из Slack"],
+  ["*<@UBOT>* fix the *export*", "fix the *export*"],
+  ["*Incident* <@UBOT> *P1*", "*Incident* *P1*"],
+  ["(<@UGONE>) [*<@UBOT>*]", "Сообщение из Slack"],
+])("titles a task without Slack codes: %s", async (text, expected) => {
+  const f = fixture();
+  f.call.mockImplementation(async (method, args) => {
+    if (args?.user === "UKNOWN") return { user: { name: "sam", profile: { display_name: "Sam" } } };
+    if (args?.channel === "CKNOWN") return { channel: { name: "requests", is_private: false } };
+    throw new Error("not_found");
+  });
+  f.store.ingest(f.link, message(text), identity);
+  expect(await title(f.api, identity.bot, f.store.one<Row>("SELECT * FROM inbox")!)).toBe(expected);
+});
+
+it("titles an alert without the bare ids of its rich text", async () => {
+  const f = fixture();
+  const row = {
+    text: "#1234 down (@U012ABCDEF) [#C012ABCDEF] owner:@U012ABCDEF @U000000BOT <https://example.com/#C012ABCDEF>",
+    alert: 1,
+    files: "[]",
+  } as Row;
+  f.call.mockRejectedValue(new Error("not_found"));
+  expect(await title(f.api, "U000000BOT", row)).toBe("#1234 down owner: https://example.com/#C012ABCDEF");
+});
+
+it("creates the task with the file name when only the mention is left, and keeps the message in the description", async () => {
+  const f = fixture();
+  vi.spyOn(f.api, "download").mockImplementation(async () => new Response(null, { status: 404 }));
+  vi.spyOn(f.board, "attachments").mockResolvedValue([]);
+  const files = [{ id: "FONE", name: "report.txt", mimetype: "text/plain", size: 12, url_private_download: "https://files.slack.com/report.txt" }];
+  f.store.ingest(f.link, { ...message("*<@UBOT>*"), files }, identity);
+  await f.selectTask();
+  await f.drain();
+  const { input } = f.rpc.mock.calls.map(([c]) => c).find((c) => c.method === "createTask")!;
+  expect(input.title).toBe("report.txt");
+  expect(input.description).toContain("> UONE: *<@UBOT>*");
 });
