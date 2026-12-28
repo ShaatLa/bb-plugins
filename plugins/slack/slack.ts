@@ -36,7 +36,15 @@ export class Slack {
     return fetch(url, { headers: { Authorization: "Bearer " + this.botToken }, redirect: "manual",
       signal: AbortSignal.any([this.signal, AbortSignal.timeout(15000)]) });
   }
-  async call(method: string, args: Record<string, unknown> = {}): Promise<unknown> {
+  /** Send a file's bytes to the URL Slack gave for it. The URL carries its own authorization. */
+  async upload(url: string, bytes: Uint8Array) {
+    if (!slackFileUrl(url)) throw new Error("Untrusted Slack upload URL");
+    const res = await fetch(url, { method: "POST", redirect: "error", body: new Uint8Array(bytes),
+      headers: { "Content-Type": "application/octet-stream" },
+      signal: AbortSignal.any([this.signal, AbortSignal.timeout(30000)]) });
+    if (!res.ok) throw new SlackError("http_" + res.status);
+  }
+  async call(method: string, args: Record<string, unknown> = {}, options: { once?: boolean } = {}): Promise<unknown> {
     const read = [
       "users.conversations",
       "users.info",
@@ -47,6 +55,8 @@ export class Slack {
     ].includes(method);
     const url = new URL("https://slack.com/api/" + method);
     if (read) for (const [k, v] of Object.entries(args)) if (v != null) url.searchParams.set(k, String(v));
+    // This method takes no JSON body.
+    const form = method === "files.getUploadURLExternal";
     const token = method === "apps.connections.open" ? this.appToken : this.botToken;
     for (;;) {
       const res = await fetch(url, {
@@ -54,14 +64,15 @@ export class Slack {
         redirect: "error",
         headers: {
           Authorization: "Bearer " + token,
-          ...(read ? {} : { "Content-Type": "application/json; charset=utf-8" }),
+          ...(read || form ? {} : { "Content-Type": "application/json; charset=utf-8" }),
         },
-        body: read ? undefined : JSON.stringify(args),
+        body: read ? undefined : form ? new URLSearchParams(args as Record<string, string>) : JSON.stringify(args),
         signal: AbortSignal.any([this.signal, AbortSignal.timeout(15000)]),
       });
       const scopes = res.headers.get("x-oauth-scopes");
       if (method !== "apps.connections.open" && scopes !== null) this.scopes = new Set(scopes.split(",").map(scope => scope.trim()));
       if (res.status === 429) {
+        if (options.once) throw new SlackError("ratelimited");
         const seconds = Number(res.headers.get("retry-after")) || 10;
         // A task can change or be unlinked during the wait. Recompute the mark on a later pass.
         if (method.startsWith("reactions.")) {

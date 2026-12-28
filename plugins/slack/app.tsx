@@ -293,7 +293,8 @@ export function SlackSettings({ page, refresh, save, loadingRoles = [] }: {
           </li>
           <li>
             Give the bot <code>chat:write</code>, <code>reactions:write</code> for task reactions and{" "}
-            <code>users:read</code> for author names, and <code>files:read</code> for attachments. Reinstall the app after adding scopes.
+            <code>users:read</code> for author names, <code>files:read</code> for attachments and{" "}
+            <code>files:write</code> for images in replies. Reinstall the app after adding scopes.
             For public channels grant <code>channels:read</code> and{" "}
             <code>channels:history</code> and subscribe to <code>message.channels</code>.
           </li>

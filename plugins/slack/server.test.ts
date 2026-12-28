@@ -74,7 +74,7 @@ it("binds only member channels in the authenticated workspace and disposes the s
     expect(await h.callRpc("status", null)).toMatchObject({ connected: true, projects: [{ result: true }] }),
   );
   expect(await h.callRpc("status", null)).toMatchObject({ problem: expect.stringContaining("files:read") });
-  expect(JSON.stringify(await h.callRpc("status", null))).not.toContain("files:write");
+  expect(await h.callRpc("status", null)).toMatchObject({ problem: expect.stringContaining("Missing files:write") });
   const entry = { projectId: project.id, key: "CONE", value: true, team: "TEXAMPLE" };
   await expect(h.callRpc("config.set", { ...entry, team: "TOTHER" })).rejects.toThrow();
   await expect(h.callRpc("config.set", { ...entry, key: "CUNKNOWN" })).rejects.toThrow();

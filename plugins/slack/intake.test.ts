@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { fixture, identity, message } from "./fixture";
 import { receive } from "./socket";
 import { interact } from "./actions";
@@ -195,4 +195,23 @@ it("creates at most one task when authors accept two offers in the same discussi
   await f.drain();
   expect(f.rpc.mock.calls.filter(([r]) => r.method === "createTask")).toHaveLength(1);
   expect(f.store.all("SELECT * FROM cards")).toHaveLength(1);
+});
+
+it("names in Russian why a file was not attached to the task", async () => {
+  const f = fixture();
+  vi.spyOn(f.api, "download").mockImplementation(async () => new Response(null, { status: 404 }));
+  vi.spyOn(f.board, "attachments").mockResolvedValue([]);
+  const files = [
+    { id: "FONE", name: "report.txt", mimetype: "text/plain", size: 12, url_private_download: "https://files.slack.com/report.txt" },
+    { id: "FTWO", name: "huge.png", mimetype: "image/png", size: 11 * 1024 * 1024, url_private_download: "https://files.slack.com/huge.png" },
+  ];
+  f.store.ingest(f.link, { ...message("Make a task"), files }, identity);
+  await f.selectTask();
+  await f.drain();
+  expect(f.call).toHaveBeenCalledWith(
+    "chat.postMessage",
+    expect.objectContaining({
+      text: expect.stringContaining("Не удалось приложить: report.txt: не удалось скачать файл (404); huge.png: файл больше 10 МиБ"),
+    }),
+  );
 });

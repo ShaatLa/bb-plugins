@@ -129,6 +129,10 @@ export class Store {
       "ALTER TABLE cards ADD COLUMN state TEXT",
       "ALTER TABLE inbox ADD COLUMN files TEXT NOT NULL DEFAULT '[]'",
     ]);
+    // A posting job without a delivery was being published by a tool call that a reload cut off.
+    this.db
+      .prepare("UPDATE jobs SET state='unconfirmed' WHERE state='posting' AND id NOT IN (SELECT job FROM outbox WHERE job IS NOT NULL)")
+      .run();
   }
   run(sql: string, ...args: unknown[]) {
     const changes = this.db.prepare(sql).run(...args).changes;

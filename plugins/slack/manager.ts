@@ -6,7 +6,8 @@ import { capture, marker } from "./costs";
 import { credential } from "./routing";
 import { responseTime, Sessions } from "./session";
 import type { Job, Row, Store } from "./store";
-import { download, extracted, storedFiles } from "./files";
+import { download, extracted, maxFiles, storedFiles } from "./files";
+import { published, readImages, reason, shareImages, uploadImage } from "./images";
 import type { Slack } from "./slack";
 
 const receiptGrace = 60_000;
@@ -27,6 +28,13 @@ const toolInput = z
       .optional()
       .describe(
         "Public text for answer and for the assessment on an alert's offer. Private text for ask, reply and handover's short reason.",
+      ),
+    images: z
+      .array(z.string().trim().min(1))
+      .min(1)
+      .optional()
+      .describe(
+        `Only with answer: 1-${maxFiles} absolute paths of PNG, JPEG, GIF or WebP files (10 MiB each) in your working folder or thread storage.`,
       ),
   })
   .strict();
@@ -49,9 +57,16 @@ const rules = (session: boolean) =>
     : "") +
   "Answer whether something is ready from `card`, the task of that thread. " +
   "Keep threads separate. Use only shareable information. Do not claim a task exists. " +
+  "To show how something looks, attach screenshots to answer with `images`. Before sending, open every image and check " +
+  "that it shows no keys, passwords, personal data or other windows or apps; if unsure, do not attach it. " +
+  "If an answer with images says nothing was posted, call answer again for that id, with text only or with fixed images. " +
+  "If it says delivery is unconfirmed, stop and send nothing more for that id. " +
   (session
-    ? "Besides slack_answer, only read what your role points to; never run commands, change anything or disclose secrets. "
-    : "Never use other tools, run commands, make changes or disclose secrets. ") +
+    ? "Attach only a ready file from your working folder or thread storage; if there is none, hand the message over. " +
+      "Besides slack_answer and opening the image you attach, only read what your role points to; never run commands, " +
+      "change anything or disclose secrets. "
+    : "Never use other tools, run commands, make changes or disclose secrets. The only exception is a screenshot for " +
+      "this answer: you may take it with your own tools or use an existing one, and open it to check. ") +
   "If unavailable, stop.";
 // A start takes one plain string, which the session's chat shows, so its first turn gets the rules as instructions.
 // The wording is conditional: another thread of the project can be built while the start is open.
@@ -210,17 +225,62 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
     return imageParts.length ? { content: [{ type: "text" as const, text: result }, ...imageParts] } : result;
   }
 
+  /** Publish the reply and its images in one Slack message. The job stays read until everything is uploaded. */
+  async function answerWithImages(job: Job, threadId: string, text: string, paths: string[]) {
+    const connection = api();
+    if (!connection) return "Nothing was posted: Slack is not connected.";
+    const images = await readImages(bb, threadId, paths);
+    if (typeof images === "string") return "Nothing was posted. " + images;
+    const files = [];
+    for (const image of images) {
+      try {
+        files.push(await uploadImage(connection, image));
+      } catch (error) {
+        return `Nothing was posted. ${image.name}: ${reason(error)}.`;
+      }
+    }
+    // The recipient or the link may have changed during the uploads.
+    let recipient;
+    try {
+      recipient = job.session === 1 ? await sessions.live(job.project) : await board.manager(job.project);
+    } catch {
+      return "Nothing was posted. Cannot verify the answerer now.";
+    }
+    const link = store.current(job.link);
+    if (!link || recipient?.id !== threadId) return "Question closed.";
+    // Only one call can claim the job, so the reply is shared once.
+    if (!store.run("UPDATE jobs SET state='posting' WHERE id=? AND state='read'", job.id)) return "Question closed.";
+    try {
+      await shareImages(connection, link.channel, job.root, text, files);
+    } catch (error) {
+      const unconfirmed = published(error);
+      store.run("UPDATE jobs SET state=? WHERE id=? AND state='posting'", unconfirmed ? "unconfirmed" : "read", job.id);
+      wake();
+      return unconfirmed
+        ? `Delivery unconfirmed: ${reason(error)}. The reply may be in the thread. Stop and send nothing more for this id.`
+        : `Nothing was posted. ${reason(error)}.`;
+    }
+    const names = images.map((image) => image.name).join(", ");
+    store.db.transaction(() => {
+      if (store.run("UPDATE jobs SET state='answered',posted=? WHERE id=? AND state='posting'", Date.now(), job.id))
+        store.run("UPDATE inbox SET reply=? WHERE id=?", text + "\n📎 " + names, job.source ?? job.id);
+    })();
+    wake();
+    return "Answer posted with images.";
+  }
+
   bb.agents.registerTool({
     name: "slack_answer",
     experimental_alwaysListed: true,
     description:
-      "Assigned answerer only. Fetch a batch, then answer, skip or offer a task for each id. A separate Slack session may instead ask the project manager or hand a message over; the manager may reply to a session's question. Only answer, and offer on an alert, take public text; the text of ask, reply and handover is never posted. Never disclose credentials.",
+      "Assigned answerer only. Fetch a batch, then answer, skip or offer a task for each id. A separate Slack session may instead ask the project manager or hand a message over; the manager may reply to a session's question. Only answer, and offer on an alert, take public text; the text of ask, reply and handover is never posted. An answer may carry screenshots in images. Never disclose credentials.",
     parameters: toolInput,
     async execute(input, ctx) {
       if ((input.action === "fetch" || input.action === "skip") && input.text !== undefined)
         return "Omit text with fetch and skip.";
       if (input.action === "answer" && !input.text) return "An answer requires public reply text.";
       if ((input.action === "ask" || input.action === "reply") && !input.text) return "ask and reply require text.";
+      if (input.images && input.action !== "answer") return "Pass images only with answer.";
       if (input.text && credential(input.text)) return "Credential-like text blocked.";
       const before = store.job(input.id);
       if (!before || before.manager !== ctx.threadId || !store.current(before.link)) return "No matching question.";
@@ -291,6 +351,7 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
         wake();
         return "Skipped.";
       }
+      if (input.images) return answerWithImages(job, ctx.threadId, input.text!, input.images);
       const offer = input.action === "offer";
       if (offer && input.text !== undefined && !store.alert(job)) return "Omit text: only an alert's offer takes it.";
       if (offer && store.card(job.link, job.root)) return "This thread already has a task. Answer or skip.";

@@ -13,6 +13,22 @@ const readLimit = 8;
 const history = z.object({ messages: z.array(z.unknown()) });
 const marks = { working: "workingonit", done: "white_check_mark", canceled: "" };
 const notices = { working: "взята в работу", done: "выполнена", canceled: "отменена" };
+// Why a file was not attached. The task's thread reads Russian; a tool result keeps the English reason.
+const russianReasons: [RegExp, string][] = [
+  [/^File count limit/, "больше 5 файлов в сообщении"],
+  [/^File deleted$/, "файл удалён"],
+  [/^File exceeds/, "файл больше 10 МиБ"],
+  [/^File unavailable/, "файл недоступен или лежит вне Slack"],
+  [/^Missing files:read/, "нет права files:read или нет доступа к файлу"],
+  [/^Download failed \((\d+)\)$/, "не удалось скачать файл ($1)"],
+  [/^Download failed$/, "не удалось скачать файл"],
+  [/^Unable to read text safely$/, "не получается безопасно прочитать текст"],
+  [/^Work Board rejected file \((\d+)\)$/, "Work Board не принял файл ($1)"],
+];
+const inRussian = (reason: string) => {
+  const found = russianReasons.find(([pattern]) => pattern.test(reason));
+  return found ? reason.replace(found[0], found[1]) : reason;
+};
 type Change = { link: Link; card: Card; mark: string };
 
 export class Intake {
@@ -94,7 +110,7 @@ export class Intake {
         const result = await download(this.api, file, index);
         if (!this.valid(link)) return;
         if (result.transient) throw new Error("Slack file download deferred");
-        if (!result.bytes) { failures.push(`${file.name}: ${result.reason}`); continue; }
+        if (!result.bytes) { failures.push(`${file.name}: ${inRussian(result.reason!)}`); continue; }
         let bytes = result.bytes, mime = file.mime, name = file.name;
         try {
           const content = await extracted(bytes, mime);
@@ -103,14 +119,14 @@ export class Intake {
           }
         } catch {
           // Unreadable PDFs remain original; unreadable text cannot safely pass the credential filter.
-          if (mime !== "application/pdf") { failures.push(`${file.name}: Unable to read text safely`); continue; }
+          if (mime !== "application/pdf") { failures.push(`${file.name}: ${inRussian("Unable to read text safely")}`); continue; }
         }
         const safe = name.normalize("NFC").replace(/[\\/\u0000-\u001f\u007f<>:"|?*\u202a-\u202e\u2066-\u2069]/g, "_").slice(0, 90);
         if (!this.valid(link)) return;
         if (!/^[\w!#$&^_.+-]+\/[\w!#$&^_.+-]+$/.test(mime)) mime = "application/octet-stream";
         const rejected = await this.board.upload(task.id, prefix + safe, mime, bytes, () => this.valid(link));
         if (!this.valid(link)) return;
-        if (rejected) failures.push(`${file.name}: ${rejected}`);
+        if (rejected) failures.push(`${file.name}: ${inRussian(rejected)}`);
       }
     }
     s.db.transaction(() => {

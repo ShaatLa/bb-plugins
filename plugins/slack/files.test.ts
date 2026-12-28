@@ -191,7 +191,7 @@ it("creates the task and reports the file when Slack returns a redirect", async 
   expect(f.store.card(f.link.id, "11.000001")).toBeDefined();
   expect(upload).not.toHaveBeenCalled();
   expect(fetcher).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ redirect: "manual" }));
-  expect(f.call.mock.calls.some(([, args]) => String(args?.text).includes("report.txt: Missing files:read or access denied"))).toBe(true);
+  expect(f.call.mock.calls.some(([, args]) => String(args?.text).includes("report.txt: нет права files:read или нет доступа к файлу"))).toBe(true);
 });
 
 it("filters credentials from UTF-16 and Windows-1251 text, and does not attach undecodable text", async () => {
@@ -226,7 +226,7 @@ it("filters credentials from UTF-16 and Windows-1251 text, and does not attach u
   await f.selectTask(); await f.drain();
   expect(upload).not.toHaveBeenCalled();
   expect(f.store.card(f.link.id, "11.000001")).toBeDefined();
-  expect(f.call.mock.calls.some(([, args]) => String(args?.text).includes("Unable to read text safely"))).toBe(true);
+  expect(f.call.mock.calls.some(([, args]) => String(args?.text).includes("не получается безопасно прочитать текст"))).toBe(true);
 });
 
 it("keeps downloaded file bytes in memory without writing copies to disk", async () => {
@@ -249,4 +249,12 @@ it("keeps downloaded file bytes in memory without writing copies to disk", async
     expect(writeStream).not.toHaveBeenCalled();
     expect(writePromise).not.toHaveBeenCalled();
   } finally { write.mockRestore(); writeSync.mockRestore(); writeStream.mockRestore(); writePromise.mockRestore(); }
+});
+
+it("reads YAML and scripts served as application/*, not binary content", async () => {
+  const bytes = (text: string) => new TextEncoder().encode(text);
+  expect(await extracted(bytes("key: value"), "application/x-yaml")).toEqual({ text: "key: value", filtered: false });
+  expect(await extracted(bytes("#!/bin/sh\npassword=example123"), "application/x-sh")).toMatchObject({ filtered: true });
+  expect(await extracted(new Uint8Array([0x50, 0x4b, 3, 4, 0]), "application/zip")).toBeNull();
+  expect(await extracted(new Uint8Array([0x1f, 0x8b, 0xff]), "application/gzip")).toBeNull();
 });

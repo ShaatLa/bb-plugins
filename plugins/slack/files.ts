@@ -84,5 +84,11 @@ export async function extracted(bytes: Uint8Array, mime: string) {
     } finally { await doc.destroy(); }
   }
   if (mime.startsWith("text/") || ["application/json", "application/xml", "application/javascript"].includes(mime)) return textContents(bytes);
+  // Slack names many text formats application/*, such as YAML and shell scripts.
+  if (mime.startsWith("application/") && !bytes.includes(0)) {
+    try { new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
+    catch { return null; }
+    return textContents(bytes);
+  }
   return null;
 }

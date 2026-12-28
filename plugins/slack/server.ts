@@ -246,7 +246,12 @@ export default function plugin(bb: BbPluginApi) {
           team,
           channels,
           projects,
-          problem: [problem, s.api.scopes && !s.api.scopes.has("files:read") ? "Missing files:read: reinstall the Slack app after granting it." : ""].filter(Boolean).join(" "),
+          problem: [
+            problem,
+            ...["files:read", "files:write"].map((scope) =>
+              s.api.scopes && !s.api.scopes.has(scope) ? `Missing ${scope}: reinstall the Slack app after granting it.` : "",
+            ),
+          ].filter(Boolean).join(" "),
           links: links.map(({ channel, project, purpose, delay }) => ({ channel, project, purpose, delay })),
         };
       } catch {
