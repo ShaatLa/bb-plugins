@@ -66,6 +66,7 @@ export type Card = {
   source: string | null;
   /** The last task state its thread knows; "" is none since creation. Null: linked before 0.7.0, not yet read. */
   state: "" | "working" | "done" | "canceled" | null;
+  sourced: number;
 };
 export type Delivery = {
   id: string;
@@ -138,6 +139,7 @@ export class Store {
        CREATE TABLE task_notices(task TEXT PRIMARY KEY, project TEXT NOT NULL, key TEXT NOT NULL);`,
       `ALTER TABLE inbox ADD COLUMN handed INTEGER NOT NULL DEFAULT 0;
        ALTER TABLE inbox ADD COLUMN promised INTEGER NOT NULL DEFAULT 0;`,
+      "ALTER TABLE cards ADD COLUMN sourced INTEGER NOT NULL DEFAULT 0",
     ]);
     // A posting job without a delivery was being published by a tool call that a reload cut off.
     this.db

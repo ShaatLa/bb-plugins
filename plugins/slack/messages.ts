@@ -45,7 +45,7 @@ const at = (ts: string) => Math.round(Number(ts) * 1000);
 
 // Successful Slack reads are kept for the connection; a failed one is tried again next time.
 const cache = new WeakMap<Slack, Map<string, Promise<unknown>>>();
-function read<T>(api: Slack, key: string, load: () => Promise<T>, empty: T) {
+function cached<T>(api: Slack, key: string, load: () => Promise<T>): Promise<T> {
   const map = cache.get(api) ?? new Map<string, Promise<unknown>>();
   cache.set(api, map);
   let found = map.get(key) as Promise<T> | undefined;
@@ -54,7 +54,10 @@ function read<T>(api: Slack, key: string, load: () => Promise<T>, empty: T) {
     map.set(key, found);
     found.catch(() => map.delete(key));
   }
-  return found.catch(() => empty);
+  return found;
+}
+function read<T>(api: Slack, key: string, load: () => Promise<T>, empty: T) {
+  return cached(api, key, load).catch(() => empty);
 }
 
 const channelInfo = z.object({ channel: z.object({ name: z.string(), is_private: z.boolean() }) });
@@ -84,16 +87,14 @@ const userName = (api: Slack, id: string) =>
     },
     "",
   );
+const loadChannel = (api: Slack, id: string) =>
+  cached(api, "channel:" + id, async () => {
+    const { channel } = channelInfo.parse(await api.call("conversations.info", { channel: id }));
+    return { name: channel.name, private: channel.is_private as boolean | null };
+  });
+export const channelName = async (api: Slack, id: string) => (await loadChannel(api, id)).name;
 const channelOf = (api: Slack, id: string) =>
-  read(
-    api,
-    "channel:" + id,
-    async () => {
-      const { channel } = channelInfo.parse(await api.call("conversations.info", { channel: id }));
-      return { name: channel.name, private: channel.is_private as boolean | null };
-    },
-    { name: "", private: null },
-  );
+  loadChannel(api, id).catch(() => ({ name: "", private: null as boolean | null }));
 
 // What else Slack writes in angle brackets: <@user>, <#channel> and <!group, broadcast or date>, each maybe with |label.
 const code = /<([@#!])([^<>|\s]+)(?:\|([^<>]*))?>/g;

@@ -32,7 +32,11 @@ export function fixture() {
   const call = vi
     .spyOn(api, "call")
     .mockImplementation(async (m) =>
-      m === "chat.getPermalink" ? { permalink: "https://example.com/p1" } : { ok: true },
+      m === "chat.getPermalink"
+        ? { permalink: "https://example.com/p1" }
+        : m === "conversations.info"
+          ? { channel: { name: "requests", is_private: false } }
+          : { ok: true },
     );
   const board = new Board(bb);
   const task = { projectId: project.id, id: "card", key: "EXA-1", status: "incoming", title: "Export" };

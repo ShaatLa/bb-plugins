@@ -142,3 +142,48 @@ it("binds only member channels in the authenticated workspace and disposes the s
   await h.setSettings({ botToken: null });
   await vi.waitFor(() => expect(close).toHaveBeenCalled());
 });
+
+it("backfills source once on connect for cards created before the update", async () => {
+  class Socket {
+    constructor() {
+      queueMicrotask(() => this.onmessage({ data: JSON.stringify({ type: "hello" }) }));
+    }
+    onmessage!: (value: { data: string }) => void;
+    close = vi.fn();
+  }
+  vi.stubGlobal("WebSocket", Socket);
+  vi.spyOn(Slack.prototype, "call").mockImplementation(async (m, args) => {
+    if (m === "auth.test") return { team_id: "TEXAMPLE", team: "Example", user_id: "UBOT", bot_id: "BAPP" };
+    if (m === "apps.connections.open") return { url: "wss://example.com" };
+    if (m === "conversations.info") return { channel: { name: "requests", is_private: true } };
+    if (m === "chat.getPermalink") return { permalink: `https://example.slack.com/archives/CONE/p${args?.message_ts}` };
+    return { ok: true };
+  });
+  const { bb, harness: h } = createFakePluginHost({ pluginId: "slack" });
+  onTestFinished(() => h.lifecycle.dispose());
+  plugin(bb);
+  const service = h.runService("socket");
+  onTestFinished(async () => {
+    service.controller.abort();
+    await service.done;
+  });
+  const db = bb.storage.database();
+  db.prepare("INSERT INTO links(id,team,channel,project,since,covered) VALUES('l1','TEXAMPLE','CONE',?,1,1)").run(project.id);
+  db.prepare("INSERT INTO cards(id,key,link,root,state,sourced) VALUES('c1','EXA-1','l1','10.1','',0)").run();
+  const updates: unknown[] = [];
+  h.sdk.stub("plugins.callRpc", async ({ method, input }: { method: string; input: any }) => {
+    if (method === "listTaskRows") return { tasks: [{ id: "c1", key: "EXA-1", projectId: project.id, status: "incoming" }] };
+    if (method === "updateTask") {
+      updates.push(input);
+      return { ok: true, task: { id: "c1", key: "EXA-1", projectId: project.id, status: "incoming", source: input.source } };
+    }
+    return { projects: [project] };
+  });
+  await h.setSettings({ botToken: "test", appToken: "sample" });
+  await vi.waitFor(() => expect(updates).toHaveLength(1));
+  expect(updates[0]).toEqual({
+    taskId: "c1",
+    source: { label: "Slack · #requests", url: "https://example.slack.com/archives/CONE/p10.1" },
+  });
+  expect(db.prepare("SELECT sourced FROM cards WHERE id='c1'").get()).toEqual({ sourced: 1 });
+});

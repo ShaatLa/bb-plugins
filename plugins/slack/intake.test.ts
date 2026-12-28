@@ -1,10 +1,11 @@
 import { expect, it, vi } from "vitest";
-import { fixture, identity, message } from "./fixture";
+import { experimental_PluginRpcCallError } from "@get-bb/plugin-sdk";
+import { fixture, identity, message, project } from "./fixture";
 import { receive } from "./socket";
 import { interact } from "./actions";
-import { recover } from "./slack";
+import { recover, SlackError } from "./slack";
 import { title } from "./messages";
-import type { Row } from "./store";
+import type { Card, Row } from "./store";
 
 it("sends all human text to the manager without assigning meaning in the plugin", async () => {
   const f = fixture();
@@ -262,4 +263,140 @@ it("creates the task with the file name when only the mention is left, and keeps
   const { input } = f.rpc.mock.calls.map(([c]) => c).find((c) => c.method === "createTask")!;
   expect(input.title).toBe("report.txt");
   expect(input.description).toContain("> UONE: *<@UBOT>*");
+});
+
+it("sets the card source to the channel and discussion root permalink without message text or people", async () => {
+  const f = fixture();
+  const root = "10.000001";
+  f.call.mockImplementation(async (method, args) => {
+    if (method === "conversations.info") return { channel: { name: "support-requests", is_private: false } };
+    if (method === "chat.getPermalink") {
+      expect(args).toEqual({ channel: f.link.channel, message_ts: root });
+      return { permalink: "https://example.slack.com/archives/CONE/p10000001" };
+    }
+    return { ok: true };
+  });
+  f.store.ingest(f.link, { ...message("Reply asking for work", "12.000001"), user: "UONE", thread_ts: root }, identity);
+  await f.selectTask();
+  await f.drain();
+  const { input } = f.rpc.mock.calls.map(([c]) => c).find((c) => c.method === "createTask")!;
+  expect(input.source).toEqual({
+    label: "Slack · #support-requests",
+    url: "https://example.slack.com/archives/CONE/p10000001",
+  });
+  expect(JSON.stringify(input.source)).not.toContain("UONE");
+  expect(JSON.stringify(input.source)).not.toContain("Reply asking for work");
+  expect(f.store.card(f.link.id, root)?.sourced).toBe(1);
+});
+
+it("still creates the card and logs the reason when Slack gives no usable permalink", async () => {
+  const f = fixture();
+  f.store.ingest(f.link, message("Create card without link"), identity);
+  await f.selectTask();
+  f.call.mockImplementation(async (method) => {
+    if (method === "chat.getPermalink") throw new SlackError("message_not_found");
+    return { ok: true };
+  });
+  await f.drain();
+  const { input } = f.rpc.mock.calls.map(([c]) => c).find((c) => c.method === "createTask")!;
+  expect(input).not.toHaveProperty("source");
+  expect(f.store.card(f.link.id, "11.000001")?.sourced).toBe(1);
+  expect(f.harness.logEntries.some((entry) => entry.level === "warn" && entry.message.includes("message_not_found"))).toBe(true);
+});
+
+it("still creates the card when Work Board does not accept source yet, logs why, and backfills later", async () => {
+  const f = fixture();
+  let supportsSource = false;
+  const updates: unknown[] = [];
+  f.harness.sdk.stub("plugins.callRpc", async ({ method, input }: { method: string; input: any }) => {
+    if (method === "listProjects") return { projects: [project] };
+    if (method === "config.get") return { projectId: project.id, values: { manager: f.state.manager, dodEnabled: "off" } };
+    if (method === "listTaskRows") return { tasks: input.taskIds.includes(f.task.id) ? [f.task] : [] };
+    if (method === "createTask") {
+      if (input.source !== undefined && !supportsSource) {
+        throw new experimental_PluginRpcCallError({ code: "invalid_input", message: "rpc input validation failed" });
+      }
+      return { ok: true, task: f.task };
+    }
+    if (method === "updateTask") {
+      if (!supportsSource) {
+        throw new experimental_PluginRpcCallError({ code: "invalid_input", message: "rpc input validation failed" });
+      }
+      updates.push(input);
+      return { ok: true, task: { ...f.task, source: input.source } };
+    }
+    throw new Error(method);
+  });
+  f.store.ingest(f.link, message("Create before Work Board supports source"), identity);
+  await f.selectTask();
+  await f.drain();
+  expect(f.store.card(f.link.id, "11.000001")).toMatchObject({ id: f.task.id, sourced: 0 });
+  expect(f.harness.logEntries.some((entry) => entry.level === "warn" && entry.message.includes("rpc input validation failed"))).toBe(true);
+
+  await f.intake.syncSources(f.error);
+  expect(updates).toHaveLength(0);
+  expect(f.store.card(f.link.id, "11.000001")?.sourced).toBe(0);
+
+  supportsSource = true;
+  await f.intake.syncSources(f.error);
+  expect(updates).toEqual([{ taskId: f.task.id, source: { label: "Slack · #requests", url: "https://example.com/p1" } }]);
+  expect(updates[0]).not.toHaveProperty("description");
+  expect(f.store.card(f.link.id, "11.000001")?.sourced).toBe(1);
+
+  await f.intake.syncSources(f.error);
+  expect(updates).toHaveLength(1);
+});
+
+it("backfills earlier cards once without changing description and handles refused or missing cards", async () => {
+  const f = fixture();
+  f.store.run(
+    "INSERT INTO cards(id,key,link,root,state,sourced) VALUES('c1','EXA-1',?,'10.1','',0),('c2','EXA-2',?,'10.2','',0),('c3','EXA-3',?,'10.3','',0),('c4','EXA-4',?,'10.4','',0)",
+    f.link.id,
+    f.link.id,
+    f.link.id,
+    f.link.id,
+  );
+  const updated: Record<string, unknown>[] = [];
+  f.call.mockImplementation(async (method, args) => {
+    if (method === "conversations.info") return { channel: { name: "alerts", is_private: true } };
+    if (method === "chat.getPermalink") return { permalink: `https://example.slack.com/archives/CONE/p${args?.message_ts}` };
+    return { ok: true };
+  });
+  f.harness.sdk.stub("plugins.callRpc", async ({ method, input }: { method: string; input: any }) => {
+    if (method === "listTaskRows") {
+      return {
+        tasks: [
+          { id: "c1", key: "EXA-1", projectId: project.id, status: "incoming" },
+          { id: "c2", key: "EXA-2", projectId: project.id, status: "incoming", source: { label: "Slack · #alerts", url: "https://example.slack.com/existing" } },
+          { id: "c3", key: "EXA-3", projectId: project.id, status: "incoming" },
+        ],
+      };
+    }
+    if (method === "updateTask") {
+      updated.push(input);
+      if (input.taskId === "c3") {
+        return { ok: false, error: { code: "task_source_refused", message: "Only the plugin that created this card can set its source" } };
+      }
+      return { ok: true, task: { id: input.taskId, key: "EXA-1", projectId: project.id, status: "incoming", source: input.source } };
+    }
+    throw new Error(method);
+  });
+
+  await f.intake.syncSources(f.error);
+  expect(updated).toEqual([
+    { taskId: "c1", source: { label: "Slack · #alerts", url: "https://example.slack.com/archives/CONE/p10.1" } },
+    { taskId: "c3", source: { label: "Slack · #alerts", url: "https://example.slack.com/archives/CONE/p10.3" } },
+  ]);
+  for (const call of updated) expect(call).not.toHaveProperty("description");
+  expect(f.store.all<Card>("SELECT * FROM cards ORDER BY id").map((c) => [c.id, c.sourced])).toEqual([
+    ["c1", 1],
+    ["c2", 1],
+    ["c3", 1],
+    ["c4", 1],
+  ]);
+  expect(f.harness.logEntries.some((entry) => entry.level === "warn" && entry.message.includes("EXA-3"))).toBe(true);
+  expect(f.error).not.toHaveBeenCalled();
+
+  await f.intake.syncSources(f.error);
+  expect(updated).toHaveLength(2);
 });

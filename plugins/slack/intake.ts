@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { download, extracted, storedFiles } from "./files";
 import { askResult } from "./actions";
-import { title } from "./messages";
-import { pastStart, taskState, type Board } from "./board";
+import { channelName, title } from "./messages";
+import { describeError, pastStart, taskState, type Board, type TaskSource } from "./board";
 import { z } from "zod";
 import { SlackError, type Slack, type Identity } from "./slack";
 import { botMessage } from "./routing";
@@ -30,6 +30,23 @@ const inRussian = (reason: string) => {
   const found = russianReasons.find(([pattern]) => pattern.test(reason));
   return found ? reason.replace(found[0], found[1]) : reason;
 };
+const permanentSlackErrors = new Set([
+  "message_not_found",
+  "channel_not_found",
+  "thread_not_found",
+  "not_in_channel",
+  "is_archived",
+  "missing_scope",
+]);
+const isPermanentSlackError = (error: unknown) =>
+  (error instanceof SlackError && permanentSlackErrors.has(error.code)) || error instanceof z.ZodError;
+const validSourceUrl = (url: string) =>
+  url.length <= 2048 && /^https:\/\/[^\s\p{Cc}]+$/u.test(url) && URL.canParse(url);
+const sourceLabel = (channel: string) => {
+  const clean = channel.replace(/[\p{Cc}\u2028\u2029]+/gu, " ").replace(/^#/, "").trim();
+  return (clean ? `Slack · #${clean}` : "Slack").slice(0, 120).trim();
+};
+const errorDetail = (error: unknown) => (error instanceof SlackError ? error.code : describeError(error));
 type Change = { link: Link; card: Card; mark: string };
 
 export class Intake {
@@ -96,12 +113,20 @@ export class Intake {
       if (s.one("SELECT 1 FROM inbox WHERE link=? AND root=? AND state='result'", row.link, row.root)) return finish();
       return askResult(s, row);
     }
-    const url = await this.api.permalink(link, row.root);
+    const linkInfo = await this.readPermalink(link, row.root, "create");
     const heading = row.proposal ? JSON.parse(row.proposal).title : await title(this.api, this.identity.bot, row);
     if (!this.valid(link)) return;
+    let source: TaskSource | undefined;
+    if (linkInfo.sourceUrl) {
+      const label = await this.readChannelLabel(link, false);
+      if (!this.valid(link)) return;
+      if (label) source = { label, url: linkInfo.sourceUrl };
+    }
     const context = s.contextRows(row);
-    const task = await this.board.create(link, row, heading, context.text, url, requires);
+    const created = await this.board.create(link, row, heading, context.text, linkInfo.url, requires, source);
     if (!this.valid(link)) return;
+    const task = created?.task ?? null;
+    const sourced = created?.sourced || linkInfo.permanent ? 1 : 0;
     const failures: string[] = [];
     if (task) {
       for (const source of context.rows) for (const [index, file] of storedFiles(source.files).entries()) {
@@ -136,12 +161,13 @@ export class Intake {
       if (!task) s.post(row, "refused" + row.id, "Не удалось создать задачу. Проверьте текст заявки.");
       else {
         const inserted = s.run(
-          "INSERT OR IGNORE INTO cards(id,key,link,root,source,state) VALUES(?,?,?,?,?,'')",
+          "INSERT OR IGNORE INTO cards(id,key,link,root,source,state,sourced) VALUES(?,?,?,?,?,'',?)",
           task.id,
           task.key,
           link.id,
           row.root,
           row.id,
+          sourced,
         );
         if (inserted) {
           s.reactions.set(task.id, "");
@@ -371,5 +397,101 @@ export class Intake {
     }
     await this.reactWaiting();
     return more;
+  }
+  private async readPermalink(
+    link: Link,
+    root: string,
+    mode: "create" | "backfill",
+  ): Promise<{ url: string; sourceUrl: string; permanent: boolean }> {
+    let url = "";
+    try {
+      url = await this.api.permalink(link, root);
+    } catch (e) {
+      if (!this.valid(link)) return { url: "", sourceUrl: "", permanent: false };
+      const permanent = isPermanentSlackError(e);
+      if (permanent || mode === "create") {
+        this.board.bb.log.warn(`Could not get Slack permalink for ${link.channel}/${root}: ${errorDetail(e)}`);
+      }
+      return { url: "", sourceUrl: "", permanent };
+    }
+    if (!this.valid(link)) return { url: "", sourceUrl: "", permanent: false };
+    if (!validSourceUrl(url)) {
+      this.board.bb.log.warn(`Slack permalink for ${link.channel}/${root} cannot be used as a task source.`);
+      return { url, sourceUrl: "", permanent: true };
+    }
+    return { url, sourceUrl: url, permanent: false };
+  }
+  private async readChannelLabel(link: Link, requireChannel: boolean): Promise<string | null> {
+    try {
+      return sourceLabel(await channelName(this.api, link.channel));
+    } catch (e) {
+      if (!this.valid(link)) return null;
+      if (!requireChannel || isPermanentSlackError(e)) {
+        this.board.bb.log.warn(`Could not read Slack channel name for ${link.channel}: ${errorDetail(e)}`);
+        return sourceLabel("");
+      }
+      return null;
+    }
+  }
+  /** Backfill Work Board source once for cards created before source tracking existed. */
+  async syncSources(failed: () => void = () => {}) {
+    const s = this.store;
+    for (const link of s.links(this.identity.team)) {
+      const pending = s.all<Card>("SELECT * FROM cards WHERE link=? AND sourced=0", link.id);
+      if (!pending.length) continue;
+      let tasks: Awaited<ReturnType<Board["rows"]>>;
+      try {
+        tasks = await this.board.rows(pending.map((c) => c.id));
+      } catch {
+        failed();
+        return;
+      }
+      if (!this.valid(link)) continue;
+      for (const card of pending) {
+        if (!this.valid(link)) break;
+        const current = s.one<Card>("SELECT * FROM cards WHERE id=?", card.id);
+        if (!current || current.sourced) continue;
+        const task = tasks.get(card.id);
+        if (!task || task.projectId !== link.project || task.source) {
+          s.run("UPDATE cards SET sourced=1 WHERE id=?", card.id);
+          continue;
+        }
+        const linkInfo = await this.readPermalink(link, card.root, "backfill");
+        if (!this.valid(link)) break;
+        if (!linkInfo.sourceUrl) {
+          if (linkInfo.permanent) s.run("UPDATE cards SET sourced=1 WHERE id=?", card.id);
+          else failed();
+          continue;
+        }
+        const label = await this.readChannelLabel(link, true);
+        if (!this.valid(link)) break;
+        if (!label) {
+          failed();
+          continue;
+        }
+        let result;
+        try {
+          result = await this.board.setSource(card.id, { label, url: linkInfo.sourceUrl });
+        } catch {
+          failed();
+          continue;
+        }
+        if (!this.valid(link)) break;
+        if (result.outcome === "updated") {
+          s.run("UPDATE cards SET sourced=1 WHERE id=?", card.id);
+        } else if (result.outcome === "refused") {
+          this.board.bb.log.warn(`Could not backfill source for ${card.key}: ${result.reason}`);
+          s.run("UPDATE cards SET sourced=1 WHERE id=?", card.id);
+        } else {
+          if (!this.board.warnedUnsupportedSource) {
+            this.board.warnedUnsupportedSource = true;
+            this.board.bb.log.warn(
+              `Work Board does not accept task source yet (${result.reason}); will retry existing cards later.`,
+            );
+          }
+          return;
+        }
+      }
+    }
   }
 }

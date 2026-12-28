@@ -74,6 +74,7 @@ export default function plugin(bb: BbPluginApi) {
     problem = "",
     working = false,
     dirty = false,
+    syncing = false,
     stopped = false;
   const changed = () => {
     if (!stopped) bb.realtime.publish("slack-changed", {});
@@ -86,6 +87,17 @@ export default function plugin(bb: BbPluginApi) {
     }
   };
   const failed = () => warn("A Slack or Work Board operation failed. Pending work will retry.");
+  const syncSources = async (session: Session) => {
+    if (syncing || stopped || current !== session) return;
+    syncing = true;
+    try {
+      await new Intake(store, board, session.api, session.identity).syncSources(failed);
+    } catch {
+      failed();
+    } finally {
+      syncing = false;
+    }
+  };
   function wake() {
     if (stopped || !current) return;
     dirty = true;
@@ -139,7 +151,10 @@ export default function plugin(bb: BbPluginApi) {
         await connect(store, botToken, appToken, active, {
           online(session) {
             current = session;
-            if (session) problem = "";
+            if (session) {
+              problem = "";
+              void syncSources(session);
+            }
             changed();
           },
           wake,
@@ -151,12 +166,14 @@ export default function plugin(bb: BbPluginApi) {
   bb.background.schedule("reconcile", "* * * * *", async () => {
     await sessions.reconcile();
     if (!current) return;
+    const session = current;
     wake();
-    const intake = new Intake(store, board, current.api, current.identity);
+    const intake = new Intake(store, board, session.api, session.identity);
     try {
       const changes = await intake.complete();
       wake();
       await intake.react(changes);
+      await syncSources(session);
     } catch {
       failed();
     }
