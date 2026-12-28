@@ -53,8 +53,11 @@ it("binds only member channels in the authenticated workspace and disposes the s
     close = close;
   }
   vi.stubGlobal("WebSocket", Socket);
-  vi.spyOn(Slack.prototype, "call").mockImplementation(async (m, args) => {
-    if (m === "auth.test") return { team_id: "TEXAMPLE", team: "Example", user_id: "UBOT", bot_id: "BAPP" };
+  vi.spyOn(Slack.prototype, "call").mockImplementation(async function (this: Slack, m, args) {
+    if (m === "auth.test") {
+      this.scopes = new Set(["chat:write"]);
+      return { team_id: "TEXAMPLE", team: "Example", user_id: "UBOT", bot_id: "BAPP" };
+    }
     if (m === "apps.connections.open") return { url: "wss://example.com" };
     if (m === "users.conversations")
       return {
@@ -70,6 +73,8 @@ it("binds only member channels in the authenticated workspace and disposes the s
   await vi.waitFor(async () =>
     expect(await h.callRpc("status", null)).toMatchObject({ connected: true, projects: [{ result: true }] }),
   );
+  expect(await h.callRpc("status", null)).toMatchObject({ problem: expect.stringContaining("files:read") });
+  expect(JSON.stringify(await h.callRpc("status", null))).not.toContain("files:write");
   const entry = { projectId: project.id, key: "CONE", value: true, team: "TEXAMPLE" };
   await expect(h.callRpc("config.set", { ...entry, team: "TOTHER" })).rejects.toThrow();
   await expect(h.callRpc("config.set", { ...entry, key: "CUNKNOWN" })).rejects.toThrow();

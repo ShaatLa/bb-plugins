@@ -14,6 +14,8 @@ oauth_config:
       - chat:write
       - reactions:write
       - users:read
+      - files:read
+      - files:write
 settings:
   socket_mode_enabled: true
   interactivity:

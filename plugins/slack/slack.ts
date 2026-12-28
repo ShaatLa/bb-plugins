@@ -2,6 +2,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import type { Link, Store } from "./store";
 import { channelId } from "./routing";
+import { slackFileUrl } from "./files";
 
 export class SlackError extends Error {
   constructor(public code: string) {
@@ -24,11 +25,17 @@ const root = z.object({
 
 export class Slack {
   reactionRetryAt = 0;
+  scopes: Set<string> | null = null;
   constructor(
     private botToken: string,
     private appToken: string,
     public signal: AbortSignal,
   ) {}
+  async download(url: string) {
+    if (!slackFileUrl(url)) throw new Error("Untrusted Slack file URL");
+    return fetch(url, { headers: { Authorization: "Bearer " + this.botToken }, redirect: "manual",
+      signal: AbortSignal.any([this.signal, AbortSignal.timeout(15000)]) });
+  }
   async call(method: string, args: Record<string, unknown> = {}): Promise<unknown> {
     const read = [
       "users.conversations",
@@ -52,6 +59,8 @@ export class Slack {
         body: read ? undefined : JSON.stringify(args),
         signal: AbortSignal.any([this.signal, AbortSignal.timeout(15000)]),
       });
+      const scopes = res.headers.get("x-oauth-scopes");
+      if (method !== "apps.connections.open" && scopes !== null) this.scopes = new Set(scopes.split(",").map(scope => scope.trim()));
       if (res.status === 429) {
         const seconds = Number(res.headers.get("retry-after")) || 10;
         // A task can change or be unlinked during the wait. Recompute the mark on a later pass.

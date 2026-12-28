@@ -107,7 +107,7 @@ export default function plugin(bb: BbPluginApi) {
       }
     })();
   }
-  const { dispatch, sessions } = registerManager(bb, store, board, wake);
+  const { dispatch, sessions } = registerManager(bb, store, board, wake, () => current?.api);
   let revision = 0,
     restart: AbortController | undefined;
   settings.onChange(() => {
@@ -246,7 +246,7 @@ export default function plugin(bb: BbPluginApi) {
           team,
           channels,
           projects,
-          problem,
+          problem: [problem, s.api.scopes && !s.api.scopes.has("files:read") ? "Missing files:read: reinstall the Slack app after granting it." : ""].filter(Boolean).join(" "),
           links: links.map(({ channel, project, purpose, delay }) => ({ channel, project, purpose, delay })),
         };
       } catch {

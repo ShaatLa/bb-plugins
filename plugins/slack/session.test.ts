@@ -886,3 +886,14 @@ it("fails a message the manager leaves undecided, without passing it on again", 
   expect(f.send).toHaveBeenCalledOnce();
   expect(f.gate.start).toHaveBeenCalledOnce();
 });
+
+it("delivers files to a separate answerer session", async () => {
+  const f = setup();
+  vi.spyOn(f.api, "download").mockImplementation(async () => new Response("file contents"));
+  f.store.ingest(f.link, { ...message("", "21.000001"), files: [{ id: "FONE", name: "note.txt", mimetype: "text/plain", size: 13, url_private: "https://files.slack.com/note" }] }, identity);
+  await f.drain(); await f.dispatch(); await settled();
+  const job = f.store.one<Job>("SELECT * FROM jobs WHERE state='sent'")!;
+  const result = await f.call("fetch", job.id, "thr_session1");
+  expect(String(result)).toContain("file contents");
+  expect(String(result)).toContain("note.txt");
+});

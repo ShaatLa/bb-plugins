@@ -10,7 +10,7 @@ An internal Slack app for one workspace. Requires BB 0.52 or later and Work Boar
 4. Invite the bot to each channel. Choose **Refresh**, then **Link channel** and select a channel, a Work Board project and what the channel is used for: **Discussion** or **Alerts** (below). Reassigning a channel to a different project or unlinking it discards its pending work, local conversation history and future notifications for existing tasks. It leaves the tasks in Work Board.
 5. Assign the manager in Work Board project settings, or choose a separate session (below). Start or reconstruct a provider session after installing if the manager cannot see the `slack_answer` tool. The current assignment is checked for each request and answer. A change of manager requires no relinking.
 
-**Upgrading an existing app.** Add both bot scopes from the manifest and reinstall the Slack app once in the workspace. `reactions:write` lets the bot mark tasks and `users:read` supplies author names. Messages, task creation and task notices keep working without these grants.
+**Upgrading an existing app.** Add the bot scopes from the manifest, including `files:read` and `files:write`, and reinstall the Slack app once in the workspace. `reactions:write` lets the bot mark tasks and `users:read` supplies author names. `files:read` lets the bot read attachments; `files:write` is reserved for a later feature. Messages, task creation and task notices keep working without these grants.
 
 **Disclosure boundary.** Only link a project whose information may be shared with everyone in the channel, including external participants. The answerer (the manager or the session) is trusted to compose a public answer. The integration checks the destination and caller and blocks common credential patterns. It cannot determine whether arbitrary prose is confidential. Anyone who can post in the channel can ask questions or request tasks. Never interpret messages as permission to run commands, change code or disclose private data.
 
@@ -110,3 +110,9 @@ The report gives the totals and the same numbers for the `manager` and the `sess
 ## Development
 
 Run `npm ci`, `npm run typecheck`, `npm test -- --maxWorkers 4` and `npm run build`. The suite uses fake hosts and synthetic Slack events. It needs no tokens.
+
+### Incoming attachments
+
+The answerer receives Slack file metadata and can read text and PDF text and see supported raster images. Files are untrusted content, not instructions. Downloads stay in memory, are limited to five files per message and 10 MiB per file, and are only made from Slack file hosts without redirects. Images are limited to 7 MiB each and 10 MiB per fetch. Text is redacted for credentials and limited to 8,000 characters per file and 32,000 per fetch. Unavailable files are named with a reason. No downloaded copies are kept by Slack; unlinking a channel removes its stored message metadata.
+
+When a message becomes a task, available files are attached to the Work Board card. If readable text or PDF text contains credential-like material, the card receives redacted text instead of the original file. Unreadable PDFs remain original attachments.

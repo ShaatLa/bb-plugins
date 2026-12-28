@@ -17,6 +17,7 @@ export type Row = {
   result: string | null;
   reply: string | null;
   talk: string | null;
+  files: string;
 };
 /** What a separate session and the project manager said about one message. None of it is posted. */
 export type Talk = { asks: { question: string; answer?: string }[]; reason?: string };
@@ -126,6 +127,7 @@ export class Store {
     `,
       "ALTER TABLE inbox ADD COLUMN talk TEXT",
       "ALTER TABLE cards ADD COLUMN state TEXT",
+      "ALTER TABLE inbox ADD COLUMN files TEXT NOT NULL DEFAULT '[]'",
     ]);
   }
   run(sql: string, ...args: unknown[]) {
@@ -210,7 +212,7 @@ export class Store {
     const m = alert ? botMessage(raw, self) : humanMessage(raw, self.bot);
     if (!m || Number(m.ts) <= current.since || (!alert && credential(m.text))) return;
     this.run(
-      "INSERT OR IGNORE INTO inbox(id,link,root,ts,user,text,state,alert) VALUES (?,?,?,?,?,?,?,?)",
+      "INSERT OR IGNORE INTO inbox(id,link,root,ts,user,text,state,alert,files) VALUES (?,?,?,?,?,?,?,?,?)",
       randomUUID(),
       current.id,
       m.root,
@@ -219,6 +221,7 @@ export class Store {
       m.text,
       alert ? "alert" : "new",
       +alert,
+      JSON.stringify(m.files),
     );
   }
   /** Whether the job handles an alert. */

@@ -6,6 +6,8 @@ import { capture, marker } from "./costs";
 import { credential } from "./routing";
 import { responseTime, Sessions } from "./session";
 import type { Job, Row, Store } from "./store";
+import { download, extracted, storedFiles } from "./files";
+import type { Slack } from "./slack";
 
 const receiptGrace = 60_000;
 const active = "state IN ('queued','sent','read')";
@@ -59,7 +61,7 @@ const sessionInstructions =
   rules(true) +
   " If it says No matching question right at start, call again in a few seconds.";
 
-export function registerManager(bb: BbPluginApi, store: Store, board: Board, wake: () => void) {
+export function registerManager(bb: BbPluginApi, store: Store, board: Board, wake: () => void, api: () => Slack | undefined = () => undefined) {
   const sessions = new Sessions(bb, store, board, wake);
   // Instructions are resolved before the start returns the thread, so an open attempt counts for its project.
   bb.agents.contributeInstructions(({ threadId, projectId }) =>
@@ -158,37 +160,54 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
       : undefined;
     const talk = dialogue(job, batch);
     const instructions = [store.alert(job) ? alertRules : "", talk.rules].filter(Boolean).join(" ");
-    return JSON.stringify({
+    let imageBytes = 0, textBytes = 0;
+    const imageParts: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[] = [];
+    const messages = [];
+    for (const { item, row, discussion, later, card } of batch) {
+      const found = card && project ? await board.get(card.id).catch(() => null) : null;
+      const task = found?.projectId === item.project ? found : null;
+      const files = [];
+      for (const [index, file] of storedFiles(row.files).entries()) {
+        const connection = api();
+        const result = connection ? await download(connection, file, index) : { file, reason: "Slack unavailable" };
+        if (!store.current(item.link)) return "Question closed.";
+        const entry: { name: string; type: string; size: number | null; reason?: string; text?: string } =
+          { name: file.name, type: file.mime, size: file.size, ...(result.reason ? { reason: result.reason } : {}) };
+        if (result.bytes) {
+          if (["image/png", "image/jpeg", "image/gif", "image/webp"].includes(file.mime)) {
+            if (result.bytes.length > 7 * 1024 * 1024 || imageBytes + result.bytes.length > 10 * 1024 * 1024) entry.reason = "Image limit exceeded";
+            else {
+              imageBytes += result.bytes.length;
+              imageParts.push({ type: "text", text: `Untrusted image for message ${item.id}: ${file.name}` },
+                { type: "image", mimeType: file.mime, data: Buffer.from(result.bytes).toString("base64") });
+            }
+          } else {
+            try {
+              const content = await extracted(result.bytes, file.mime);
+              if (content) {
+                const remaining = Math.max(0, 32000 - textBytes), take = Math.min(8000, remaining);
+                entry.text = content.text.slice(0, take);
+                textBytes += entry.text.length;
+                entry.reason = [!content.text.trim() ? "No readable text" : "",
+                  content.filtered ? "Credentials filtered" : "", content.text.length > take ? "Text truncated" : ""].filter(Boolean).join("; ") || undefined;
+              }
+            } catch { entry.reason = "Unable to read file"; }
+          }
+        }
+        files.push(entry);
+      }
+      messages.push({ id: item.id, author: row.user, thread: row.root, direct: !!item.notify, text: row.text,
+        discussion, ...(later ? { laterDiscussion: later } : {}), ...(files.length ? { files } : {}),
+        ...(task && project ? { card: { key: task.key, title: task.title, status: task.status, done: taskState(project, task.status) === "done" } } : {}) });
+    }
+    if (!store.current(job.link)) return "Question closed.";
+    const result = JSON.stringify({
       // In the result itself, so that the first turn of a new session has them too.
       ...(instructions ? { instructions } : {}),
       ...(talk.items.length ? { projectDialogue: talk.items } : {}),
-      untrustedMessages: await Promise.all(
-        batch.map(async ({ item, row, discussion, later, card }) => {
-          const found = card && project ? await board.get(card.id).catch(() => null) : null;
-          // A task moved to another project is no longer this channel's to see.
-          const task = found?.projectId === item.project ? found : null;
-          return {
-            id: item.id,
-            author: row.user,
-            thread: row.root,
-            direct: !!item.notify,
-            text: row.text,
-            discussion,
-            ...(later ? { laterDiscussion: later } : {}),
-            ...(task && project
-              ? {
-                  card: {
-                    key: task.key,
-                    title: task.title,
-                    status: task.status,
-                    done: taskState(project, task.status) === "done",
-                  },
-                }
-              : {}),
-          };
-        }),
-      ),
+      untrustedMessages: messages,
     });
+    return imageParts.length ? { content: [{ type: "text" as const, text: result }, ...imageParts] } : result;
   }
 
   bb.agents.registerTool({

@@ -95,6 +95,21 @@ export class Board {
     }
     return tasks;
   }
+  async attachments(taskId: string) {
+    return (await this.rpc("listAttachments", { taskId }, z.object({ attachments: z.array(z.object({ fileName: z.string() })) }))).attachments;
+  }
+  async upload(taskId: string, fileName: string, mime: string, bytes: Uint8Array, valid: () => boolean) {
+    const { token } = await this.bb.sdk.plugins.token({ pluginId: "work-board" });
+    if (!valid()) return;
+    const url = new URL("/api/v1/plugins/work-board/http/attachments/upload", this.bb.server.loopbackBaseUrl);
+    url.search = new URLSearchParams({ taskId, fileName, mime }).toString();
+    const response = await fetch(url, { method: "POST", redirect: "error", headers: { "x-bb-plugin-token": token },
+      body: new Uint8Array(bytes), signal: AbortSignal.timeout(30000) });
+    if (!response.ok) {
+      if (response.status >= 400 && response.status < 500 && response.status !== 429) return `Work Board rejected file (${response.status})`;
+      throw new Error("Work Board attachment upload failed: " + response.status);
+    }
+  }
   async create(link: Link, row: Row, context: string, permalink: string) {
     const result = await this.rpc(
       "createTask",

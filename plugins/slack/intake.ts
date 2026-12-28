@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { download, extracted, storedFiles } from "./files";
 import { askResult } from "./actions";
 import { pastStart, taskState, type Board } from "./board";
 import { z } from "zod";
@@ -55,7 +56,7 @@ export class Intake {
     const now = found.messages.map((raw) => botMessage(raw, this.identity)).find((m) => m?.ts === row.ts);
     if (!now) return void s.run("UPDATE inbox SET state='deleted' WHERE id=?", row.id);
     s.db.transaction(() => {
-      s.run("UPDATE inbox SET text=? WHERE id=?", now.text, row.id);
+      s.run("UPDATE inbox SET text=?,files=? WHERE id=?", now.text, JSON.stringify(now.files), row.id);
       this.job(link, row, false);
     })();
   }
@@ -82,6 +83,36 @@ export class Intake {
     if (!this.valid(link)) return;
     const task = await this.board.create(link, row, s.context(row), url);
     if (!this.valid(link)) return;
+    const failures: string[] = [];
+    if (task) {
+      for (const [index, file] of storedFiles(row.files).entries()) {
+        const digest = createHash("sha256").update(file.id || `${row.id}/${index}`).digest("hex").slice(0, 16);
+        const prefix = `slack-${digest}-`;
+        const existingFiles = await this.board.attachments(task.id);
+        if (!this.valid(link)) return;
+        if (existingFiles.some((a) => a.fileName.startsWith(prefix))) continue;
+        const result = await download(this.api, file, index);
+        if (!this.valid(link)) return;
+        if (result.transient) throw new Error("Slack file download deferred");
+        if (!result.bytes) { failures.push(`${file.name}: ${result.reason}`); continue; }
+        let bytes = result.bytes, mime = file.mime, name = file.name;
+        try {
+          const content = await extracted(bytes, mime);
+          if (content?.filtered) {
+            bytes = Buffer.from(content.text, "utf8"); mime = "text/plain"; name += ".redacted.txt";
+          }
+        } catch {
+          // Unreadable PDFs remain original; unreadable text cannot safely pass the credential filter.
+          if (mime !== "application/pdf") { failures.push(`${file.name}: Unable to read text safely`); continue; }
+        }
+        const safe = name.normalize("NFC").replace(/[\\/\u0000-\u001f\u007f<>:"|?*\u202a-\u202e\u2066-\u2069]/g, "_").slice(0, 90);
+        if (!this.valid(link)) return;
+        if (!/^[\w!#$&^_.+-]+\/[\w!#$&^_.+-]+$/.test(mime)) mime = "application/octet-stream";
+        const rejected = await this.board.upload(task.id, prefix + safe, mime, bytes, () => this.valid(link));
+        if (!this.valid(link)) return;
+        if (rejected) failures.push(`${file.name}: ${rejected}`);
+      }
+    }
     s.db.transaction(() => {
       if (!task) s.post(row, "refused" + row.id, "Не удалось создать задачу. Проверьте текст заявки.");
       else {
@@ -94,7 +125,7 @@ export class Intake {
           row.id,
         );
         if (inserted) s.reactions.set(task.id, "");
-        s.post(row, "created", "Задача " + task.key + " создана. Она ждёт разбора.");
+        s.post(row, "created", "Задача " + task.key + " создана. Она ждёт разбора." + (failures.length ? " Не удалось приложить: " + failures.join("; ") : ""));
       }
       finish();
     })();

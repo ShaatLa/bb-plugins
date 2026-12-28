@@ -2,10 +2,32 @@ import { z } from "zod";
 
 export const channelId = z.string().regex(/^[CG][A-Z0-9]+$/);
 const timestamp = z.string().regex(/^\d+\.\d+$/);
+const fileSchema = z.object({
+  id: z.string().optional(),
+  name: z.string().optional(),
+  mimetype: z.string().optional(),
+  size: z.number().nonnegative().optional(),
+  url_private_download: z.string().optional(),
+  url_private: z.string().optional(),
+  mode: z.string().optional(),
+});
+export type SlackFile = { id: string; name: string; mime: string; size: number | null; url: string; deleted: boolean };
+function files(raw: unknown): SlackFile[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((item) => {
+    const parsed = fileSchema.safeParse(item);
+    if (!parsed.success) return [];
+    const f = parsed.data;
+    return [{ id: f.id ?? "", name: redact(f.name || "file"), mime: redact(f.mimetype || "application/octet-stream"),
+      size: f.size ?? null, url: f.url_private_download ?? f.url_private ?? "", deleted: f.mode === "tombstone" }];
+  });
+}
+const fileNames = (list: SlackFile[]) => list.map((file) => file.name).join(", ");
 const message = z.object({
   type: z.literal("message"),
   user: z.string().regex(/^[UW][A-Z0-9]+$/),
-  text: z.string().trim().min(1),
+  text: z.string().optional(),
+  files: z.array(z.unknown()).optional(),
   ts: timestamp,
   thread_ts: timestamp.optional(),
   subtype: z.enum(["file_share", "thread_broadcast"]).optional(),
@@ -17,7 +39,10 @@ export function humanMessage(raw: unknown, self: string) {
   const parsed = message.safeParse(raw);
   if (!parsed.success || parsed.data.user === self) return;
   const { text, user, ts, thread_ts } = parsed.data;
-  return { text: text.slice(0, 8000), user, ts, root: thread_ts ?? ts };
+  const attached = files(parsed.data.files);
+  const shown = text?.trim() || fileNames(attached);
+  if (!shown) return;
+  return { text: shown.slice(0, 8000), user, ts, root: thread_ts ?? ts, files: attached };
 }
 
 const botPost = z.object({
@@ -30,6 +55,7 @@ const botPost = z.object({
   text: z.string().optional(),
   blocks: z.array(z.unknown()).optional(),
   attachments: z.array(z.unknown()).optional(),
+  files: z.array(z.unknown()).optional(),
 });
 type Self = { bot: string; botId: string };
 /** A top-level message of another bot, as an Alerts channel reads it. */
@@ -40,7 +66,8 @@ export function botMessage(raw: unknown, self: Self) {
   if (!bot_id && subtype !== "bot_message") return;
   if (user === self.bot || bot_id === self.botId || (thread_ts && thread_ts !== ts)) return;
   const shown = lines([text, readable(blocks), ...(attachments ?? []).map(attachment)]);
-  return { text: redact(shown.trim()), user: user ?? bot_id ?? "bot", ts, root: ts };
+  const attached = files(parsed.data.files);
+  return { text: redact(shown.trim() || fileNames(attached)), user: user ?? bot_id ?? "bot", ts, root: ts, files: attached };
 }
 
 const str = (value: unknown) => (typeof value === "string" ? value : "");

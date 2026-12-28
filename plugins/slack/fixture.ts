@@ -55,7 +55,7 @@ export function fixture() {
   const send = vi.fn(async () => ({ ok: true as const, delivery: "sent" as const, messageSequence: 1 }));
   harness.sdk.stub("threads.send", send);
   harness.sdk.stub("threads.events.list", async () => []);
-  const { dispatch, sessions } = registerManager(bb, store, board, () => {});
+  const { dispatch, sessions } = registerManager(bb, store, board, () => {}, () => api);
   const intake = new Intake(store, board, api, identity);
   const error = vi.fn();
   const drain = () => intake.drain(error);
@@ -104,6 +104,7 @@ export function fixture() {
     store,
     link,
     bb,
+    board,
     harness,
     call,
     thread,
