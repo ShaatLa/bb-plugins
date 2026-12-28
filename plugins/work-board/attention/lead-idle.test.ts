@@ -76,6 +76,15 @@ function createWorld() {
     if (options.compacted) events.push({ seq: ++seq, type: "thread/compacted", createdAt: Date.now(), scope: { kind: "thread" }, data: {} });
     events.push({ seq: ++seq, type: "turn/completed", createdAt: Date.now(), scope: { kind: "turn", turnId }, data: {} });
   };
+  /** The thread's next turn ends with a provider error and leaves it in `error`. */
+  const fail = (threadId: string, detail = "Weekly limit reached") => {
+    turn(threadId);
+    const events = world.events.get(threadId)!;
+    const done = events.at(-1)!;
+    done.data = { status: "failed" };
+    events.splice(events.length - 1, 0, { seq: done.seq - 0.5, type: "provider/error", createdAt: Date.now(), scope: done.scope, data: { message: "Provider error", detail } });
+    world.threads.get(threadId)!.status = "error";
+  };
   /** The queued row leaves the queue and its thread runs a turn on it. */
   const run = (row: QueueRow) => {
     world.queue.splice(world.queue.indexOf(row), 1);
@@ -139,7 +148,7 @@ function createWorld() {
       },
     },
   };
-  return Object.assign(world, { sdk, addRow, turn, run });
+  return Object.assign(world, { sdk, addRow, turn, run, fail });
 }
 
 const disposers: (() => Promise<unknown>)[] = [];
@@ -1076,5 +1085,142 @@ describe("a lifted pause", () => {
     await f.at(31);
     expect(f.sent(LEAD)).toHaveLength(1);
     expect(f.sent(LEAD)[0]!.text).toContain(LEAD_REMINDER_TAIL);
+  });
+});
+
+describe("a failed lead", () => {
+  const OTHER = "thr_lead_two";
+  /** The lead's turn fails `seconds` after the start. */
+  const failAt = (f: ReturnType<typeof setup>, seconds: number, lead = LEAD, detail?: string) => {
+    vi.setSystemTime(T0 + seconds * 1000);
+    f.world.fail(lead, detail);
+  };
+  const retry = (f: ReturnType<typeof setup>) => { f.world.addRow(LEAD, "Please continue.", null).payload = { kind: "retry" }; };
+
+  it("is told to the manager within two minutes, and gets no reminder", async () => {
+    const f = setup();
+    const task = f.card("Example");
+    await f.observe();
+    failAt(f, 30);
+    await f.at(1);
+    expect(f.world.sends).toEqual([]);
+    await f.at(2);
+    expect(f.sent(MANAGER)).toHaveLength(1);
+    const text = f.sent(MANAGER)[0]!.text;
+    expect(text).toContain("`Lead failed`: 1 lead ended its turn with an error");
+    expect(text).toContain(`lead @thread:${LEAD}: [LEA-${task.number}](/plugins/work-board/work-board/task/LEA-${task.number}): In Progress`);
+    expect(text).toContain("Error: Provider error: Weekly limit reached");
+    expect(text).toContain("bb thread retry");
+    await f.at(11);
+    await f.at(30);
+    expect(f.world.sends).toHaveLength(1);
+  });
+
+  it("is judged as soon as it is due, without waiting for the next scheduled pass", async () => {
+    vi.useRealTimers();
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    vi.setSystemTime(T0);
+    const f = setup();
+    f.card("Example");
+    await f.observe();
+    failAt(f, 10);
+    await f.at(0.5);
+    expect(f.world.sends).toEqual([]);
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(f.sent(MANAGER)).toHaveLength(1);
+  });
+
+  it("withdraws the reminder it had not read", async () => {
+    const f = setup();
+    f.card("Example");
+    await f.observe();
+    await f.at(11);
+    expect(f.queued(LEAD)).toHaveLength(1);
+    failAt(f, 12 * 60);
+    await f.at(14);
+    expect(f.sent(MANAGER)).toHaveLength(1);
+    await f.at(15);
+    expect(f.queued(LEAD)).toEqual([]);
+    expect(f.sent(LEAD)).toHaveLength(1);
+  });
+
+  it("says nothing while a retry or another message is queued, and tells a retry that fails again", async () => {
+    const f = setup();
+    f.card("Example");
+    await f.observe();
+    failAt(f, 30);
+    retry(f);
+    await f.at(3);
+    await f.at(30);
+    expect(f.world.sends).toEqual([]);
+    f.world.queue.length = 0;
+    failAt(f, 31 * 60);
+    await f.at(33);
+    expect(f.sent(MANAGER)).toHaveLength(1);
+    f.world.queue.length = 0;
+    failAt(f, 40 * 60, LEAD, "Network is down");
+    await f.at(42);
+    expect(f.sent(MANAGER)).toHaveLength(2);
+    expect(f.sent(MANAGER)[1]!.text).toContain("Network is down");
+  });
+
+  it("is told once across a restart", async () => {
+    const f = setup();
+    f.card("Example");
+    await f.observe();
+    failAt(f, 30);
+    await f.at(2);
+    const restarted = await f.harness.reload((bb) => { registerTasksApi(bb, createStore(bb)); registerAttention(bb); });
+    disposers.splice(0, disposers.length, async () => restarted.harness.dispose());
+    vi.setSystemTime(T0 + 20 * MINUTE);
+    await leadIdleService(restarted.bb).sweep();
+    expect(f.world.sends).toHaveLength(1);
+    // Only the stored record holds it back: the restarted pass does reach this failure.
+    restarted.bb.storage.database().prepare("DELETE FROM lead_idle_stops").run();
+    await leadIdleService(restarted.bb).sweep();
+    expect(f.world.sends).toHaveLength(2);
+  });
+
+  it("names leads that failed together in one message", async () => {
+    const f = setup();
+    const first = f.card("First");
+    f.world.threads.set(OTHER, {});
+    const second = f.card("Second", "in_progress", OTHER);
+    await f.observe();
+    failAt(f, 30);
+    failAt(f, 70, OTHER, "Network is down");
+    // The first is a minute old, the second is not yet.
+    await f.at(1.6);
+    expect(f.world.sends).toEqual([]);
+    await f.at(2.2);
+    expect(f.sent(MANAGER)).toHaveLength(1);
+    const text = f.sent(MANAGER)[0]!.text;
+    expect(text).toContain("2 leads ended their turns");
+    expect(text).toContain(`LEA-${first.number}`);
+    expect(text).toContain(`LEA-${second.number}`);
+    await f.at(5);
+    expect(f.world.sends).toHaveLength(1);
+  });
+
+  it("is told again after a send that was refused", async () => {
+    const f = setup();
+    f.card("Example");
+    await f.observe();
+    failAt(f, 30);
+    f.world.sendFails = true;
+    await f.at(2);
+    f.world.sendFails = false;
+    await f.at(3);
+    expect(f.sent(MANAGER)).toHaveLength(1);
+  });
+
+  it("leaves alone a card that is not reminded about", async () => {
+    const f = setup();
+    f.card("In backlog", "backlog");
+    f.card("Closed", "done");
+    await f.observe();
+    failAt(f, 30);
+    await f.at(3);
+    expect(f.world.sends).toEqual([]);
   });
 });

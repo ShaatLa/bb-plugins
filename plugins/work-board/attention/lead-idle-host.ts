@@ -153,6 +153,38 @@ export async function readTurns(bb: BbPluginApi, threadId: string, isReminder: (
   return null;
 }
 
+export interface LeadFailure {
+  /** The failed turn, or the host error that had none: the same failure keeps it, a failed retry gets another. */
+  key: string;
+  at: number;
+  error: string;
+}
+
+const ERROR_LIMIT = 300;
+
+/**
+ * What a session in `error` stands on: its newest ended turn or host error, with the error text. Null when it will continue
+ * by itself (a retry or another message is queued, a stopped-lead reminder of ours excepted) or when that cannot be read.
+ */
+export async function readFailure(bb: BbPluginApi, threadId: string): Promise<LeadFailure | null> {
+  try {
+    const queue = await bb.sdk.threads.queuedMessages.list({ threadId, signal: deadline() });
+    if (queue.some((row) => !abandoned(row) && !(row.originPluginId === bb.pluginId && isLeadReminderText(rowText(row))))) return null;
+    const events = await bb.sdk.threads.events.list({ threadId, types: ["turn/completed", "system/error", "provider/error"], order: "desc", limit: "20", signal: deadline() });
+    const index = Math.max(0, events.findIndex((event) => event.type !== "provider/error"));
+    const ended = events[index];
+    if (!ended) return null;
+    const scope = (ended as { scope?: { turnId?: string } }).scope;
+    const previous = events.findIndex((event, at) => at > index && event.type === "turn/completed");
+    const data = events.slice(0, previous < 0 ? events.length : previous).find((event) => event.type !== "turn/completed")?.data as { message?: string; detail?: string } | undefined;
+    const text = [...new Set([data?.message, data?.detail].filter(Boolean))].join(": ").replaceAll("<!--", "").replace(/\s+/g, " ").trim();
+    return { key: scope?.turnId ?? `seq:${ended.seq}`, at: ended.createdAt, error: text.slice(0, ERROR_LIMIT) || "bb recorded no error text" };
+  } catch (error) {
+    bb.log.warn(`Stopped-lead check could not read the failure of ${threadId}: ${errorMessage(error)}`);
+    return null;
+  }
+}
+
 export interface Waits {
   /**
    * `deferred`: nothing else would wake the lead, but another stopped-lead reminder is queued at it. Nothing is sent
@@ -167,6 +199,7 @@ export interface Waits {
 type QueuedRow = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["queuedMessages"]["list"]>>[number];
 /** A queued row the host will never send. */
 export const abandoned = (row: QueuedRow) => row.state === "failed_exhausted" || row.waitingOn?.kind === "superseded";
+const rowText = (row: QueuedRow) => row.content.map((part) => part.type === "text" ? part.text : "").join("\n");
 
 /** Why a session that is not running would still wake on its own, from its listed facts. */
 function ownWait(thread: ListedThread): Pick<Waits, "state" | "reason"> | null {
@@ -260,7 +293,7 @@ export async function readWaits(bb: BbPluginApi, plugins: PluginWaits, lead: Lis
     for (const id of threads.keys()) {
       for (const row of await bb.sdk.threads.queuedMessages.list({ threadId: id, signal: deadline() })) {
         if (abandoned(row)) continue;
-        const text = row.content.map((part) => part.type === "text" ? part.text : "").join("\n");
+        const text = rowText(row);
         if (row.originPluginId === bb.pluginId && isLeadIdleText(text)) {
           const batch = [...text.matchAll(BATCH_MARKER)].at(-1)?.[1];
           if (batch && judged.has(batch)) {

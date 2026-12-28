@@ -6,6 +6,9 @@
  * occurrences; a card that becomes eligible after a notice went out starts another. A turn made only by the reminder, or
  * a compaction, leaves a stop as it is; a wait, another turn, a new lead or a card that stops being eligible ends it.
  * Anything unreadable changes nothing.
+ *
+ * A lead whose session failed and will not continue by itself gets no reminder: the manager is told at once, in one
+ * message for all leads that failed together. A closed stop under the failure's key records that it was told.
  */
 import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
@@ -22,7 +25,7 @@ import { BACKLOG_STATUS } from "../shared/status-roles";
 import { bumpRev } from "./ledger";
 import { configuredManager, getModeRow } from "./modes";
 import { epicTasksInWork, queuedWaiting, staleRows } from "./observe";
-import { abandoned, busy, pluginWaits, readLead, readTurns, readWaits, type LeadTurns, type PluginWaits, type Waits } from "./lead-idle-host";
+import { abandoned, busy, pluginWaits, readFailure, readLead, readTurns, readWaits, type LeadFailure, type LeadTurns, type PluginWaits, type Waits } from "./lead-idle-host";
 import { closeMember, closeStop, LEAD_IDLE_KIND, LEAD_IDLE_SIGNAL, openMembers, openStops, syncLeadMode, withdrawAttempt, type LeadStop } from "./lead-idle-mode";
 import { attentionMarker, attentionService } from "./service";
 
@@ -36,6 +39,10 @@ const RETRY_BACKOFF_CAP_MS = 30 * 60_000;
 const LEAD_FAILURES = 3;
 /** Report kinds under which the lead says it waits; `working`, `resolution` and free progress text are not waits. */
 const WAITING_REPORTS = ["blocked", "blocker", "question", "waiting-owner", "ready", "ready-install", "ready-close"];
+/** A failure is told only once a retry could have been booked for it: bb's own decision takes under a minute. */
+const FAILURE_SETTLE_MS = 60_000;
+/** Younger failures hold the message so one names them all, but never past this age of the oldest: it is due within two minutes. */
+const FAILURE_BATCH_MS = 110_000;
 
 export interface LeadCard {
   id: string;
@@ -154,6 +161,8 @@ export async function checkLeadAttempt(bb: BbPluginApi, attemptId: string, dispa
   if (!current()) return "stale";
   const lead = await readLead(bb, stop.thread_id);
   if (lead.kind !== "live") return lead.kind === "gone" ? "stale" : "unknown";
+  // A failed lead is the manager's to hear of, at once and as a failure.
+  if (lead.item.status === "error") return "stale";
   if (!(dispatching && attempt.audience === "lead")) {
     const running = busy(lead.item);
     if (running !== false) return running ? "stale" : "unknown";
@@ -180,6 +189,14 @@ function messageText(audience: Audience, cards: readonly LeadCard[], leadId: str
     : `\`Stale status\`: the lead @thread:${leadId} stopped on ${counted(cards)} and ${reminded ? "did not continue after a reminder" : "could not be confirmed as reminded"}\n${cardLines(cards)}\n\n${LEAD_MANAGER_TAIL}`;
 }
 
+type FailedLead = LeadFailure & { lead: string };
+
+function failureText(failed: readonly (FailedLead & { cards: readonly LeadCard[] })[]): string {
+  const lines = failed.map((one) => `- lead @thread:${one.lead}: ${one.cards.map((card) => `[${card.key}](/plugins/work-board/work-board/task/${card.key}): ${card.statusName}`).join(", ")}\n  Error: ${one.error}`);
+  const who = failed.length === 1 ? "1 lead ended its turn" : `${failed.length} leads ended their turns`;
+  return `\`Lead failed\`: ${who} with an error and will not continue by itself\n${lines.join("\n")}\n\nRetry the failed turn with \`bb thread retry <thread id>\` (add \`--send-at 1h\` to run it later), or start a new lead.`;
+}
+
 const instances = new WeakMap<BbPluginApi, ReturnType<typeof createLeadIdle>>();
 export function leadIdleService(bb: BbPluginApi): ReturnType<typeof createLeadIdle> {
   let found = instances.get(bb);
@@ -191,7 +208,54 @@ function createLeadIdle(bb: BbPluginApi) {
   const db: Database = bb.storage.database();
   let sweeping: Promise<void> | undefined;
   let closed = false;
+  let wake: { at: number; timer: ReturnType<typeof setTimeout> } | undefined;
   const warn = (error: unknown) => { if (!closed) bb.log.warn(`Stopped-lead check: ${errorMessage(error)}`); };
+
+  /** A pass between two scheduled ones, at the moment a failure falls due. */
+  function wakeAt(at: number): void {
+    if (closed || (wake && wake.at <= at)) return;
+    clearTimeout(wake?.timer);
+    wake = { at, timer: setTimeout(() => { wake = undefined; void sweep().catch(warn); }, at - Date.now()) };
+  }
+
+  /** One message to the manager for the failures not yet told. */
+  async function reportFailures(trackerId: string, failures: readonly FailedLead[]): Promise<void> {
+    const untoldFailures = () => {
+      const cards = leadCards(db, trackerId);
+      return failures
+        .filter((one) => !db.prepare<[string, string, string]>("SELECT 1 FROM lead_idle_stops WHERE tracker_id=? AND thread_id=? AND turn_key=?").get(trackerId, one.lead, `failed:${one.key}`))
+        .map((one) => ({ ...one, cards: cards.filter((card) => card.lead === one.lead) }))
+        .filter((one) => one.cards.length);
+    };
+    const times = untoldFailures().map((one) => one.at);
+    if (!times.length) return;
+    const due = Math.min(Math.max(...times) + FAILURE_SETTLE_MS, Math.min(...times) + FAILURE_BATCH_MS);
+    if (Date.now() < due) return wakeAt(due);
+    const manager = await attentionService(bb).lookupManager(configuredManager(db, trackerId));
+    if (manager.status !== "usable") return;
+    // Recorded before the send, so a restart or a lost response never tells a failure twice.
+    const claimed = db.transaction(() => {
+      if (configuredManager(db, trackerId) !== manager.threadId) return [];
+      const at = new Date().toISOString();
+      return untoldFailures().filter((one) => one.lead !== manager.threadId && Date.now() - one.at >= FAILURE_SETTLE_MS).map((one) => {
+        const id = randomUUID();
+        db.prepare("INSERT INTO lead_idle_stops(id, tracker_id, thread_id, turn_key, closed_at, closed_reason, created_at) VALUES (?, ?, ?, ?, ?, 'failure told', ?)")
+          .run(id, trackerId, one.lead, `failed:${one.key}`, at, at);
+        return { ...one, id };
+      });
+    })();
+    if (!claimed.length) return;
+    let receipt: Receipt;
+    let writing = false;
+    try {
+      receipt = await deliverWithReceipt(bb, manager.threadId, failureText(claimed), `<!-- work-board-lead-failed:${claimed[0]!.id} -->`, { fresh: true, onWrite: () => { writing = true; } });
+    } catch (error) {
+      receipt = { outcome: writing ? "unknown" : "failed", error: errorMessage(error) };
+    }
+    if (receipt.outcome !== "failed") return;
+    for (const one of claimed) db.prepare<[string]>("DELETE FROM lead_idle_stops WHERE id=?").run(one.id);
+    warn(receipt.error);
+  }
 
   /** Whether nobody has been told of the stop's cards yet, so another card can still be named with them. */
   function untold(stop: LeadStop): boolean {
@@ -322,10 +386,8 @@ function createLeadIdle(bb: BbPluginApi) {
     await send(stopId, "manager", manager.threadId, ended !== undefined);
   }
 
-  async function sweepLead(trackerId: string, leadId: string, since: number, threshold: number, plugins: PluginWaits): Promise<void> {
+  async function sweepLead(trackerId: string, leadId: string, since: number, threshold: number, plugins: PluginWaits): Promise<FailedLead | undefined> {
     const stopsOf = () => openStops(db, trackerId).filter((stop) => stop.thread_id === leadId);
-    // Nothing can be due before a full threshold of observation.
-    if (!stopsOf().length && Date.now() - since < threshold) return;
     const lead = await readLead(bb, leadId);
     if (lead.kind === "unknown") return;
     if (lead.kind === "gone") {
@@ -333,6 +395,12 @@ function createLeadIdle(bb: BbPluginApi) {
       return;
     }
     if (busy(lead.item) !== false) return;
+    if (lead.item.status === "error") {
+      // A reminder would go to the failed session itself.
+      for (const stop of stopsOf()) closeStop(db, stop, "lead failed");
+      const failure = await readFailure(bb, leadId);
+      return failure ? { ...failure, lead: leadId } : undefined;
+    }
     const turns = await readTurns(bb, leadId, isReminderBatch(db));
     if (!turns) return;
     for (const stop of stopsOf()) if (stop.turn_key !== turns.key) closeStop(db, stop, "new turn");
@@ -387,8 +455,12 @@ function createLeadIdle(bb: BbPluginApi) {
         if (byId.get(member.task_id)?.lead !== stop.thread_id) closeMember(db, member, "no longer eligible");
       if (!openMembers(db, stop.id).length) closeStop(db, stop, "no cards left");
     }
-    for (const leadId of new Set([...cards.map((card) => card.lead), ...openStops(db, trackerId).map((stop) => stop.thread_id)]))
-      await sweepLead(trackerId, leadId, mode.since, threshold, plugins).catch(warn);
+    const failures: FailedLead[] = [];
+    for (const leadId of new Set([...cards.map((card) => card.lead), ...openStops(db, trackerId).map((stop) => stop.thread_id)])) {
+      const failed = await sweepLead(trackerId, leadId, mode.since, threshold, plugins).catch(warn);
+      if (failed) failures.push(failed);
+    }
+    await reportFailures(trackerId, failures);
   }
 
   /** One pass over every project with a lead; passes never overlap. */
@@ -410,7 +482,7 @@ function createLeadIdle(bb: BbPluginApi) {
 
   function register(): void {
     bb.background.schedule("lead-idle", LEAD_IDLE_CRON, () => sweep());
-    bb.onDispose(() => { closed = true; instances.delete(bb); });
+    bb.onDispose(() => { closed = true; clearTimeout(wake?.timer); instances.delete(bb); });
   }
 
   return { register, sweep };
