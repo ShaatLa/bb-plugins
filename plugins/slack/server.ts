@@ -113,6 +113,7 @@ export default function plugin(bb: BbPluginApi) {
   settings.onChange(() => {
     revision++;
     store.reactions.clear();
+    store.waitingReactions.clear();
     restart?.abort();
   });
   bb.onDispose(() => {

@@ -4,6 +4,8 @@ import { fixture, identity, message, project } from "./fixture";
 import { capture, costs, marker } from "./costs";
 import { unconfirmedProblem } from "./session";
 import type { Job } from "./store";
+import { SlackError } from "./slack";
+import { messages } from "./messages";
 
 const linked = project.linkedBbProjectId;
 const success = (threadId: string) => ({
@@ -256,7 +258,7 @@ it("posts the usual notice when a start fails and there is no manager", async ()
   const job = await f.ask("<@UBOT> Help");
   await f.drain();
   expect(f.store.job(job.id)?.state).toBe("failed");
-  expect(f.slack).toHaveBeenCalledExactlyOnceWith(
+  expect(f.slack).toHaveBeenCalledWith(
     "chat.postMessage",
     expect.objectContaining({ text: "Сейчас не могу ответить. Попробуй ещё раз чуть позже." }),
   );
@@ -485,7 +487,7 @@ it("posts the usual notice for a handed over message when there is no manager", 
   await f.dispatch();
   await f.drain();
   expect(f.store.one<Job>("SELECT * FROM jobs WHERE source=?", first.id)?.state).toBe("failed");
-  expect(f.slack).toHaveBeenCalledExactlyOnceWith(
+  expect(f.slack).toHaveBeenCalledWith(
     "chat.postMessage",
     expect.objectContaining({ text: "Сейчас не могу ответить. Попробуй ещё раз чуть позже." }),
   );
@@ -580,7 +582,7 @@ it("asks the manager and answers in Slack itself, with nothing of the dialogue p
   await pass(f);
   const asked = current(f, first.id);
   expect(asked).toMatchObject({ state: "sent", session: 0, manager: f.state.manager });
-  expect(posts(f)).toEqual([]);
+  expect(posts(f)).toEqual(["Уточняю информацию, это займёт некоторое время."]);
   const question = await read(f, asked.id, f.state.manager);
   expect(question.untrustedMessages).toEqual([
     expect.objectContaining({ id: asked.id, text: "Когда релиз?", thread: first.root, discussion: "" }),
@@ -592,7 +594,7 @@ it("asks the manager and answers in Slack itself, with nothing of the dialogue p
   expect(await f.call("ask", asked.id, f.state.manager, "А вам?")).toContain("Only a separate Slack session can ask");
   expect(await f.call("reply", asked.id, f.state.manager, "В пятницу")).toContain("goes back to the Slack session");
   await pass(f);
-  expect(posts(f)).toEqual([]);
+  expect(posts(f)).toEqual(["Уточняю информацию, это займёт некоторое время."]);
   const back = current(f, first.id);
   expect(back).toMatchObject({ state: "sent", session: 1, manager: "thr_session1" });
   const reply = await read(f, back.id, "thr_session1");
@@ -605,7 +607,7 @@ it("asks the manager and answers in Slack itself, with nothing of the dialogue p
   expect(JSON.stringify(reply.untrustedMessages)).not.toContain("В пятницу");
   await f.call("answer", back.id, "thr_session1", "Релиз в пятницу");
   await f.drain();
-  expect(posts(f)).toEqual(["Релиз в пятницу"]);
+  expect(posts(f)).toEqual(["Уточняю информацию, это займёт некоторое время.", "Релиз в пятницу"]);
   const report = await costs(f.bb, f.store);
   expect(report.session).toMatchObject({ messages: 1, answered: 1, turns: 2 });
   expect(report.manager).toMatchObject({ messages: 0, turns: 1 });
@@ -621,7 +623,7 @@ it("lets the manager take an asked message over", async () => {
   await f.call("fetch", asked.id, f.state.manager);
   await f.call("answer", asked.id, f.state.manager, "Отчёт в разделе Export");
   await f.drain();
-  expect(posts(f)).toEqual(["Отчёт в разделе Export"]);
+  expect(posts(f)).toEqual(["Уточняю информацию, это займёт некоторое время.", "Отчёт в разделе Export"]);
   expect((await costs(f.bb, f.store)).manager).toMatchObject({ messages: 1, answered: 1 });
 });
 
@@ -637,11 +639,11 @@ it("keeps a question waiting for a busy manager without a notice while the sessi
   f.store.run("UPDATE jobs SET deadline=0 WHERE state='queued'");
   await pass(f);
   expect(current(f, first.id)).toMatchObject({ state: "queued", session: 0 });
-  expect(posts(f)).toEqual([]);
+  expect(posts(f)).toEqual(["Уточняю информацию, это займёт некоторое время."]);
   const second = await f.ask("Где отчёт?");
   expect(second).toMatchObject({ state: "sent", manager: "thr_session1" });
   await f.answer(second.id, "thr_session1");
-  expect(posts(f)).toEqual(["Use Export"]);
+  expect(posts(f)).toEqual(["Уточняю информацию, это займёт некоторое время.", "Use Export"]);
   expect(current(f, first.id).state).toBe("queued");
 });
 
@@ -705,7 +707,7 @@ it("turns a third question into a handover and shows the manager a handover's re
   expect((await read(f, other.id, f.state.manager)).projectDialogue).toEqual([
     { id: other.id, questions: [], handoverReason: "Доступ выдаёт менеджер" },
   ]);
-  expect(posts(f)).toEqual([]);
+  expect(posts(f)).toEqual(["Уточняю информацию, это займёт некоторое время.", "Сейчас не могу ответить. Попробуй ещё раз чуть позже."]);
 });
 
 it("refuses a reply once the manager answers the project again", async () => {
@@ -902,4 +904,163 @@ it("delivers files to a separate answerer session", async () => {
   const result = await f.call("fetch", job.id, "thr_session1");
   expect(String(result)).toContain("file contents");
   expect(String(result)).toContain("note.txt");
+});
+
+it("marks a question, posts one acknowledgement and clears the mark after a failure", async () => {
+  const f = setup();
+  const first = await f.ask("Когда будет готово?");
+  await f.call("fetch", first.id, "thr_session1");
+  await f.call("ask", first.id, "thr_session1", "Какая дата?");
+  await pass(f);
+  expect(posts(f)).toEqual(["Уточняю информацию, это займёт некоторое время."]);
+  expect(f.slack).toHaveBeenCalledWith("reactions.add", { channel: "CONE", timestamp: first.root, name: "loading" });
+  const manager = current(f, first.id);
+  expect(manager.state).toBe("sent");
+  f.store.waitingReactions.clear(); // restart loses the cache, not the durable intent
+  f.store.fail(manager.id);
+  await f.drain();
+  expect(posts(f)).toContain("Сейчас не могу ответить. Попробуй ещё раз чуть позже.");
+  expect(f.slack).toHaveBeenCalledWith("reactions.remove", { channel: "CONE", timestamp: first.root, name: "loading" });
+});
+
+it("uses the standard emoji when loading is unavailable and says nothing on handover", async () => {
+  const f = setup();
+  const first = await f.ask();
+  await f.call("fetch", first.id, "thr_session1");
+  await f.call("handover", first.id, "thr_session1");
+  const original = f.slack.getMockImplementation()!;
+  f.slack.mockImplementation(async (method, args, options) => {
+    if (method === "reactions.add" && args?.name === "loading") throw new SlackError("invalid_name");
+    return original(method, args, options);
+  });
+  await f.drain();
+  expect(posts(f)).toEqual([]);
+  expect(f.slack).toHaveBeenCalledWith("reactions.add", { channel: "CONE", timestamp: first.root, name: "hourglass_flowing_sand" });
+});
+
+it("reports a manager question as waiting after the acknowledgement", async () => {
+  const f = setup();
+  const first = await f.ask();
+  await f.call("fetch", first.id, "thr_session1");
+  await f.call("ask", first.id, "thr_session1", "Какая дата?");
+  await pass(f);
+  const manager = current(f, first.id);
+  await f.call("fetch", manager.id, f.state.manager);
+  const result = await messages(f.store, { api: f.api, identity } as never, manager.id);
+  expect(result.messages[0]).toMatchObject({ outcome: "waiting", reply: null });
+});
+
+it("removes a resolved queued manager line without touching other entries", async () => {
+  const f = setup();
+  const entry = { id: "receipt", threadId: f.state.manager, originPluginId: "slack", content: [] };
+  const other = { ...entry, id: "other" };
+  f.send.mockResolvedValueOnce({ ok: true, delivery: "queued", queuedMessage: entry } as never);
+  f.harness.sdk.stub("threads.queuedMessages.list", async () => [entry, other] as never);
+  const remove = vi.fn(async () => ({}) as never);
+  f.harness.sdk.stub("threads.queuedMessages.delete", remove);
+  const first = await f.ask();
+  await f.call("fetch", first.id, "thr_session1");
+  await f.call("ask", first.id, "thr_session1", "Какая дата?");
+  await pass(f);
+  const manager = current(f, first.id);
+  await f.call("fetch", manager.id, f.state.manager);
+  await f.call("skip", manager.id, f.state.manager);
+  await f.dispatch();
+  expect(remove).toHaveBeenCalledExactlyOnceWith({ threadId: f.state.manager, queuedMessageId: "receipt" });
+});
+
+it("retains a queued line while another message in its batch is unresolved", async () => {
+  const f = setup();
+  const entry = { id: "receipt", threadId: f.state.manager, originPluginId: "slack", content: [] };
+  f.send.mockResolvedValueOnce({ ok: true, delivery: "queued", queuedMessage: entry } as never);
+  f.harness.sdk.stub("threads.queuedMessages.list", async () => [entry] as never);
+  const remove = vi.fn(async () => ({}) as never);
+  f.harness.sdk.stub("threads.queuedMessages.delete", remove);
+  const first = await f.ask();
+  await f.call("fetch", first.id, "thr_session1");
+  await f.call("handover", first.id, "thr_session1");
+  await pass(f);
+  const manager = current(f, first.id);
+  const second = await f.ask("Другой вопрос?");
+  f.store.run("UPDATE jobs SET leader=? WHERE id=?", manager.id, second.id);
+  await f.call("fetch", manager.id, f.state.manager);
+  await f.call("skip", manager.id, f.state.manager);
+  await f.dispatch();
+  expect(remove).not.toHaveBeenCalled();
+});
+
+it("retains a late queue receipt when the manager decides during send", async () => {
+  const f = setup();
+  const entry = { id: "late", threadId: f.state.manager, originPluginId: "slack", content: [] };
+  f.harness.sdk.stub("threads.queuedMessages.list", async () => [entry] as never);
+  const remove = vi.fn(async () => ({}) as never);
+  f.harness.sdk.stub("threads.queuedMessages.delete", remove);
+  f.send.mockImplementationOnce(async () => {
+    const queued = f.store.one<Job>("SELECT * FROM jobs WHERE state='queued' AND session=0")!;
+    await f.call("fetch", queued.id, f.state.manager);
+    await f.call("skip", queued.id, f.state.manager);
+    return { ok: true, delivery: "queued", queuedMessage: entry } as never;
+  });
+  const first = await f.ask();
+  await f.call("fetch", first.id, "thr_session1");
+  await f.call("handover", first.id, "thr_session1");
+  await pass(f);
+  await f.dispatch();
+  expect(remove).toHaveBeenCalledExactlyOnceWith({ threadId: f.state.manager, queuedMessageId: "late" });
+});
+
+it("removes the manager queue line after a reply even while the session continues", async () => {
+  const f = setup();
+  const entry = { id: "receipt", threadId: f.state.manager, originPluginId: "slack", content: [] };
+  f.send.mockResolvedValueOnce({ ok: true, delivery: "queued", queuedMessage: entry } as never);
+  f.harness.sdk.stub("threads.queuedMessages.list", async () => [entry] as never);
+  const remove = vi.fn(async () => ({}) as never);
+  f.harness.sdk.stub("threads.queuedMessages.delete", remove);
+  const first = await f.ask();
+  await f.call("fetch", first.id, "thr_session1");
+  await f.call("ask", first.id, "thr_session1", "Какая дата?");
+  await pass(f);
+  const manager = current(f, first.id);
+  await f.call("fetch", manager.id, f.state.manager);
+  await f.call("reply", manager.id, f.state.manager, "В пятницу");
+  await pass(f);
+  expect(remove).toHaveBeenCalledExactlyOnceWith({ threadId: f.state.manager, queuedMessageId: "receipt" });
+  const session = current(f, first.id);
+  await f.call("fetch", session.id, "thr_session1");
+  expect((await messages(f.store, null, manager.id)).messages[0]).toMatchObject({ outcome: "waiting", reply: null });
+});
+
+it("notifies the thread when a promised answer is skipped", async () => {
+  const f = setup();
+  const first = await f.ask("Когда готово?");
+  await f.call("fetch", first.id, "thr_session1");
+  await f.call("ask", first.id, "thr_session1", "Какая дата?");
+  await pass(f);
+  const manager = current(f, first.id);
+  await f.call("fetch", manager.id, f.state.manager);
+  await f.call("skip", manager.id, f.state.manager);
+  await f.drain();
+  expect(posts(f)).toEqual(["Уточняю информацию, это займёт некоторое время.", "Сейчас не могу ответить. Попробуй ещё раз чуть позже."]);
+  expect(current(f, first.id).state).toBe("skipped");
+  expect(f.store.one<{ handed: number }>("SELECT handed FROM inbox WHERE id=?", first.id)?.handed).toBe(0);
+  f.store.waitingReactions.clear();
+  f.slack.mockClear();
+  await f.drain();
+  expect(f.slack.mock.calls.filter(([method]) => method.startsWith("reactions."))).toEqual([]);
+});
+
+it.each(["missing_scope", "message_not_found"])("does not repeatedly retry a permanent reaction error: %s", async (code) => {
+  const f = setup();
+  const first = await f.ask();
+  await f.call("fetch", first.id, "thr_session1");
+  await f.call("handover", first.id, "thr_session1");
+  const original = f.slack.getMockImplementation()!;
+  f.slack.mockImplementation(async (method, args, options) => {
+    if (method.startsWith("reactions.")) throw new SlackError(code);
+    return original(method, args, options);
+  });
+  await f.drain();
+  f.slack.mockClear();
+  await f.drain();
+  expect(f.slack.mock.calls.filter(([method]) => method.startsWith("reactions."))).toEqual([]);
 });

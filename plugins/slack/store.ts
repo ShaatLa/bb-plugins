@@ -20,7 +20,9 @@ export type Row = {
   files: string;
   proposal: string | null;
   selected: string | null;
+  promised: number;
 };
+export const clarification = "Уточняю информацию, это займёт некоторое время.";
 /** What a separate session and the project manager said about one message. None of it is posted. */
 export type Talk = { asks: { question: string; answer?: string }[]; reason?: string };
 export type Job = {
@@ -82,6 +84,7 @@ export class Store {
   readonly db: Database;
   // Handled reaction targets by card. Unknown after restart, empty for a newly created task.
   readonly reactions = new Map<string, string>();
+  readonly waitingReactions = new Map<string, boolean>();
   private stale = false;
   private disposed = false;
   constructor(private readonly bb: BbPluginApi) {
@@ -133,6 +136,8 @@ export class Store {
       `ALTER TABLE inbox ADD COLUMN proposal TEXT;
        ALTER TABLE inbox ADD COLUMN selected TEXT;
        CREATE TABLE task_notices(task TEXT PRIMARY KEY, project TEXT NOT NULL, key TEXT NOT NULL);`,
+      `ALTER TABLE inbox ADD COLUMN handed INTEGER NOT NULL DEFAULT 0;
+       ALTER TABLE inbox ADD COLUMN promised INTEGER NOT NULL DEFAULT 0;`,
     ]);
     // A posting job without a delivery was being published by a tool call that a reload cut off.
     this.db
@@ -359,7 +364,8 @@ export class Store {
       if (!job) return;
       const state = cancelled ? "cancelled" : "failed";
       // An alert's failure is never announced in its thread.
-      const notify = !this.alert(job) && (job.notify || job.state === "posting");
+      const promised = this.one<{ promised: number }>("SELECT promised FROM inbox WHERE id=?", job.source ?? job.id)?.promised;
+      const notify = !this.alert(job) && !!(job.notify || job.state === "posting" || promised);
       if (
         !this.run(
           "UPDATE jobs SET state=?, notify=? WHERE id=? AND state IN ('waiting','queued','sent','read','posting')",

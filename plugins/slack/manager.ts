@@ -5,7 +5,7 @@ import { taskState, type Board } from "./board";
 import { capture, marker } from "./costs";
 import { credential } from "./routing";
 import { responseTime, Sessions } from "./session";
-import type { Job, Row, Store } from "./store";
+import { clarification, type Job, type Row, type Store } from "./store";
 import { download, extracted, maxFiles, storedFiles } from "./files";
 import { published, readImages, reason, shareImages, uploadImage } from "./images";
 import type { Slack } from "./slack";
@@ -342,7 +342,16 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
         const asked = ask && talk.asks.length < 2;
         if (asked) talk.asks.push({ question: input.text! });
         else if (input.text) talk.reason = input.text;
-        store.handover(job, input.text ? talk : undefined);
+        store.db.transaction(() => {
+          if (!store.alert(job)) {
+            store.run("UPDATE inbox SET handed=1 WHERE id=?", source);
+            if (asked && talk.asks.length === 1) {
+              store.run("UPDATE inbox SET promised=1 WHERE id=?", source);
+              store.post(job, "clarifying-" + source, clarification);
+            }
+          }
+          store.handover(job, input.text ? talk : undefined);
+        })();
         wake();
         if (asked) return "Asked the project manager. The message comes back with the reply.";
         return ask
@@ -365,7 +374,11 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
         return "The message goes back to the Slack session with your reply.";
       }
       if (input.action === "skip") {
-        store.run("UPDATE jobs SET state='skipped' WHERE id=?", job.id);
+        store.db.transaction(() => {
+          store.run("UPDATE jobs SET state='skipped' WHERE id=?", job.id);
+          if (store.row(source)?.promised)
+            store.post(job, "skipped-" + source, "Сейчас не могу ответить. Попробуй ещё раз чуть позже.");
+        })();
         wake();
         return "Skipped.";
       }
@@ -490,9 +503,11 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
           { type: "text", text: rules(!!session), mentions: [], visibility: "agent-only" },
         ],
       });
-      if (result.delivery === "queued")
-        store.run("UPDATE jobs SET entry=? WHERE id=? AND state='queued'", result.queuedMessage.id, job.id);
-      else started(job.id);
+      if (result.delivery === "queued") {
+        // The manager can fetch and decide while send is still returning its receipt.
+        store.run("UPDATE jobs SET entry=? WHERE id=?", result.queuedMessage.id, job.id);
+        wake();
+      } else started(job.id);
     } catch (error) {
       if (store.job(job.id)?.state !== "queued") return;
       if (
@@ -524,6 +539,16 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
   }
 
   async function dispatch() {
+    // A queued line can outlive a decision made through another already delivered batch.
+    for (const queued of store.all<Job>("SELECT * FROM jobs WHERE entry IS NOT NULL AND manager IS NOT NULL AND session=0")) {
+      if (store.one("SELECT 1 FROM jobs WHERE (id=? OR leader=?) AND state IN ('queued','sent','read','posting')", queued.id, queued.id)) continue;
+      try {
+        const entries = await bb.sdk.threads.queuedMessages.list({ threadId: queued.manager! });
+        if (entries.some((entry) => entry.id === queued.entry))
+          await bb.sdk.threads.queuedMessages.delete({ threadId: queued.manager!, queuedMessageId: queued.entry! });
+        store.run("UPDATE jobs SET entry=NULL WHERE id=?", queued.id);
+      } catch { /* Retry: the entry may have been delivered concurrently. */ }
+    }
     const projects = store.all<{ project: string }>(
       `SELECT DISTINCT project FROM jobs WHERE state='waiting' OR ${active}`,
     );

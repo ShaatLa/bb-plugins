@@ -2,7 +2,7 @@ import { z } from "zod";
 import { storedFiles } from "./files";
 import type { Slack } from "./slack";
 import type { Session } from "./socket";
-import type { Job, Link, Row, Store } from "./store";
+import { clarification, type Job, type Link, type Row, type Store } from "./store";
 
 const outcome = z.enum(["waiting", "working", "answered", "offered", "created", "skipped", "failed", "cancelled"]);
 const reply = z.object({ text: z.string(), at: z.number() });
@@ -139,7 +139,7 @@ async function pastReply(store: Store, { api, identity }: Session, link: Link, j
     posts.push(
       ...thread
         .parse(page)
-        .messages.filter((m) => m.user === identity.bot && !m.blocks?.some((b) => b.type === "actions")),
+        .messages.filter((m) => m.user === identity.bot && m.text !== clarification && !m.blocks?.some((b) => b.type === "actions")),
     );
   }
   const own = job.posted === null ? posts : posts.filter((m) => Math.abs(job.posted! - at(m.ts)) <= postWindow);
@@ -207,7 +207,8 @@ export async function messages(store: Store, session: Session | null, id: string
       text: plain(row.text),
       at: at(row.ts),
       url,
-      outcome: card ? ("created" as const) : outcomes[job.state as keyof typeof outcomes],
+      outcome: card ? ("created" as const) : row.promised && ["waiting", "queued", "sent", "read"].includes(job.state)
+        ? ("waiting" as const) : outcomes[job.state as keyof typeof outcomes],
       reply: stored ?? past,
       card: card?.key ?? null,
     };

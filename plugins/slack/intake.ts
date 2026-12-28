@@ -272,6 +272,43 @@ export class Intake {
       }
     }
   }
+  /** Reconcile the mark on the original message, including after a restart. */
+  async reactWaiting() {
+    const s = this.store;
+    const until = Date.now() + 25_000;
+    for (const link of s.links(this.identity.team)) {
+      const rows = s.all<Row>("SELECT * FROM inbox WHERE link=? AND handed=1", link.id);
+      for (const row of rows) {
+        if (Date.now() < this.api.reactionRetryAt || Date.now() >= until || !this.valid(link)) return;
+        const waiting = !!s.one("SELECT 1 FROM jobs WHERE coalesce(source,id)=? AND state IN ('waiting','queued','sent','read','posting')", row.id);
+        if (s.waitingReactions.get(row.id) === waiting) continue;
+        s.waitingReactions.delete(row.id);
+        try {
+          // Remove both possibilities after a restart or an ambiguous write.
+          await this.api.reaction(link.channel, row.ts, "loading", false);
+          await this.api.reaction(link.channel, row.ts, "hourglass_flowing_sand", false);
+          if (waiting) {
+            try { await this.api.reaction(link.channel, row.ts, "loading", true); }
+            catch (e) {
+              if (!(e instanceof SlackError && e.code === "invalid_name")) throw e;
+              await this.api.reaction(link.channel, row.ts, "hourglass_flowing_sand", true);
+            }
+          }
+          if (this.valid(link)) {
+            s.waitingReactions.set(row.id, waiting);
+            if (!waiting) s.run("UPDATE inbox SET handed=0 WHERE id=? AND NOT EXISTS (SELECT 1 FROM jobs WHERE coalesce(source,id)=? AND state IN ('waiting','queued','sent','read','posting'))", row.id, row.id);
+          }
+        } catch (e) {
+          if (e instanceof SlackError && e.code === "message_not_found") s.run("UPDATE inbox SET handed=0 WHERE id=?", row.id);
+          else if (e instanceof SlackError && e.code === "missing_scope") {
+            s.waitingReactions.set(row.id, waiting);
+            return;
+          }
+          // Other errors retry on the next pass.
+        }
+      }
+    }
+  }
   /** True when delayed alerts are still due and another pass can read them. */
   async drain(failed: () => void) {
     const s = this.store;
@@ -332,6 +369,7 @@ export class Intake {
         failed();
       }
     }
+    await this.reactWaiting();
     return more;
   }
 }
