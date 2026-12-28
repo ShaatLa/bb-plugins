@@ -1,6 +1,30 @@
 // @vitest-environment jsdom
+import { readdirSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { boundAgentHubSheet, watchAgentHubStyles } from './style-scope';
+
+const selfPath = fileURLToPath(import.meta.url);
+const pluginDir = dirname(selfPath);
+const tailwindHasUniversal = /[^\s"'`]*(?:(?:group|peer)-(?:has-|\[[^\s"'`]*:has\()|has-[^\s"'`]*\*|:has\([^\s"`]*\*)[^\s"`]*/g;
+const arbitraryHasUniversal = /:has\((?:\([^)\n]*\)|[^)\n{}])+\)(?:[^,\n{}[\]"'`<>]|\[[^\]]*\])*(?:[_\s>~+]\*|\*)(?=\s*(?:[,{]|$))/g;
+
+function findWindowWideHasSelectors(source: string): string[] {
+  return [...source.matchAll(tailwindHasUniversal), ...source.matchAll(arbitraryHasUniversal)].map(match => match[0].trim());
+}
+
+function sourceFiles(dir: string): string[] {
+  const files: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === 'node_modules' || entry.name === 'dist') continue;
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) files.push(...sourceFiles(path));
+    // Tailwind scans test files too, so check every ts/tsx/css file in the plugin except this guard file itself.
+    else if (/\.(tsx?|css)$/.test(entry.name) && path !== selfPath) files.push(path);
+  }
+  return files;
+}
 
 function sheet(reject = false) {
   const rules = [{ cssText: '.w-56 { width: 14rem; }' }, { cssText: '@media (width > 1px) { .w-80 { width: 20rem; } }' }];
@@ -54,5 +78,32 @@ describe('Agent Hub stylesheet boundary', () => {
     next.dispatchEvent(new Event('load'));
     expect(second.layer.insertRule).toHaveBeenCalledTimes(1);
     stop1(); stop2();
+  });
+
+  it('rejects Tailwind group-has/peer-has and :has(…) * rules across Agent Hub source files', () => {
+    const groupHas = ['group', 'has', '[.busy]/voice:flex'].join('-');
+    const peerHas = ['peer', 'has', 'checked:block'].join('-');
+    const notGroupHas = ['not', 'group', 'has', '[.x]:hidden'].join('-');
+    const hasSpaceStar = ['[&:has', '(.busy)_*]:flex'].join('');
+    const hasChildStar = ['[&:has', '(.busy)>*]:block'].join('');
+    const hasDescendantStar = ['has', '[[aria-expanded=true]]:*:opacity-100'].join('-');
+    const hasDoubleStar = ['has', '[.b]:**:flex'].join('-');
+    const groupArbitraryHas = ['group-[:has', '(.b)]:flex'].join('');
+    const hasToUniversal = ['[&:has', '(.b)]:[&', '_*]:flex'].join('');
+    const cssHasStar = ['.x:has(.busy)', '* { display: flex; }'].join(' ');
+
+    expect(findWindowWideHasSelectors(`className="${groupHas}"`)).not.toHaveLength(0);
+    expect(findWindowWideHasSelectors(`className="${peerHas} ${notGroupHas}"`)).toHaveLength(2);
+    expect(findWindowWideHasSelectors(`className="${hasSpaceStar} ${hasChildStar}"`)).toHaveLength(2);
+    expect(findWindowWideHasSelectors(`className="${hasDescendantStar} ${hasDoubleStar} ${groupArbitraryHas} ${hasToUniversal}"`)).toHaveLength(4);
+    expect(findWindowWideHasSelectors(cssHasStar)).not.toHaveLength(0);
+    expect(findWindowWideHasSelectors(
+      `className="[&:has(button[aria-label='Transcribing_voice_input'])>[data-voice-transcribing]]:flex [&:has(button[aria-label='Transcribing_voice_input'])_.h-7]:opacity-[0.08]" /><span className="[&_*]:stroke-0" />`,
+    )).toEqual([]);
+
+    const violations = sourceFiles(pluginDir).flatMap(file =>
+      findWindowWideHasSelectors(readFileSync(file, 'utf8')).map(match => `${file}: ${match}`),
+    );
+    expect(violations).toEqual([]);
   });
 });

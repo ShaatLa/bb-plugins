@@ -380,7 +380,11 @@ it('makes Enter a line break on touch screens and keeps it sending with a mouse'
 });
 it('keeps bb\'s voice button in the toolbar row: its wrapper fills the toolbar height', () => {
   const { slot } = editor();
-  expect(slot.container.querySelector('[data-composer-toolbar] [data-composer-voice]')!.className).toContain('[&>.relative]:h-full');
+  const voice = slot.container.querySelector('[data-composer-toolbar] [data-composer-voice]')!;
+  expect(voice.className).toContain('[&>.relative]:h-full');
+  expect(voice.className).toContain("[&:has(button[aria-label='Transcribing_voice_input'])>[data-voice-transcribing]]:flex");
+  expect(voice.className).toContain("[&:has(button[aria-label='Transcribing_voice_input'])_.h-7]:opacity-[0.08]");
+  expect(voice.querySelector('[data-voice-transcribing]')!.textContent).toBe('Transcribing…');
 });
 it('lays the recording controls over the first toolbar row, where Send and its menu sit, not over a wrapped picker row', () => {
   const { slot } = editor();
