@@ -92,19 +92,20 @@ export class Intake {
     if (existing) return finish();
     const requires = await this.board.requiresResult(link.project);
     if (!this.valid(link)) return;
-    if (requires && !row.result) {
+    if (requires && !row.result && !row.selected) {
       if (s.one("SELECT 1 FROM inbox WHERE link=? AND root=? AND state='result'", row.link, row.root)) return finish();
       return askResult(s, row);
     }
     const url = await this.api.permalink(link, row.root);
-    const heading = await title(this.api, this.identity.bot, row);
+    const heading = row.proposal ? JSON.parse(row.proposal).title : await title(this.api, this.identity.bot, row);
     if (!this.valid(link)) return;
-    const task = await this.board.create(link, row, heading, s.context(row), url);
+    const context = s.contextRows(row);
+    const task = await this.board.create(link, row, heading, context.text, url, requires);
     if (!this.valid(link)) return;
     const failures: string[] = [];
     if (task) {
-      for (const [index, file] of storedFiles(row.files).entries()) {
-        const digest = createHash("sha256").update(file.id || `${row.id}/${index}`).digest("hex").slice(0, 16);
+      for (const source of context.rows) for (const [index, file] of storedFiles(source.files).entries()) {
+        const digest = createHash("sha256").update(file.id || `${source.id}/${index}`).digest("hex").slice(0, 16);
         const prefix = `slack-${digest}-`;
         const existingFiles = await this.board.attachments(task.id);
         if (!this.valid(link)) return;
@@ -142,7 +143,10 @@ export class Intake {
           row.root,
           row.id,
         );
-        if (inserted) s.reactions.set(task.id, "");
+        if (inserted) {
+          s.reactions.set(task.id, "");
+          s.run("INSERT OR IGNORE INTO task_notices(task,project,key) VALUES(?,?,?)", task.id, link.project, task.key);
+        }
         s.post(row, "created", "Задача " + task.key + " создана. Она ждёт разбора." + (failures.length ? " Не удалось приложить: " + failures.join("; ") : ""));
       }
       finish();
@@ -311,6 +315,21 @@ export class Intake {
           blocked.add(d.root);
           failed();
         }
+      }
+    }
+    for (const notice of s.all<{ task: string; project: string; key: string }>("SELECT * FROM task_notices ORDER BY rowid")) {
+      try {
+        const manager = await this.board.manager(notice.project);
+        if (!manager || this.api.signal.aborted) continue;
+        await this.board.bb.sdk.threads.send({
+          threadId: manager.id,
+          originPluginId: this.board.bb.pluginId,
+          mode: "queue-if-active",
+          input: [{ type: "text", text: "Slack: создана задача " + notice.key + ".", mentions: [] }],
+        });
+        s.run("DELETE FROM task_notices WHERE task=?", notice.task);
+      } catch {
+        failed();
       }
     }
     return more;

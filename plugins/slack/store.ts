@@ -18,6 +18,8 @@ export type Row = {
   reply: string | null;
   talk: string | null;
   files: string;
+  proposal: string | null;
+  selected: string | null;
 };
 /** What a separate session and the project manager said about one message. None of it is posted. */
 export type Talk = { asks: { question: string; answer?: string }[]; reason?: string };
@@ -128,6 +130,9 @@ export class Store {
       "ALTER TABLE inbox ADD COLUMN talk TEXT",
       "ALTER TABLE cards ADD COLUMN state TEXT",
       "ALTER TABLE inbox ADD COLUMN files TEXT NOT NULL DEFAULT '[]'",
+      `ALTER TABLE inbox ADD COLUMN proposal TEXT;
+       ALTER TABLE inbox ADD COLUMN selected TEXT;
+       CREATE TABLE task_notices(task TEXT PRIMARY KEY, project TEXT NOT NULL, key TEXT NOT NULL);`,
     ]);
     // A posting job without a delivery was being published by a tool call that a reload cut off.
     this.db
@@ -235,18 +240,25 @@ export class Store {
   row(id: string) {
     return this.one<Row>("SELECT * FROM inbox WHERE id=?", id);
   }
-  context(row: Row, precedingOnly = false) {
+  contextRows(row: Row, precedingOnly = false) {
     const rows = this.all<Row>(
       `SELECT * FROM inbox WHERE link=? AND root=? AND ts${precedingOnly ? "<" : "<="}? ORDER BY ts DESC LIMIT 8`,
-      row.link,
-      row.root,
-      row.ts,
-    );
-    return rows
-      .reverse()
-      .map((r) => r.user + ": " + r.text)
-      .join("\n")
-      .slice(-8000);
+      row.link, row.root, row.ts,
+    ).reverse();
+    const lines = rows.map((r) => r.user + ": " + r.text);
+    const text = lines.join("\n");
+    const cutoff = Math.max(0, text.length - 8000);
+    let position = 0;
+    const represented = rows.filter((_, index) => {
+      const end = position + lines[index].length;
+      const included = end > cutoff;
+      position = end + 1;
+      return included;
+    });
+    return { text: text.slice(-8000), rows: represented };
+  }
+  context(row: Row, precedingOnly = false) {
+    return this.contextRows(row, precedingOnly).text;
   }
   /**
    * A discussion as an answerer reads it for one message: what people wrote and the bot's delivered answers.

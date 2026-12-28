@@ -1,6 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { blocks } from "./actions";
+import { blocks, proposalBlocks } from "./actions";
 import { taskState, type Board } from "./board";
 import { capture, marker } from "./costs";
 import { credential } from "./routing";
@@ -29,6 +29,9 @@ const toolInput = z
       .describe(
         "Public text for answer and for the assessment on an alert's offer. Private text for ask, reply and handover's short reason.",
       ),
+    title: z.string().trim().min(1).max(120).optional().describe("Offer: concise subject title, up to 120 characters."),
+    criteria: z.array(z.string().trim().min(1).max(75)).min(1).max(5).optional().describe("Offer: 1–5 completion criteria, each up to 75 characters and 512 bytes."),
+    explicit: z.boolean().optional().describe("Offer: true only for an explicit request to create a task."),
     images: z
       .array(z.string().trim().min(1))
       .min(1)
@@ -61,6 +64,7 @@ const rules = (session: boolean) =>
     ? "Use handover for what you cannot or should not settle yourself: the project manager gets it. " +
       "Use ask to get from the project manager what you need to answer yourself: the message comes back to you with the reply. "
     : "") +
+  "For offer provide title and criteria (1–5) in the author's language, and explicit; infer the subject from the whole discussion, not just a request to create a task. " +
   "Answer whether something is ready from `card`, the task of that thread. " +
   "Keep threads separate. Use only shareable information. Do not claim a task exists. " +
   "To show how something looks, attach screenshots to answer with `images`. Before sending, open every image and check " +
@@ -289,6 +293,11 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
         return "Omit text with fetch and skip.";
       if (input.action === "answer" && !input.text) return "An answer requires public reply text.";
       if ((input.action === "ask" || input.action === "reply") && !input.text) return "ask and reply require text.";
+      const title = input.title?.replace(/\s+/g, " ");
+      const criteria = input.criteria?.map((item) => item.replace(/\s+/g, " "));
+      if (input.action !== "offer" && (input.title !== undefined || input.criteria !== undefined || input.explicit !== undefined)) return "Offer fields are only for offer.";
+      if ([title, ...(criteria ?? [])].some((value) => value && (credential(value) || Buffer.byteLength(value) > 512))) return "Offer text is too long or contains credential-like text.";
+      if (input.action === "offer" && [input.title, input.criteria, input.explicit].some((value) => value !== undefined) && (input.title === undefined || input.criteria === undefined || input.explicit === undefined)) return "Provide title, criteria and explicit together.";
       if (input.images && input.action !== "answer") return "Pass images only with answer.";
       if (input.text && credential(input.text)) return "Credential-like text blocked.";
       const before = store.job(input.id);
@@ -369,11 +378,13 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
       store.db.transaction(() => {
         store.run("UPDATE jobs SET state='posting' WHERE id=?", job.id);
         if (!offer) store.run("UPDATE inbox SET reply=? WHERE id=?", text, source);
+        if (offer && title && criteria && input.explicit !== undefined)
+          store.run("UPDATE inbox SET proposal=?,selected=? WHERE id=?", JSON.stringify({ title, criteria, explicit: input.explicit && !store.alert(job) }), JSON.stringify(criteria), source);
         store.post(
           job,
           (offer ? "offer-" : "answer-") + job.id,
           text,
-          offer ? blocks(source, text, ["task", "ignore"]) : undefined,
+          offer ? title && criteria && input.explicit !== undefined ? proposalBlocks(source, text, title, criteria, input.explicit, store.alert(job)) : blocks(source, text, ["task", "ignore"]) : undefined,
           job.id,
         );
       })();

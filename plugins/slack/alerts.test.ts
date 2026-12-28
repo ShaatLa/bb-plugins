@@ -569,3 +569,30 @@ it("sends and posts no more alerts once the channel is a discussion again", asyn
   expect(await f.act("skip", job.id)).toContain("closed");
   expect((await costs(f.bb, f.store)).alerts).toMatchObject({ received: 4, failed: 4, waiting: 0 });
 });
+
+it("lets any person accept a proposed alert with checked criteria", async () => {
+  const f = setup();
+  f.state.dod = "on";
+  f.ingest(alert("11.1"));
+  const job = await f.next();
+  await f.fetch(job.id);
+  await f.act("offer", job.id, { text: "Needs attention", title: "Investigate errors", criteria: ["Error rate recovers"], explicit: false });
+  await f.drain();
+  f.press(job.id, identity.bot, "11.1");
+  expect(f.rows()[0].state).toBe("offer");
+  f.press(job.id, "UOTHER", "11.1");
+  await f.drain();
+  expect(f.rpc).toHaveBeenCalledWith(expect.objectContaining({ method: "createTask", input: expect.objectContaining({ title: "Investigate errors", dodItems: ["Error rate recovers"] }) }));
+});
+
+it("keeps discussion available on an alert even if explicit is set", async () => {
+  const f = setup();
+  f.ingest(alert("11.1"));
+  const job = await f.next();
+  await f.fetch(job.id);
+  await f.act("offer", job.id, { text: "Needs attention", title: "Investigate errors", criteria: ["Error rate recovers"], explicit: true });
+  await f.drain();
+  expect(JSON.stringify(f.posts())).toContain("Просто обсуждаем");
+  f.press(job.id, "UOTHER", "11.1", "ignore");
+  expect(f.rows()[0].state).toBe("ignore");
+});

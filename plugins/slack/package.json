@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-slack",
-  "version": "0.9.2",
+  "version": "0.10.0",
   "type": "module",
   "keywords": [
     "bb-plugin"

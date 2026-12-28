@@ -110,7 +110,8 @@ export class Board {
       throw new Error("Work Board attachment upload failed: " + response.status);
     }
   }
-  async create(link: Link, row: Row, title: string, context: string, permalink: string) {
+  async create(link: Link, row: Row, title: string, context: string, permalink: string, requiresResult: boolean) {
+    const criteria: string[] = row.result ? [row.result] : row.selected ? JSON.parse(row.selected) : [];
     const result = await this.rpc(
       "createTask",
       {
@@ -126,8 +127,9 @@ export class Board {
           context
             .split("\n")
             .map((line) => "> " + line)
-            .join("\n"),
-        ...(row.result ? { dodItems: [row.result] } : {}),
+            .join("\n") +
+          (!requiresResult && criteria.length ? "\n\nГотово, когда:\n" + criteria.map((item) => "- " + item).join("\n") : ""),
+        ...(requiresResult && criteria.length ? { dodItems: criteria } : {}),
       },
       z.discriminatedUnion("ok", [
         z.object({ ok: z.literal(true), task: card }),
