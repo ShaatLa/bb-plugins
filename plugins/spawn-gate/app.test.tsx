@@ -624,12 +624,49 @@ it("edits role files through pull requests: the state, the pending text, and a r
   await open(page.getByRole("button", { name: "Save" }));
   expect(save).toHaveBeenCalledWith({ projectId: "proj_sample", role: "review", text: "Pending text.", expected: "h1" });
   expect(page.getByRole("group", { name: "Reviewer" }).textContent).toContain("PR #12 · checking");
+  const row = page.getByRole("group", { name: "Reviewer" });
+  expect(row.querySelector(".animate-spin")).toBeTruthy();
+  await open(page.getByRole("button", { name: "Edit Reviewer" }));
+  expect(page.getByRole("status").querySelector(".animate-spin")).toBeTruthy();
   const reads = list.mock.calls.length;
   await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
   expect(list.mock.calls.length).toBe(reads + 1);
   state = "merged";
   await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+  expect(row.querySelector(".animate-spin")).toBeNull();
+  expect(page.getByRole("status").querySelector(".animate-spin")).toBeNull();
   await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
   expect(list.mock.calls.length).toBe(reads + 2);
   vi.useRealTimers();
+});
+
+it("shows a spinner and prevents another save while the pull request opens", async () => {
+  let reject!: (error: Error) => void;
+  const save = vi.fn(() => new Promise((_resolve, fail) => { reject = fail; }));
+  const page = sourcePage({}, { "source.detail": () => ({ supplier: "none", detail: null }),
+    "roles.list": () => roleList({ pullRequests: true, branch: "main" }),
+    "roles.read": () => ({ text: "Current.", hash: "h1", room: 100 }),
+    "roles.history": () => ({ versions: [] }), "roles.save": save });
+  await open(await page.findByRole("button", { name: "Edit Reviewer" }));
+  await page.findByLabelText("Text");
+  const button = page.getByRole("button", { name: "Save" }) as HTMLButtonElement;
+  await open(button);
+  expect(button.disabled).toBe(true);
+  expect(button.querySelector(".animate-spin")).toBeTruthy();
+  fireEvent.click(button);
+  expect(save).toHaveBeenCalledTimes(1);
+  await act(async () => { reject(new Error("Offline")); });
+  expect(button.disabled).toBe(false);
+  expect(button.querySelector(".animate-spin")).toBeNull();
+});
+
+it.each(["failed", "conflict", "behind", "waiting", "merged", "closed"])("does not spin for pull request state %s", async state => {
+  const pr = { number: 12, url: "https://example.test/pull/12", state, autoMerge: true, check: "rules", detail: [] };
+  const page = sourcePage({}, { "source.detail": () => ({ supplier: "none", detail: null }),
+    "roles.list": () => roleList({ pullRequests: true, branch: "main", roles: [listedRole("review", "Reviewer", { file: "roles/reviewer.md", pr })] }),
+    "roles.read": () => ({ text: "Current.", hash: "h1", room: 100 }), "roles.history": () => ({ versions: [] }) });
+  const row = await page.findByRole("group", { name: "Reviewer" });
+  expect(row.querySelector(".animate-spin")).toBeNull();
+  await open(page.getByRole("button", { name: "Edit Reviewer" }));
+  expect(page.getByRole("status").querySelector(".animate-spin")).toBeNull();
 });

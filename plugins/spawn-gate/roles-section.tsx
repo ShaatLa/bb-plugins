@@ -5,6 +5,7 @@ import type { PullRequestState } from "./roles-pr";
 import { Button } from "./components/ui/button";
 import { Dialog, DialogFooter } from "./components/ui/dialog";
 import { Input } from "./components/ui/input";
+import { Icon } from "./components/ui/icon";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./components/ui/select";
 import { SettingsSection } from "./components/ui/settings-section";
 import { Textarea } from "./components/ui/textarea";
@@ -29,6 +30,10 @@ const fileOf = (role: ListedRole) => role.file ?? `roles/${role.key}.md`;
 
 type Open = { kind: "edit" | "delete"; role: ListedRole } | { kind: "add" };
 
+function Spinner() {
+  return <Icon name="Spinner" aria-hidden className="mr-1 inline-block size-3 shrink-0 animate-spin motion-reduce:animate-none" />;
+}
+
 /** What the role's pull request means for the owner. */
 function PullBanner({ pr, file, branch }: { pr: PullRequestState; file: string; branch: string }) {
   const [title, text] = {
@@ -42,7 +47,7 @@ function PullBanner({ pr, file, branch }: { pr: PullRequestState; file: string; 
     closed: ["Closed without merging", "The branch keeps its current text."],
   }[pr.state];
   return <div role="status" className={`rounded-md border border-current px-3 py-2 text-xs ${tones[pr.state]}`}>
-    <p className="break-words font-semibold">{title}</p>
+    <p className="break-words font-semibold">{pr.state === "checking" && <Spinner />}{title}</p>
     {pr.detail.map((line, i) => <p key={i} className="break-words text-foreground">{line}</p>)}
     <p className="break-words text-foreground">{text}</p>
     <p className="flex flex-wrap gap-x-3">
@@ -142,7 +147,7 @@ function RoleDialog({ projectId, list, role, others, editable, onClose, onChange
     <DialogFooter>
       {hint && <p className={`${muted} sm:mr-auto sm:self-center`}>{hint}</p>}
       <Button type="button" variant="outline" size="sm" onClick={onClose}>{editable ? "Cancel" : "Close"}</Button>
-      {editable && <Button type="button" size="sm" disabled={!current || pending || shown !== version || (!draft.trim() && !current.pending)} onClick={save}>Save</Button>}
+      {editable && <Button type="button" size="sm" disabled={!current || pending || shown !== version || (!draft.trim() && !current.pending)} onClick={save}>{pending && <Spinner />}Save</Button>}
     </DialogFooter>
   </Dialog>;
 }
@@ -267,7 +272,7 @@ export function RolesSection({ projectId, list, error, onChanged, onPoll }: {
             <div className="min-w-0">
               {role.file ? <code className="break-all text-xs">{role.file}</code>
                 : <p className={muted}>{role.source === "config" ? "Text in builder config" : "No text"}</p>}
-              {role.pr && <p className={`break-words text-xs ${tones[role.pr.state]}`}>PR #{role.pr.number} · {labels[role.pr.state]}</p>}
+              {role.pr && <p className={`break-words text-xs ${tones[role.pr.state]}`}>PR #{role.pr.number} · {role.pr.state === "checking" && <Spinner />}{labels[role.pr.state]}</p>}
               {role.problem && <p role="alert" className={errorText}>Not added: {role.problem}</p>}
             </div>
             <p className="text-xs @min-[36rem]/settings:text-right">{role.length === null ? "—" : count(role.length)}</p>
