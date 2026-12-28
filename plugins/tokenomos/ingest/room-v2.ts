@@ -113,7 +113,9 @@ const NONE = Number.NEGATIVE_INFINITY;
  */
 export function scoreRoomV2(pool: PoolView | null, onSelfHost: boolean, hostId: string, candidates: Candidate[], accounts: LimitAccount[], now: number, general = false) {
   const needs: { account: LimitAccount; need: Need; source?: Source }[] = [];
-  const results = candidates.map((candidate): Result => {
+  const minRemaining: (number | null)[] = [];
+  const results = candidates.map((candidate, index): Result => {
+    minRemaining[index] = null;
     const { providerId, modelId, familyKey } = candidate;
     const who = <R extends Route>(route: R) => ({ providerId, modelId, ...(familyKey ? { familyKey } : {}), route });
     const unknown = (route: Route, reasonCode: Reason): Result => ({ ...who(route), state: 'unknown', reasonCode });
@@ -150,7 +152,12 @@ export function scoreRoomV2(pool: PoolView | null, onSelfHost: boolean, hostId: 
       const account = direct[0]!, source = account.source!;
       const row = evidence(account, source);
       if (row && !('need' in row)) {
-        return readyResult('direct', [row]) ?? { ...who('direct'), state: 'exhausted', observedAt: row.observedAt, validUntil: row.validUntil,
+        const ready = readyResult('direct', [row]);
+        if (ready) {
+          minRemaining[index] = row.minRemainingPercent;
+          return ready;
+        }
+        return { ...who('direct'), state: 'exhausted', observedAt: row.observedAt, validUntil: row.validUntil,
           retryAt: Math.max(...row.windows.map(w => w.resetsAt)) };
       }
       if (row) needs.push({ account, need: row.need, source });
@@ -205,5 +212,5 @@ export function scoreRoomV2(pool: PoolView | null, onSelfHost: boolean, hostId: 
     }
     return { ...who('pooled'), state: 'exhausted', observedAt: Math.min(...valid.map(v => v.ev.observedAt)), validUntil, retryAt: verified ? retry : null };
   });
-  return { results, needs };
+  return { results, needs, minRemaining };
 }

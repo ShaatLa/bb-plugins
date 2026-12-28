@@ -198,7 +198,7 @@ Public and versioned (`version: 1`). Input, strict: `{}` or `{ hostId }`; withou
 
 Output, strict: `{ version: 1, hostId, now, preferred, providers }`. `providers` holds one result per provider, without `modelId`, in rank order:
 
-1. `ready`, by `score` descending: the remaining share of the most limiting window divided by the remaining share of its time, so the provider whose quota a reset would waste the most comes first. Ties go to the later `validUntil`, then the provider id.
+1. `ready`, by `score` descending: the remaining share of the most limiting window divided by the remaining share of its time, so the provider whose quota a reset would waste the most comes first. A single-subscription (`direct`) provider with less than 5% remaining in any provider-wide window ranks after other `ready` providers, so a nearly empty quota does not take new sessions right before a reset while remaining available when nothing else is `ready`. Ties go to the later `validUntil`, then the provider id.
 2. `exhausted`, by the earliest `retryAt` (null last).
 3. `unknown`, by provider id.
 

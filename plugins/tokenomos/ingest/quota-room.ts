@@ -94,7 +94,7 @@ export function applies(query: Measured, window: LimitWindow): boolean | null {
 
 /** Why a measurement is missing for a reason only a newer observation can cure. */
 export type Need = { kind: 'stale' } | { kind: 'age' } | { kind: 'reset'; windows: { resetsAt: number; lengthMs: number }[] };
-export type Row = { score: number; windows: Score['windows'][number][]; observedAt: number; validUntil: number };
+export type Row = { score: number; minRemainingPercent: number; windows: Score['windows'][number][]; observedAt: number; validUntil: number };
 
 export function measure(account: LimitAccount, query: Measured, now: number): Row | { need: Need } | null {
   const observedAt = account.observedAt;
@@ -140,7 +140,8 @@ export function measure(account: LimitAccount, query: Measured, now: number): Ro
   if (now - observedAt >= MAX_AGE) return { need: { kind: 'age' } };
   if (account.stale) return { need: { kind: 'stale' } };
   const score = Math.min(...windows.map(w => w.score));
-  return { score, windows: windows.filter(w => w.score === score).map(w => w.evidence), observedAt, validUntil };
+  const minRemainingPercent = Math.min(...windows.map(w => 100 - w.evidence.usedPercent));
+  return { score, minRemainingPercent, windows: windows.filter(w => w.score === score).map(w => w.evidence), observedAt, validUntil };
 }
 
 export function directAccounts(accounts: LimitAccount[], hostId: string) {
