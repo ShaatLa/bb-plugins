@@ -1,7 +1,7 @@
 import type { TaskSort } from "../shared/pagination.js";
 import type { TaskDateFilters } from "../shared/task-dates.js";
 import type { TaskStatusDefinition } from "../shared/statuses.js";
-import type { Evidence } from "../shared/contract.js";
+import type { Evidence, TaskSource } from "../shared/contract.js";
 import type { Project as ProjectContract } from "../shared/contract.js";
 import type {
   TASK_THREAD_LIVE_STATUSES,
@@ -10,7 +10,7 @@ import type {
   TaskType,
 } from "../shared/contract.js";
 
-export type { TaskPriority, TaskStatus };
+export type { TaskPriority, TaskSource, TaskStatus };
 
 type CommentKind = "user" | "agent" | "system";
 
@@ -193,7 +193,9 @@ export interface CreateTaskInput {
   /** Supplied only by host-backed CLI and native tool paths, never by RPC input. */
   dodCreatorThreadId?: string;
   /** Supplied only from the host RPC caller context. */
-  dodCreatorPluginId?: string;
+  creatorPluginId?: string;
+  /** Needs `creatorPluginId`. */
+  source?: TaskSource;
   dodItems?: string[];
   agentThreadId?: string | null;
   projectId: string;
@@ -232,6 +234,10 @@ export interface UpdateTaskInput {
   parentTaskId?: string | null;
   type?: TaskType;
   epicId?: string | null;
+  /** Needs `updaterPluginId` to be the plugin that created the card. */
+  source?: TaskSource;
+  /** Supplied only from the host RPC caller context. */
+  updaterPluginId?: string;
 }
 
 export interface MoveTaskToProjectResult {

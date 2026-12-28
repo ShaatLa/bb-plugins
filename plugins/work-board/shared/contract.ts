@@ -374,6 +374,16 @@ export const projectSchema = z
   })
   .strict();
 
+export const taskSourceSchema = z.object({ label: z.string(), url: z.string() }).strict();
+
+/** What a plugin sends; a stored source is read back without these limits. */
+export const taskSourceInputSchema = z
+  .object({
+    label: nonBlankStringSchema.max(120).regex(/^[^\p{Cc}\u2028\u2029]*$/u, "must be a single line"),
+    url: z.string().max(2048).refine((url) => /^https:\/\/[^\s\p{Cc}]+$/u.test(url) && URL.canParse(url), "must be an https URL"),
+  })
+  .strict();
+
 export const taskSchema = z
   .object({
     id: idSchema,
@@ -399,6 +409,8 @@ export const taskSchema = z
     labelIds: z.array(idSchema),
     /** Present only while the card is recorded as using the fast path; `active` is false when the project's policy is off or the card has a plan. */
     planExemption: z.object({ reason: z.string(), byThreadId: z.string(), at: z.string(), active: z.boolean() }).strict().optional(),
+    /** Where the card came from; present only when its creating plugin gave one. */
+    source: taskSourceSchema.optional(),
   })
   .strict();
 
@@ -557,6 +569,7 @@ const tasksDomainErrorSchema = z
       "due_date_conflict",
       "dod_incomplete",
       "dod_context_changed",
+      "task_source_refused",
     ]),
     message: z.string(),
     currentDueDate: dueDateSchema.nullable().optional(),
@@ -640,6 +653,8 @@ const updateTaskInputSchema = z
     type: z.enum(TASK_TYPES).optional(),
     epicId: idSchema.nullable().optional(),
     labelIds: taskLabelsSchema.optional(),
+    /** Accepted only from the plugin that created the card. */
+    source: taskSourceInputSchema.optional(),
     agentThreadId: evidenceThreadSchema.nullable().optional(),
     /** Attach the calling thread (`agentThreadId`) to the card in the same write; only with a progress note, as `update --progress` does. */
     attachCaller: z.boolean().optional(),
@@ -658,7 +673,8 @@ const updateTaskInputSchema = z
       input.parentTaskId !== undefined ||
       input.type !== undefined ||
       input.epicId !== undefined ||
-      input.labelIds !== undefined,
+      input.labelIds !== undefined ||
+      input.source !== undefined,
     { message: "at least one task field must be updated" },
   );
 
@@ -1326,6 +1342,8 @@ export const tasksRpcContract = {
         epicId: idSchema.nullable().default(null),
         labelIds: taskLabelsSchema.default([]),
         template: nonBlankStringSchema.optional(),
+        /** Where the card came from; accepted only from a plugin caller. */
+        source: taskSourceInputSchema.optional(),
         // Ignored since executors were removed (0.33); still accepted because Answers sends it.
         requesterThreadId: z.string().nullable().optional(),
       })
@@ -1945,6 +1963,7 @@ export type TasksRpcContract = typeof tasksRpcContract;
 export type Folder = z.infer<typeof folderSchema>;
 export type Project = z.infer<typeof projectSchema>;
 export type Task = z.infer<typeof taskSchema>;
+export type TaskSource = z.infer<typeof taskSourceSchema>;
 export type CardQueue = z.infer<typeof cardQueueSchema>;
 export type ScheduledStartInfo = z.infer<typeof scheduledStartSchema>;
 export type CardScheduledStart = z.infer<typeof cardScheduledStartSchema>;

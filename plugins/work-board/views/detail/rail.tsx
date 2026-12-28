@@ -43,6 +43,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
+import { BbLink } from "../../components/bb-link";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 
@@ -636,6 +637,15 @@ export function PropertiesRail({
           triggerClassName={RAIL_ROW_CLASS}
         />
 
+        {task.source ? (
+          <>
+            <div className="mb-1 mt-3 text-2xs font-semibold text-muted-foreground">
+              Source
+            </div>
+            <TaskSourceLink source={task.source} />
+          </>
+        ) : null}
+
         {!task.archivedAt ? (
           <>
             <div className="mb-1 mt-3 text-2xs font-semibold text-muted-foreground">
@@ -655,6 +665,37 @@ export function PropertiesRail({
       </div>
       {children}
     </aside>
+  );
+}
+
+/** Where the card came from, as its creating plugin gave it. Read-only: nobody types a source in. */
+export function TaskSourceLink({
+  source,
+  named,
+  className,
+}: {
+  source: NonNullable<Task["source"]>;
+  /** Says what the block is where no section heading does. */
+  named?: boolean;
+  className?: string;
+}) {
+  return (
+    <BbLink
+      href={source.url}
+      rel="noopener noreferrer"
+      className={cn(
+        "flex w-full min-w-0 items-start gap-2 rounded-md border border-border bg-secondary px-2.5 py-1.5 text-left hover:border-input",
+        className,
+      )}
+    >
+      <Icon name="ArrowUpRight" className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-sm font-medium text-foreground">
+          {named ? `Source · ${source.label}` : source.label}
+        </span>
+        <span className="block truncate text-xs text-primary">{source.url}</span>
+      </span>
+    </BbLink>
   );
 }
 

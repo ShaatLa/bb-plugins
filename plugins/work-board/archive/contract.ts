@@ -171,7 +171,7 @@ export const archiveRecapNoteSchema = recapNoteSchema.omit({ taskId: true });
 
 export const archiveTaskSchema = z
   .object({
-    task: taskSchema.omit({ planExemption: true }).extend({
+    task: taskSchema.omit({ planExemption: true, source: true }).extend({
       progressKind: z.string().regex(/^[a-z][a-z0-9-]{0,39}$/).nullable().optional(),
       ordinaryVisible: z.boolean().optional(),
       scheduledRole: z.enum(["template", "recurring_run", "one_time_run"]).optional(),

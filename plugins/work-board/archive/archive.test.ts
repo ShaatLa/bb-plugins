@@ -1432,6 +1432,23 @@ describe("opt-in paged archives", () => {
 });
 
 describe("project archives", () => {
+  it("leaves a card source out of the archive, and keeps it over an import onto the same board", async () => {
+    const source = setup();
+    const project = source.store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
+    const link = { label: "Support · Thread #42", url: "https://example.com/threads/42" };
+    const task = source.store.tasks.createTask({ projectId: project.id, title: "Sourced", creatorPluginId: "example-source", source: link });
+    const out = join(await directory(), "archive");
+    await exportProject(source.bb, source.store, project.id, out);
+    expect((await readProjectArchive(source.bb, undefined, out)).records[0]!.task).not.toHaveProperty("source");
+
+    await importProject(source.bb, source.store, out, true);
+    expect(source.store.tasks.listTaskSources([task.id]).get(task.id)).toEqual(link);
+
+    const target = setup();
+    await importProject(target.bb, target.store, out, false);
+    expect(target.store.tasks.listTaskSources([task.id])).toEqual(new Map());
+  });
+
   it("records project PR history from an imported link", async () => {
     const source = await seed();
     const now = new Date().toISOString();

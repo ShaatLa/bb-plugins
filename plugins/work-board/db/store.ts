@@ -81,6 +81,7 @@ import type {
   UpdateTaskInput,
   UpdateTaskPositionInput,
   UpsertTaskThreadInput,
+  TaskSource,
 } from "./types";
 
 type PluginDatabase = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -236,6 +237,8 @@ const taskCursorSchema = z
 type TaskCursor = z.infer<typeof taskCursorSchema>;
 
 export class TaskEpicError extends Error {}
+
+export class TaskSourceError extends Error {}
 
 export class TasksPageCursorError extends Error {
   constructor(
@@ -1281,7 +1284,11 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         createdAt,
       );
       const created = requireTask(id);
-      if (dodItems) createDod(db, { createComment }, id, dodItems, freezesDod(project, status), input.dodCreatorThreadId && /^thr_[A-Za-z0-9_-]+$/.test(input.dodCreatorThreadId) ? `@thread:${input.dodCreatorThreadId}` : input.dodCreatorPluginId ? `plugin:${input.dodCreatorPluginId}` : "Work Board");
+      if (input.creatorPluginId)
+        db.prepare("INSERT INTO task_sources (task_id, label, url, creator_plugin_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
+          .run(id, input.source?.label ?? null, input.source?.url ?? null, input.creatorPluginId, createdAt, createdAt);
+      else if (input.source) throw new TaskSourceError("Only a plugin can give a card a source");
+      if (dodItems) createDod(db, { createComment }, id, dodItems, freezesDod(project, status), input.dodCreatorThreadId && /^thr_[A-Za-z0-9_-]+$/.test(input.dodCreatorThreadId) ? `@thread:${input.dodCreatorThreadId}` : input.creatorPluginId ? `plugin:${input.creatorPluginId}` : "Work Board");
       const refusal = dodCompletionRefusal(db, { ...created, status: "" }, project, project, status);
       if (refusal) throw new Error(refusal);
       syncPlanDebt(db, id);
@@ -1294,9 +1301,23 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     },
   );
 
+  function assertNoSourceSecrets(source: TaskSource | undefined): void {
+    assertNoSecrets(source?.label, "source label");
+    assertNoSecrets(source?.url, "source URL");
+  }
+
+  function listTaskSources(taskIds: readonly string[]): Map<string, TaskSource> {
+    if (taskIds.length === 0) return new Map();
+    const rows = db.prepare<[string], { task_id: string; label: string; url: string }>(
+      "SELECT task_id, label, url FROM task_sources WHERE label IS NOT NULL AND task_id IN (SELECT value FROM json_each(?))",
+    ).all(JSON.stringify(taskIds));
+    return new Map(rows.map(({ task_id, label, url }) => [task_id, { label, url }]));
+  }
+
   function createTask(input: CreateTaskInput): Task {
     assertNoSecrets(input.title, "title");
     assertNoSecrets(input.description, "description");
+    assertNoSourceSecrets(input.source);
     return createTaskTransaction(input);
   }
 
@@ -1726,6 +1747,11 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       if (input.closerThreadId && !getTaskThreadByThreadId(id, input.closerThreadId) && !db.prepare<[string, string]>("SELECT 1 FROM task_pauses WHERE task_id=? AND thread_id=? AND signal='manual'").get(id, input.closerThreadId))
         // A card this write closes holds no slot, so the takeover is not held for want of one.
         endPauses(db, id, isClosedStatus(requireProject(current.projectId), status) ? "status_change" : "takeover", input.closerThreadId);
+      if (input.source) {
+        const written = db.prepare("UPDATE task_sources SET label=?, url=?, updated_at=? WHERE task_id=? AND creator_plugin_id=?")
+          .run(input.source.label, input.source.url, nowIso(), id, input.updaterPluginId ?? null);
+        if (written.changes !== 1) throw new TaskSourceError("Only the plugin that created this card can set its source");
+      }
       const type = input.type ?? current.type;
       if (current.type === "epic" && type === "task" && dodEnabled(db, current.projectId))
         throw new Error("An epic cannot be converted to a task while Definition of done enrollment is enabled");
@@ -1845,6 +1871,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     assertNoSecrets(input.title, "title");
     assertNoSecrets(input.description, "description");
     assertNoSecrets(input.progressNote ?? undefined, "current state");
+    assertNoSourceSecrets(input.source);
     if (input.progressNote != null && Buffer.byteLength(input.progressNote, "utf8") > 4096)
       throw new Error("Current state exceeds 4 KB; keep it to current state and move details to a comment or attachment");
     return closureScope(() => updateTaskTransaction(id, input), true);
@@ -2996,6 +3023,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     updateProject,
     deleteProject,
     createTask: atomic(createTask),
+    listTaskSources,
     getTask,
     listTaskRows,
     listDescriptions,

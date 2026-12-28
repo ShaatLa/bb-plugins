@@ -3360,6 +3360,7 @@ export function registerTasksCli(
                   ],
                   ["ID", task.id],
                   ["Project", `${project.prefix} — ${project.name}`],
+                  ...(task.source ? [["Source", `${task.source.label} · ${task.source.url}`] as const] : []),
                   ["Status", task.status],
                   ["Automatic pause", automatic],
                   ...(commitWatch ? [["Commit", commitWatchText(commitWatch)] as const] : []),

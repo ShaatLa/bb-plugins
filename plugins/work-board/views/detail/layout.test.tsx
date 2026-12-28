@@ -202,6 +202,33 @@ describe("task view layout", () => {
     expect(toggle().getAttribute("aria-expanded")).toBe("false");
   });
 
+  const source = { label: "Support · Thread #42", url: "https://example.com/threads/42" };
+  it.each([
+    ["wide", 640, "Support · Thread #42"],
+    ["narrow", 480, "Source · Support · Thread #42"],
+  ])("shows the card source as a link that opens it in the %s view", async (_name, width, label) => {
+    setWidth(width);
+    const slot = render("side", false, false, false, { ...task, source });
+    const link = (await slot.findByText(label)).closest("a")!;
+    expect(link.getAttribute("href")).toBe(source.url);
+    expect(within(link).getByText(source.url)).toBeTruthy();
+    if (width === 640) {
+      expect(rail()!.contains(link)).toBe(true);
+      expect(within(rail() as HTMLElement).getByText("Source")).toBeTruthy();
+    } else {
+      expect(link.compareDocumentPosition(details()!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    }
+    fireEvent.click(link);
+    expect(slot.navigateCalls).toContainEqual(expect.objectContaining({ method: "openUrl", url: source.url }));
+  });
+  it.each([480, 640])("shows nothing about a source on a card without one at %ipx", async (width) => {
+    setWidth(width);
+    const slot = render();
+    await slot.findByRole("textbox", { name: "Task title" });
+    expect(slot.queryByText(/^Source\b/)).toBeNull();
+    expect(document.querySelector('a[href^="https://example.com/"]')).toBeNull();
+  });
+
   it.each([
     ["16px", 575, 576],
     ["20px", 719, 720],

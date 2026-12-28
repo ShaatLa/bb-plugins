@@ -3,6 +3,7 @@ export {
   escapeLike,
   TasksPageCursorError,
   TaskEpicError,
+  TaskSourceError,
   type TasksStore,
 } from "./store";
 export * from "./types";

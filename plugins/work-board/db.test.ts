@@ -228,9 +228,9 @@ describe("tasks storage", () => {
       const task = store.createTask({ projectId: project.id, title: "Kept" });
       store.createComment({ taskId: task.id, kind: "system", authorName: "Work Board", presetName: "Night worker", threadId: "thr_old", body: "Dispatched to Night worker" });
       store.upsertTaskThread({ taskId: task.id, threadId: "thr_old", presetName: "Night worker", title: "Old session", liveStatus: "idle" });
-      // The database as the release before this one left it: a preset table with a row, and the last migration not yet applied.
+      // The database as the release before this one left it: a preset table with a row, and the migration that drops it not yet applied.
       db.exec("CREATE TABLE presets (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE); INSERT INTO presets VALUES ('01J00000000000000000000003', 'Night worker')");
-      db.prepare("DELETE FROM schema_version WHERE version = ?").run(BASELINE_VERSION + MIGRATIONS.length);
+      db.prepare("DELETE FROM schema_version WHERE version = ?").run(BASELINE_VERSION + MIGRATIONS.indexOf("DROP TABLE presets;") + 1);
       const rows = () => ["tasks", "comments", "task_threads"].map((table) => db.prepare(`SELECT * FROM ${table} ORDER BY id`).all());
       const before = rows();
 

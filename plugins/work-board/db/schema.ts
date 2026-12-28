@@ -443,6 +443,21 @@ export const MIGRATIONS: readonly Migration[] = [
   "ALTER TABLE scheduled_starts ADD COLUMN take_lead INTEGER NOT NULL DEFAULT 0;",
   // Agent presets are removed; the labels they gave sessions and comments are stored on those rows and stay.
   "DROP TABLE presets;",
+  // Where a card came from, as its creating plugin gave it. A card a plugin made earlier is known by its Definition of done note.
+  `CREATE TABLE task_sources (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    label TEXT,
+    url TEXT,
+    creator_plugin_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK ((label IS NULL) = (url IS NULL))
+  );
+  INSERT INTO task_sources (task_id, label, url, creator_plugin_id, created_at, updated_at)
+    SELECT task_id, NULL, NULL, substr(author_name, 8), created_at, created_at FROM (
+      SELECT task_id, author_name, created_at, row_number() OVER (PARTITION BY task_id ORDER BY created_at, rowid) AS position
+      FROM comments WHERE kind = 'system' AND author_name LIKE 'plugin:%' AND body LIKE 'Definition of done created by plugin:%'
+    ) WHERE position = 1;`,
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

@@ -61,6 +61,7 @@ import { PluginCliError, type BbPluginApi, type PluginRpcHandlers } from "@get-b
 import {
   createTasksStore,
   TaskEpicError,
+  TaskSourceError,
   type Attachment as StoredAttachment,
   type Comment as StoredComment,
   type Task as StoredTask,
@@ -322,6 +323,10 @@ export function publishCommentsChanged(bb: BbPluginApi, taskId: string): void {
   bb.realtime.publish("comments:changed", payload);
 }
 
+function callerPluginId(context: import("@get-bb/plugin-sdk").ExperimentalPluginRpcHandlerContext | undefined): string | undefined {
+  return context?.experimental_caller?.kind === "plugin" ? context.experimental_caller.pluginId : undefined;
+}
+
 function apiTask(store: TasksApiStore, task: StoredTask): Task {
   return apiTasks(store, [task])[0]!;
 }
@@ -329,10 +334,12 @@ function apiTask(store: TasksApiStore, task: StoredTask): Task {
 function apiTasks(store: TasksApiStore, tasks: StoredTask[]): Task[] {
   const labelsByTask = store.taskLabelIds(tasks.map((task) => task.id));
   const exemptions = store.tasks.planExemptions(tasks);
+  const sources = store.tasks.listTaskSources(tasks.map((task) => task.id));
   return tasks.map((task) => ({
     ...task,
     labelIds: labelsByTask.get(task.id) ?? [],
     ...(exemptions.has(task.id) ? { planExemption: exemptions.get(task.id)! } : {}),
+    ...(sources.has(task.id) ? { source: sources.get(task.id)! } : {}),
   }));
 }
 
@@ -1592,7 +1599,8 @@ export function registerHandlers(
           const created = store.tasks.createTask({
             agentThreadId: input.agentThreadId,
             dodCreatorThreadId: typeof trustedCliThread === "string" ? trustedCliThread : undefined,
-            dodCreatorPluginId: typeof trustedCliThread === "object" && trustedCliThread?.experimental_caller?.kind === "plugin" ? trustedCliThread.experimental_caller.pluginId : undefined,
+            creatorPluginId: callerPluginId(typeof trustedCliThread === "object" ? trustedCliThread : undefined),
+            source: input.source,
             dodItems: input.dodItems,
             projectId: input.projectId,
             title: input.title,
@@ -1647,6 +1655,12 @@ export function registerHandlers(
           return {
             ok: false,
             error: { code: "task_epic_invalid", message: error.message },
+          };
+        }
+        if (error instanceof TaskSourceError) {
+          return {
+            ok: false,
+            error: { code: "task_source_refused", message: error.message },
           };
         }
         if (error instanceof TasksDomainFailure) return taskFailure(error);
@@ -1761,6 +1775,8 @@ export function registerHandlers(
             parentTaskId: input.parentTaskId,
             type: input.type,
             epicId: input.epicId,
+            source: input.source,
+            updaterPluginId: callerPluginId(context),
           });
           if (input.labelIds) {
             replaceTaskLabels(store, current.id, input.labelIds);
@@ -1821,6 +1837,12 @@ export function registerHandlers(
           return {
             ok: false,
             error: { code: "secret_detected", message: error.message },
+          };
+        }
+        if (error instanceof TaskSourceError) {
+          return {
+            ok: false,
+            error: { code: "task_source_refused", message: error.message },
           };
         }
         if (error instanceof TaskEpicError) {
