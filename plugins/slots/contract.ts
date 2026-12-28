@@ -9,7 +9,7 @@ export const POOLS = ["heavy", "local-model", "service"] as const;
 export const SERVICE_MAX = 64;
 export const LOCAL_MODEL_MAX = 16;
 /** A heavy run declared this long or shorter is short, and its lease counts as short that long. */
-export const SHORT_MS = 300_000;
+export const SHORT_MS = 480_000;
 export type PoolName = (typeof POOLS)[number];
 export type Priority = "urgent" | "high" | "normal";
 export const OBSERVER_EVENTS = ["warn", "expire", "revoke", "gate-hold", "grant", "release", "transfer", "capacity", "unleased-load", "idle-lease", "avoidable-local", "clock-resync", "placement-digest"] as const;

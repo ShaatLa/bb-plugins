@@ -413,16 +413,16 @@ it("marks short runs in status and counts them in placement, and rounds a remote
   const settings = { capacities: { heavy: 4 }, loadMax: 10, memFreeMinPct: 20, gated: false };
   const status = (at: number) => renderResult("status", { ok: true, data: { at, localHostId: "local", titles: {}, ports: [], audit: [], hostSettings: { local: settings },
     gates: { local: { latest: { at, memFreePct: 50, load1: 10.13623046875, passed: false }, streak: 0, lastCountedAt: at } },
-    pools: [{ hostId: "local", pool: "heavy", capacity: 4, queue: [queued("req-quick", 120_000), queued("req-long", 600_000)], leases: [lease(0), lease(1), lease(2, { short: true }), lease(3, { short: true })] }] } }, false).stdout!;
-  expect(status(300_000)).toContain("heavy · 4/4 slots held · 2 short · 2 queued");
-  expect(status(300_000)).toContain("lease-2 heavy #2 short ·");
-  expect(status(300_000)).toContain("lease-0 heavy #0 ·");
-  expect(status(300_000)).toContain("queued req-quick short ·");
-  expect(status(300_000)).toContain("queued req-long ·");
-  expect(status(300_000)).toContain("load 10.14 (must be below 10)");
-  // After 5 minutes the run counts as long.
-  expect(status(300_001)).toContain("heavy · 4/4 slots held · 2 queued");
-  expect(status(300_001)).toContain("lease-2 heavy #2 ·");
+    pools: [{ hostId: "local", pool: "heavy", capacity: 4, queue: [queued("req-quick", 480_000), queued("req-long", 600_000)], leases: [lease(0), lease(1), lease(2, { short: true }), lease(3, { short: true })] }] } }, false).stdout!;
+  expect(status(480_000)).toContain("heavy · 4/4 slots held · 2 short · 2 queued");
+  expect(status(480_000)).toContain("lease-2 heavy #2 short ·");
+  expect(status(480_000)).toContain("lease-0 heavy #0 ·");
+  expect(status(480_000)).toContain("queued req-quick short ·");
+  expect(status(480_000)).toContain("queued req-long ·");
+  expect(status(480_000)).toContain("load 10.14 (must be below 10)");
+  // After 8 minutes the run counts as long.
+  expect(status(480_001)).toContain("heavy · 4/4 slots held · 2 queued");
+  expect(status(480_001)).toContain("lease-2 heavy #2 ·");
   // A reply without a snapshot time cannot tell whether the run is still short.
   expect(renderResult("grant", { ok: true, data: lease(2, { short: true }) }, false).stdout).not.toContain(" short");
   const summary = { since: 0, until: 1, total: 2, avoidable: 0, hosts: { local: 2 }, reasons: { direct: 2 }, byHost: {}, avoidableByHost: {}, localReasonByHost: {}, avoidableByThread: [], outsidePaths: [] };

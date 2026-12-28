@@ -109,7 +109,7 @@ describe("short runs go first", () => {
     expect(h.request("quick").result).toMatchObject({ ok: true, data: { kind: "leased" } });
   });
 
-  it("leaves one slot to long runs while a short run is within 5 minutes", () => {
+  it("leaves one slot to long runs while a short run is within 8 minutes", () => {
     const h = harness();
     h.sample();
     for (const id of ["a", "b", "c"]) h.request(id);
@@ -122,20 +122,22 @@ describe("short runs go first", () => {
     h.release("e");
     h.sample();
     expect(h.holders()).toEqual(["a", "b", "c"]);
-    // After 5 minutes a short lease counts as long and leaves the cap.
+    // After 8 minutes a short lease counts as long and leaves the cap.
     h.now += SHORT_MS + 1;
     h.sample();
     expect(h.holders()).toContain("d");
   });
 
-  it("gives long runs every slot while no short run waits, and calls 5m01s long", () => {
+  it("gives long runs every slot while no short run waits, and calls 8m01s long", () => {
+    expect(SHORT_MS).toBe(8 * minute);
     const h = harness();
     h.fill();
     expect(h.holders()).toHaveLength(4);
     const over = harness();
     over.sample();
-    expect(over.request("a", SHORT_MS + 1000).result).toMatchObject({ ok: true, data: { kind: "queued" } });
-    expect(over.request("b", SHORT_MS).result).toMatchObject({ ok: true, data: { kind: "leased", lease: { short: true } } });
+    expect(over.request("a", 8 * minute + 1000).result).toMatchObject({ ok: true, data: { kind: "queued" } });
+    expect(over.request("b", 7 * minute).result).toMatchObject({ ok: true, data: { kind: "leased", lease: { short: true } } });
+    expect(over.request("c", 8 * minute).result).toMatchObject({ ok: true, data: { kind: "leased", lease: { short: true } } });
     over.open();
     expect(over.lease("a")).not.toHaveProperty("short");
   });

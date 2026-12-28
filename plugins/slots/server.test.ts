@@ -3881,9 +3881,10 @@ describe("waiting calls and quiet polls", () => {
 it("starts a short run on arrival and reports it in placement, counting it overran while it still runs", async () => {
   const h = await setup();
   await h.invoke("gate", { threadId: "a", hostId: "local" });
-  const acquired = await h.invoke("acquire", { threadId: "a", hostId: "local", pool: "heavy", job: "type check", estMs: 120_000 });
+  const acquired = await h.invoke("acquire", { threadId: "a", hostId: "local", pool: "heavy", job: "type check", estMs: 420_000 });
   expect(acquired).toMatchObject({ ok: true, data: { kind: "leased", lease: { short: true } } });
+  h.advance(480_000);
   expect(await h.invoke("placement", {})).toMatchObject({ ok: true, data: { short: { runs: 1, overran: 0 } } });
-  h.advance(300_001);
+  h.advance(1);
   expect(await h.invoke("placement", {})).toMatchObject({ ok: true, data: { short: { runs: 1, overran: 1 } } });
 });

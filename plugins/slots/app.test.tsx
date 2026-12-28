@@ -821,9 +821,13 @@ test("names the cap, not a free slot, when short runs hold all but one", async (
   expect(pool.textContent).not.toContain("waiting for a free slot");
 });
 
-test("counts a run older than 5 minutes as long and shows no breakdown", async () => {
+test("counts a run older than 8 minutes as long and shows no breakdown", async () => {
   const [heavy, ...others] = fixture.pools;
-  const old = { ...heavy!.leases[0]!, short: true as const, grantedAt: at - 300_001 };
+  const active = { ...heavy!.leases[0]!, short: true as const, grantedAt: at - 480_000 };
+  const first = render(() => ({ ok: true, data: { ...fixture, pools: [{ ...heavy!, leases: [active], queue: [] }, ...others] } }));
+  expect(within(await first.findByRole("region", { name: "Heavy jobs" })).getByRole("img", { name: "1 of 4 slots in use, 1 short" })).toBeTruthy();
+  cleanup();
+  const old = { ...heavy!.leases[0]!, short: true as const, grantedAt: at - 480_001 };
   const slot = render(() => ({ ok: true, data: { ...fixture, pools: [{ ...heavy!, leases: [old], queue: [] }, ...others] } }));
   const pool = await slot.findByRole("region", { name: "Heavy jobs" });
   expect(within(pool).getByRole("img", { name: "1 of 4 slots in use" })).toBeTruthy();
