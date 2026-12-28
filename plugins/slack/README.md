@@ -109,7 +109,7 @@ The report gives the totals and the same numbers for the `manager` and the `sess
 
 ## Images in replies
 
-The answerer can attach screenshots to `answer` with `images`: up to five absolute paths of PNG, JPEG, GIF or WebP files, 10 MiB each, in the working folder or thread storage of the answering thread. The type is checked by content. The reply text and the images arrive as one message in the thread; the text is posted literally. The plugin takes no screenshots. The manager may take one with its own tools; a separate session attaches a ready file or hands the message over.
+The answerer can attach screenshots to `answer` with `images`: up to five absolute paths of PNG, JPEG, GIF or WebP files, 10 MiB each, in the working folder or thread storage of the answering thread. The type is checked by content. The reply text and the images arrive as one message in the thread; the text is posted literally. The plugin takes no screenshots. The manager may take one with its own tools. A separate session attaches a ready file; asked for a screenshot it has no current file for, it hands the message over instead of answering in text, whatever its role says about answering from files.
 
 The credential filter cannot check a picture. The answering rules tell the answerer to open every image before sending and to attach none that shows keys, passwords, personal data or other windows. Only the answerer's look protects this.
 

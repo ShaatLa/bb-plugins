@@ -20,11 +20,16 @@ it("keeps context private, accepts an explicit answer once and promotes a later 
       ],
     },
   ]);
+  expect(JSON.stringify(f.send.mock.calls)).toContain(
+    "answer a request to see a screen or a screenshot with a picture you take for it",
+  );
+  expect(JSON.stringify(f.send.mock.calls)).not.toContain("never answered with text");
   expect(JSON.stringify(f.send.mock.calls)).not.toContain("Где скачать");
   expect(JSON.stringify(await f.tool(job.id, undefined, "thr_other"))).not.toContain("Где скачать");
   expect(await f.tool(job.id, "not fetched")).toContain("Fetch");
   const payload = await f.tool(job.id);
   expect(payload).toContain("Где скачать");
+  expect(payload).not.toContain("never answered with text");
   expect(payload).not.toContain(sentinel);
   expect(await f.tool(job.id, "password=" + "demo".repeat(4))).toContain("blocked");
   await f.tool(job.id, "Use Export");
