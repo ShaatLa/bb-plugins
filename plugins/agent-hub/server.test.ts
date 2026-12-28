@@ -810,6 +810,24 @@ describe('reply pools and inbox',()=>{
   expect(((await harness.behavior.callRpc('recipients',{})) as any).recipients[0].preview).toBe('Spawn Gate: Review the proposed change.');
   expect(db.prepare("SELECT question FROM items WHERE id='ans_gate'").get()).toEqual({question:prompt});
  });
+ it('marks Slack contacts by request id without service prefixes or Slack text on the server',async()=>{
+  const {harness,db}=setup();
+  harness.sdk.stub('plugins.list',async()=>({plugins:[{id:'spawn-gate',name:'Spawn Gate'},{id:'slack',name:'Slack'}]}));
+  const id='23b124a2-2e28-49b8-9abc-def012345678';
+  const spawnPrompt=`example-launch v1 card=EXA-1 role=worker\nagent-admission v1 token=${'0'.repeat(64)}\n\n[slack-question ${id}] New Slack message.`;
+  db.prepare("INSERT INTO items(id,kind,thread_id,status,question,read_at,trigger_kind,trigger_source,created_at,updated_at) VALUES ('ans_s1','update','t_spawn','waiting',?,1,'plugin','spawn-gate',1,1)").run(spawnPrompt);
+  db.prepare("INSERT INTO items(id,kind,thread_id,status,question,read_at,trigger_kind,trigger_source,created_at,updated_at) VALUES ('ans_s2','update','t_mgr','waiting',?,1,'plugin','slack',1,2)").run(`[bb message from plugin:slack]\n\n[slack-question ${id}] New Slack message.`);
+  db.prepare("INSERT INTO items(id,kind,thread_id,status,question,read_at,trigger_kind,trigger_source,created_at,updated_at) VALUES ('ans_other','update','t_other','waiting',?,1,'plugin','example-plugin',1,3)").run(`[bb message from plugin:example-plugin]\n\n[slack-question ${id}] from another plugin`);
+  const byId=Object.fromEntries(((await harness.behavior.callRpc('recipients',{})) as any).recipients.map((r:any)=>[r.threadId,r]));
+  expect(byId.t_spawn).toMatchObject({preview:'Slack message',slackQuestionId:id});
+  expect(byId.t_mgr).toMatchObject({preview:'Slack message',slackQuestionId:id});
+  expect(byId.t_other.slackQuestionId).toBeUndefined();
+  expect(byId.t_other.preview).toContain('example-plugin');
+  db.prepare("UPDATE items SET status='answered',answer='Replied in Slack.' WHERE id='ans_s2'").run();
+  const after=Object.fromEntries(((await harness.behavior.callRpc('recipients',{})) as any).recipients.map((r:any)=>[r.threadId,r]));
+  expect(after.t_mgr.preview).toBe('Replied in Slack.');
+  expect(after.t_mgr.slackQuestionId).toBeUndefined();
+ });
  it('hides HTML comment markers other plugins embed from contact previews',async()=>{
   const {harness,db}=setup();
   db.prepare("INSERT INTO items(id,kind,thread_id,status,question,read_at,trigger_kind,trigger_source,created_at,updated_at) VALUES ('ans_marker','update','t','waiting',?,1,'plugin','work-board',1,1)").run('<!-- work-board-task:EXA-1 -->\nPick up EXA-1');

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, waitFor, within } from '@testing-library/react';
-import { renderSlot } from '@get-bb/plugin-sdk/testing/app';
+import { loadPluginApp, renderSlot } from '@get-bb/plugin-sdk/testing/app';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin from './server';
 import { Inbox } from './inbox';
@@ -138,24 +138,83 @@ it('queues the brief of a Slack session in the same two lines', async () => {
   expect(row.querySelector('[aria-label="Edit queued message 1"]')).toBeNull();
 });
 
-it('keeps Slack text out of what the agent tools and CLI answer', async () => {
+it('keeps Slack text out of what the agent tools, CLI and recipients answer', async () => {
   const secret = 'Text written in Slack', callRpc = vi.fn(async () => ({ messages: [message({ text: secret })], waiting: 0 }));
-  let events = [
-    { seq: 1, type: 'client/turn/requested', data: { initiator: 'user', originPluginId: 'slack', requestId: 'r', input: [{ type: 'text', text: '[slack-question a1] New Slack message.' }] } },
-    { seq: 2, type: 'turn/started', scope: { turnId: 'x' }, data: {} },
-    { seq: 3, type: 'turn/input/accepted', scope: { turnId: 'x' }, data: { clientRequestId: 'r' } },
-  ];
-  const host = createFakePluginHost({ pluginId: 'agent-hub', sdk: { plugins: { callRpc }, threads: { list: async () => [], get: async ({ threadId }: any) => makeThreadResponse({ id: threadId, projectId: 'p', title: 'Thread title' }), events: { list: async () => events }, queue: { list: async () => [] } }, projects: { list: async () => [] } } } as any);
+  const spawnPrompt = `example-launch v1 card=EXA-1 role=worker\nagent-admission v1 token=${'0'.repeat(64)}\n\n[slack-question b2] New Slack message.`;
+  let eventsByThread: Record<string, any[]> = {
+    t: [
+      { seq: 1, type: 'client/turn/requested', data: { initiator: 'user', originPluginId: 'slack', requestId: 'r', input: [{ type: 'text', text: '[slack-question a1] New Slack message.' }] } },
+      { seq: 2, type: 'turn/started', scope: { turnId: 'x' }, data: {} },
+      { seq: 3, type: 'turn/input/accepted', scope: { turnId: 'x' }, data: { clientRequestId: 'r' } },
+    ],
+    t_spawn: [
+      { seq: 1, type: 'client/turn/requested', data: { initiator: 'user', originPluginId: 'spawn-gate', requestId: 'r2', input: [{ type: 'text', text: spawnPrompt }] } },
+      { seq: 2, type: 'turn/started', scope: { turnId: 'y' }, data: {} },
+      { seq: 3, type: 'turn/input/accepted', scope: { turnId: 'y' }, data: { clientRequestId: 'r2' } },
+    ],
+  };
+  const host = createFakePluginHost({ pluginId: 'agent-hub', sdk: { plugins: { callRpc }, threads: { list: async () => [], get: async ({ threadId }: any) => makeThreadResponse({ id: threadId, projectId: 'p', title: 'Thread title' }), events: { list: async ({ threadId }: any) => eventsByThread[threadId] ?? [] }, queue: { list: async () => [] } }, projects: { list: async () => [] } } } as any);
   plugin(host.bb);
   await host.harness.behavior.emitThreadEvent('experimental_thread.events', { thread: makeThreadResponse({ id: 't', projectId: 'p' }) } as any);
-  events = [];
-  const stored = () => host.bb.storage.database().prepare("SELECT question FROM items WHERE trigger_source='slack'").all();
-  await vi.waitFor(() => expect(stored()).toEqual([{ question: '[slack-question a1] New Slack message.' }]));
+  await host.harness.behavior.emitThreadEvent('experimental_thread.events', { thread: makeThreadResponse({ id: 't_spawn', projectId: 'p' }) } as any);
+  eventsByThread = {};
+  const stored = () => host.bb.storage.database().prepare("SELECT trigger_source,question FROM items WHERE trigger_source IN ('slack','spawn-gate') ORDER BY thread_id").all();
+  await vi.waitFor(() => expect(stored()).toEqual([
+    { trigger_source: 'slack', question: '[slack-question a1] New Slack message.' },
+    { trigger_source: 'spawn-gate', question: spawnPrompt },
+  ]));
+  const recipients = await host.harness.behavior.callRpc('recipients', {});
   const answers = [
     await host.harness.behavior.callAgentTool('agent_hub_list', {}, { threadId: 't', projectId: 'p' }),
+    await host.harness.behavior.callAgentTool('agent_hub_list', {}, { threadId: 't_spawn', projectId: 'p' }),
     await host.harness.behavior.runCli(['list']),
+    recipients,
   ];
   expect(JSON.stringify(answers)).not.toContain(secret);
+  expect(recipients).toMatchObject({
+    recipients: expect.arrayContaining([
+      expect.objectContaining({ threadId: 't', preview: 'Slack message', slackQuestionId: 'a1' }),
+      expect.objectContaining({ threadId: 't_spawn', preview: 'Slack message', slackQuestionId: 'b2' }),
+    ]),
+  });
   expect(callRpc.mock.calls.filter(([input]: any) => input.pluginId === 'slack')).toEqual([]);
   await host.harness.lifecycle.dispose();
+});
+
+it('shows channel, author and text start in contacts for Slack sessions and a neutral Slack label when unavailable', async () => {
+  const data: Record<string, unknown> = {
+    s1: { messages: [message({ text: 'When is the next version?' })], waiting: 1 },
+    s2: { messages: [message({ channel: { name: 'general', private: false }, author: 'Second Person', text: 'Can we deploy today?' })], waiting: 0 },
+    s3: { messages: [], waiting: 0 },
+  };
+  const recipients = [
+    { threadId: 'thr_one', threadTitle: 'Separate session', projectId: 'pr_one', projectName: 'Project', unread: 1, lastAt: now, preview: 'Slack message', slackQuestionId: 's1' },
+    { threadId: 'thr_two', threadTitle: 'Manager session', projectId: 'pr_one', projectName: 'Project', unread: 0, lastAt: now - 1000, preview: 'Slack message', slackQuestionId: 's2' },
+    { threadId: 'thr_three', threadTitle: 'Missing message', projectId: 'pr_one', projectName: 'Project', unread: 0, lastAt: now - 2000, preview: 'Slack message', slackQuestionId: 's3' },
+  ];
+  const slot = renderSlot({ component: Inbox }, {}, {
+    rpc: { recipients: () => ({ recipients }), list: () => ({ items: [], nextCursor: null }), queueRowLinks: () => ({ linked: [], replying: false }), markRead: () => ({ ok: true }), markThreadRead: () => ({ ok: true }), 'messages.get': ({ id }: { id: string }) => data[id] },
+    sdk: { plugins: { list: async () => ({ plugins: [{ id: 'slack', name: 'Slack', icon: 'MessageSquare' }] }) }, projects: { attachments: { read: () => new Promise(() => {}) } }, threads: { queuedMessages: { list: async () => [] }, context: async () => ({ usage: null }) } },
+  } as any);
+  const listbox = within(slot.container).getByRole('listbox', { name: 'Recipients' });
+  const row1 = await within(listbox).findByRole('option', { name: /Separate session/ });
+  await waitFor(() => expect(row1.querySelector('[data-slack-contact]')?.textContent).toContain('Slack · project-help · Example Author+1 moreWhen is the next version?'));
+  expect(within(row1).getByRole('img', { name: 'Private channel' })).toBeTruthy();
+  const row2 = within(listbox).getByRole('option', { name: /Manager session/ });
+  expect(row2.querySelector('[data-slack-contact]')?.textContent).toContain('Slack · #general · Second PersonCan we deploy today?');
+  const row3 = within(listbox).getByRole('option', { name: /Missing message/ });
+  await waitFor(() => expect(row3.textContent).toContain('Slack message (details unavailable)'));
+  expect(listbox.textContent).not.toContain('slack-question');
+  expect(listbox.textContent).not.toContain('Spawn Gate');
+
+  // Also works in the sidebar contacts list.
+  const app = await loadPluginApp(() => import('./app'));
+  const sidebar = renderSlot(app.threadLists[0]!, { activeThreadId: null, activeProjectId: null, isCompactViewport: false, searchQuery: '', onNavigate: vi.fn() }, {
+    rpc: { recipients: () => ({ recipients: [recipients[1]!, recipients[2]!] }), list: () => ({ items: [], nextCursor: null }), counts: () => ({ unread: 0, waiting: 0, forMe: 0, inbox: 0 }), 'messages.get': ({ id }: { id: string }) => { if (id === 's3') throw new Error('disabled'); return data[id]; } },
+  } as any);
+  const sideOk = await within(sidebar.container).findByRole('option', { name: /Manager session/ });
+  await waitFor(() => expect(sideOk.querySelector('[data-slack-contact]')?.textContent).toContain('Slack · #general · Second PersonCan we deploy today?'));
+  const sideErr = within(sidebar.container).getByRole('option', { name: /Missing message/ });
+  await waitFor(() => expect(sideErr.textContent).toContain('Slack message (details unavailable)'));
+  expect(sidebar.container.textContent).not.toContain('slack-question');
 });

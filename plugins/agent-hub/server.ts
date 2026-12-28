@@ -9,7 +9,7 @@ import { deliveryError } from './delivery';
 import { registerRecovery } from './recovery';
 import { landsInChat, visibleQueueText } from './queue-message';
 import { LATE_ANSWER_MS, LIST_CURSOR, readList, renderList } from './agent-list';
-import { NOTICE_THREAD, rpcContract, inputs, itemSchema, ITEMS_TAG, COUNTS_TAG, RECIPIENTS_TAG, RECIPIENTS_THROTTLE_MS, POOLS_TAG, QUEUE_TAG, QUEUE_OUTCOME_MS, type QueueOutcome, CONTEXT_TAG, inlinePreviewSchema, tokenomosThreads, tokenomosSum, noticeCallbackOutput, noticeActionsSchema, type NoticeAction, type Item, type ListInput, type Counts, type Attachment, type SendOptions, type FormQuestion, YOUR_CALL, defaultAnswer } from './contract';
+import { NOTICE_THREAD, rpcContract, inputs, itemSchema, ITEMS_TAG, COUNTS_TAG, RECIPIENTS_TAG, RECIPIENTS_THROTTLE_MS, POOLS_TAG, QUEUE_TAG, QUEUE_OUTCOME_MS, type QueueOutcome, CONTEXT_TAG, inlinePreviewSchema, tokenomosThreads, tokenomosSum, noticeCallbackOutput, noticeActionsSchema, type NoticeAction, type Item, type ListInput, type Counts, type Attachment, type SendOptions, type FormQuestion, YOUR_CALL, defaultAnswer, slackQuestionId } from './contract';
 import { migrations } from './schema';
 import { cap, ATTENTION_SQL, ACTIVE_THREAD_SQL, OWNER_ITEM_SQL, OPEN_ITEM_SQL, failRequest, turnRequest, answersStored, openingQuote, chatQuestion } from './ingest';
 // The text of the chat-question warning Agent Hub sent until it stopped warning agents ([answers] before the rename).
@@ -675,7 +675,8 @@ function start(bb: BbPluginApi, migrationError: string | null) {
       // and a collapsed group can count them.
       const openRows=db.prepare(`SELECT thread_id,count(*) AS open FROM items WHERE kind='for_me' AND status='open' AND dismissed_at IS NULL AND declined_at IS NULL AND thread_deleted=0 AND ${ACTIVE_THREAD_SQL} AND ${OWNER_ITEM_SQL} GROUP BY thread_id`).all() as {thread_id:string;open:number}[];
       const asking=openRows.map(r=>r.thread_id), openQuestions=Object.fromEntries(openRows.map(r=>[r.thread_id,r.open]));
-      const recipient=(r:Row)=>{const t=threadMap.get(r.thread_id),projectId=t?.projectId ?? r.project_id ?? null; return {threadId:r.thread_id,threadTitle:t?.title ?? null,projectId,projectName:projectMap.get(projectId)?.name ?? null,unread:r.unread,questions:r.questions,lastAt:r.last_at,preview:plain(inlineCommentPreview(previewFor(r).replace(/<!--[\s\S]*?-->\s*/g,''))).slice(0,160)};};
+      // Slack text stays on the page: the server only forwards the request id and a neutral fallback label.
+      const recipient=(r:Row)=>{const t=threadMap.get(r.thread_id),projectId=t?.projectId ?? r.project_id ?? null,body=previewFor(r).replace(/<!--[\s\S]*?-->\s*/g,''),slackId=r.trigger_kind==='plugin' ? slackQuestionId(r.trigger_source,body) : null; return {threadId:r.thread_id,threadTitle:t?.title ?? null,projectId,projectName:projectMap.get(projectId)?.name ?? null,unread:r.unread,questions:r.questions,lastAt:r.last_at,preview:slackId ? 'Slack message' : plain(inlineCommentPreview(body)).slice(0,160),...(slackId ? {slackQuestionId:slackId} : {})};};
       return {asking,openQuestions,subUnread,recipients:rows.map(recipient),pinned:pinnedRows.map(recipient)};
     },
     // A UI crash caught by the app's CrashGuard, so its stack reaches `bb plugin logs agent-hub`.

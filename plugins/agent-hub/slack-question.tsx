@@ -1,6 +1,9 @@
 import { defineRpcContract } from '@get-bb/plugin-sdk';
 import { experimental_Icon as Icon, experimental_useRpcQuery as useQuery, UrlLink } from '@get-bb/plugin-sdk/app';
 import { z } from 'zod';
+import { slackQuestionId } from './contract';
+
+export { slackQuestionId };
 
 // The Slack plugin's message to a session is one `[slack-question <id>]` line; what people wrote stays in that plugin.
 // Their text is read only here, by the page, and drawn as plain text: it never reaches Agent Hub's server or its agent tools.
@@ -18,12 +21,6 @@ export const slackContract = defineRpcContract({
     tags: () => ['messages'],
   },
 });
-
-/** The request id in a message of the Slack plugin, or in the brief it starts its own session with through Spawn Gate. */
-export function slackQuestionId(pluginId: string | null | undefined, text: string) {
-  if (pluginId !== 'slack' && pluginId !== 'spawn-gate') return null;
-  return /^\[slack-question ([\w-]+)\]/.exec(text.replace(/^\[bb message from [^\]]*\]\s*/, ''))?.[1] ?? null;
-}
 
 function useSlackMessages(id: string) {
   const { data, error } = useQuery({ pluginId: 'slack', contract: slackContract, method: 'messages.get', input: { id } });
@@ -70,10 +67,14 @@ export function SlackMessages({ id }: { id: string }) {
   </li>)}</ol>;
 }
 
+function slackFallbackText(unavailable: boolean) {
+  return unavailable ? 'Slack message (details unavailable)' : 'Slack message';
+}
+
 /** A queued request in two lines: channel, author and how many more wait, then the first message. */
 export function SlackQueueRow({ id }: { id: string }) {
   const { messages, waiting, unavailable } = useSlackMessages(id), first = messages?.[0];
-  if (!first) return <div className="min-w-0 flex-1 truncate text-xs leading-4 text-foreground">{unavailable ? 'Slack message (details unavailable)' : 'Slack message'}</div>;
+  if (!first) return <div className="min-w-0 flex-1 truncate text-xs leading-4 text-foreground">{slackFallbackText(unavailable)}</div>;
   const more = waiting + messages.length - 1;
   return <div data-slack-queue className="min-w-0 flex-1 text-xs leading-4">
     <div className="flex min-w-0 items-center gap-1.5 text-muted-foreground">
@@ -82,4 +83,18 @@ export function SlackQueueRow({ id }: { id: string }) {
     </div>
     <div className="truncate text-foreground">{first.text}</div>
   </div>;
+}
+
+/** A contact preview in two lines: Slack origin, channel and author, then the start of the message text. */
+export function SlackContactPreview({ id, unread = false }: { id: string; unread?: boolean }) {
+  const { messages, waiting, unavailable } = useSlackMessages(id), first = messages?.[0];
+  if (!first) return <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{slackFallbackText(unavailable)}</span>;
+  const more = waiting + messages.length - 1, hasLabel = !!(first.channel.name || first.author);
+  return <span data-slack-contact className="block min-w-0 flex-1 text-xs leading-4">
+    <span className="flex min-w-0 items-center gap-1 text-muted-foreground">
+      <span className="min-w-0 truncate">Slack{hasLabel && ' · '}{first.channel.name && <Channel channel={first.channel} />}{first.channel.name && first.author && ' · '}{first.author}</span>
+      {more > 0 && <span className="ml-auto shrink-0">+{more} more</span>}
+    </span>
+    {first.text && <span className={`block truncate ${unread ? 'text-foreground' : 'text-muted-foreground'}`}>{first.text}</span>}
+  </span>;
 }
