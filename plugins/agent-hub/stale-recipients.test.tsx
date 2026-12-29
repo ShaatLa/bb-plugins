@@ -6,6 +6,7 @@ import { rpcContract, ITEMS_TAG, RECIPIENTS_TAG } from './contract';
 import { COMPOSE_KEY, DRAFTS_EVENT } from './drafts';
 afterEach(() => { vi.useRealTimers(); cleanup(); localStorage.clear(); history.replaceState(null, '', '/'); });
 const row = (unread: number) => ({ threadId: 'thr_example', threadTitle: 'example', projectId: null, projectName: null, unread, questions: 0, lastAt: Date.now(), preview: 'x' });
+const response = (unread: number) => ({ recipients: [row(unread)], asking: [], readableMessages: { thr_example: unread } });
 const props = { activeThreadId: null, activeProjectId: null, isCompactViewport: false, searchQuery: '', onNavigate: () => {} };
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 const other = { list: () => ({ items: [], nextCursor: null }), counts: () => ({ unread: 1, waiting: 0, forMe: 0, inbox: 1 }) };
@@ -21,7 +22,7 @@ const threeThreadsUnread = (slot: Awaited<ReturnType<typeof mount>>) => vi.waitF
 it('refreshes the list without any invalidation arriving', async () => {
   fakeClock();
   let server = 1;
-  const slot = await mount(() => ({ recipients: [row(server)], asking: [] }));
+  const slot = await mount(() => response(server));
   server = 3;
   await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
   await threeThreadsUnread(slot);
@@ -29,7 +30,7 @@ it('refreshes the list without any invalidation arriving', async () => {
 it('keeps polling while unrelated re-renders stream in', async () => {
   fakeClock();
   let server = 1;
-  const slot = await mount(() => ({ recipients: [row(server)], asking: [] }));
+  const slot = await mount(() => response(server));
   server = 3;
   for (let i = 0; i < 20; i++) { localStorage.setItem(COMPOSE_KEY, JSON.stringify({ thr_other: { text: String(i) } })); window.dispatchEvent(new Event(DRAFTS_EVENT)); await act(async () => { await vi.advanceTimersByTimeAsync(500); }); }
   await threeThreadsUnread(slot);
@@ -37,7 +38,7 @@ it('keeps polling while unrelated re-renders stream in', async () => {
 it('recovers from a read that never answers', async () => {
   fakeClock();
   let server = 1, hang = false; const hung: (() => void)[] = [];
-  const slot = await mount(() => hang ? new Promise(resolve => hung.push(() => resolve({ recipients: [row(server)], asking: [] }))) : { recipients: [row(server)], asking: [] });
+  const slot = await mount(() => hang ? new Promise(resolve => hung.push(() => resolve(response(server)))) : response(server));
   hang = true; server = 3;
   await act(async () => { await vi.advanceTimersByTimeAsync(3500); }); // the poll starts a read that hangs
   hang = false;
@@ -49,7 +50,7 @@ it('reads once per window with three mounts and leaves a slow read after a hang 
   fakeClock();
   const app = await loadPluginApp(() => import('./app')), Contacts = app.threadLists[0]!.component as () => JSX.Element;
   let server = 1, calls = 0, mode: 'ok' | 'hang' | 'slow' = 'ok', release = () => {}; const hung: (() => void)[] = [];
-  const handler = () => { calls++; if (mode === 'hang') return new Promise(resolve => hung.push(() => resolve({ recipients: [row(1)], asking: [] }))); const snapshot = server; if (mode === 'ok') return { recipients: [row(snapshot)], asking: [] }; return new Promise(resolve => { release = () => resolve({ recipients: [row(snapshot)], asking: [] }); }); };
+  const handler = () => { calls++; if (mode === 'hang') return new Promise(resolve => hung.push(() => resolve(response(1)))); const snapshot = server; if (mode === 'ok') return response(snapshot); return new Promise(resolve => { release = () => resolve(response(snapshot)); }); };
   const slot = renderSlot({ ...app.threadLists[0]!, component: () => <><Contacts /><Contacts /><Contacts /></> } as never, props, { experimental_rpcContract: rpcContract, rpc: { recipients: handler, ...other } });
   await slot.findAllByLabelText('1 unread');
   const idle = calls; await act(async () => { await vi.advanceTimersByTimeAsync(3500); });
@@ -65,7 +66,7 @@ it('reads once per window with three mounts and leaves a slow read after a hang 
 // A 1.2 s read starts every 3 s, so it must finish before the next invalidation lands.
 it('shows new unread counts when a 1.2 s read runs under recipient invalidations 3 s apart', async () => {
   let server = 1, slow = false;
-  const slot = await mount(async () => { const snapshot = server; if (slow) await sleep(1200); return { recipients: [row(snapshot)], asking: [] }; });
+  const slot = await mount(async () => { const snapshot = server; if (slow) await sleep(1200); return response(snapshot); });
   slow = true; server = 3;
   await slot.experimental_invalidateRpc([RECIPIENTS_TAG]);
   await slot.experimental_invalidateRpc([RECIPIENTS_TAG]);
@@ -74,7 +75,7 @@ it('shows new unread counts when a 1.2 s read runs under recipient invalidations
 // A read slower than the invalidation gap is restarted by the SDK every time, so the list never settles; this test goes last because its overlapping act() calls upset the next test.
 it('shows new unread counts while items keep being invalidated during a slow read', async () => {
   let server = 1;
-  const slot = await mount(async () => { const snapshot = server; await sleep(200); return { recipients: [row(snapshot)], asking: [] }; });
+  const slot = await mount(async () => { const snapshot = server; await sleep(200); return response(snapshot); });
   server = 3;
   const pending: Promise<unknown>[] = [slot.experimental_invalidateRpc(['answers:recipients'])];
   const timer = setInterval(() => pending.push(slot.experimental_invalidateRpc([ITEMS_TAG]).catch(() => {})), 150);
