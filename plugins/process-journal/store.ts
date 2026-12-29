@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Database } from "better-sqlite3";
 import {
-  boardDisplaySchema, boardDisplayWriteSchema, configSchema, isOpen, type BoardLink, type Config, type Entry, type EntryEdit, type Input, type JournalEvent,
+  boardDisplaySchema, boardDisplayWriteSchema, configSchema, fallbackManager, isOpen, type BoardLink, type Config, type Entry, type EntryEdit, type Input, type JournalEvent,
   type Observation, type PendingTranslation, type Proposal, type Run, type State, type Transition,
 } from "./contract";
 import { proposalMissingMessage, requireCondition } from "./errors";
@@ -91,17 +91,20 @@ export function createStore(db: Database, now: () => number = Date.now) {
   }
   const configuredProjects = () => (db.prepare("SELECT project, body FROM config ORDER BY project").all() as (Body & { project: string })[])
     .map(row => ({ projectId: row.project, config: parse<Config>(row) }));
-  function setConfig(project: string, key: string, value: unknown) {
+  function setConfig(project: string, key: string, value: unknown, hasBoardManager = false) {
     assertNoSecretsInValue(value, "configuration");
     const previous = config(project);
     const next = configSchema.parse({ ...previous, [key]: value });
     requireCondition(!next.defaultManager || next.managers.includes(next.defaultManager), "invalid_manager", "Default manager must be in Managers");
-    requireCondition(!next.enabled || next.incidentOnly || next.defaultManager, "missing_default", "Set a default manager before enabling the journal");
-    requireCondition(!next.scheduleEnabled || next.scheduleSkill && (next.scheduleManager || next.defaultManager || next.boardProject),
+    requireCondition(!next.enabled || next.incidentOnly || next.defaultManager || hasBoardManager,
+      "missing_default", "Set a default manager or an assigned Work Board manager before enabling the journal");
+    requireCondition(!next.scheduleEnabled || next.scheduleSkill && (next.scheduleManager || next.defaultManager || next.boardProject || hasBoardManager),
       "missing_schedule", "Set the scheduled skill and a manager before enabling the schedule");
     db.transaction(() => {
       db.prepare("INSERT INTO config VALUES (?,?) ON CONFLICT(project) DO UPDATE SET body=excluded.body").run(project, json(next));
-      if (previous.boardProject !== next.boardProject) db.prepare("DELETE FROM board_managers WHERE project=?").run(project);
+      if (previous.boardProject !== next.boardProject || (!next.boardProject && next.defaultManager !== null)) {
+        db.prepare("DELETE FROM board_managers WHERE project=?").run(project);
+      }
     })();
     if (["enabled", "incidentOnly", "scheduleEnabled", "scheduleTime", "scheduleCoveredThrough", "timeZone"].includes(key)) {
       db.prepare("DELETE FROM run_scans WHERE project=?").run(project);
@@ -185,7 +188,7 @@ export function createStore(db: Database, now: () => number = Date.now) {
     .all(project).map(parse<Proposal>);
   function manager(project: string, id?: string, boardManager?: string) {
     const c = config(project);
-    const resolved = id ?? boardManager ?? c.defaultManager;
+    const resolved = id ?? fallbackManager(c, boardManager);
     requireCondition(resolved && (c.managers.includes(resolved) || resolved === boardManager), "invalid_manager", "Choose a configured manager for this project");
     return resolved;
   }
@@ -383,7 +386,7 @@ export function createStore(db: Database, now: () => number = Date.now) {
   }, actor, true);
   const observeBoardManager = db.transaction((project: string, board: string, managerId: string) => {
     const c = config(project);
-    if (!c.enabled || c.boardProject !== board) return;
+    if (!c.enabled || (c.boardProject ? c.boardProject !== board : c.defaultManager !== null)) return;
     const prior = db.prepare("SELECT board,manager FROM board_managers WHERE project=?").get(project) as { board: string; manager: string } | undefined;
     if (prior?.board === board && prior.manager !== managerId) {
       for (const p of openProposals(project)) if (p.managerId === prior.manager) {

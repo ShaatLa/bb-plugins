@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { isAbsolute } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
-import { effectAllowed, isOpen, type Config, type Proposal } from "./contract";
+import { effectAllowed, fallbackManager, isOpen, type Config, type Proposal } from "./contract";
 import { proposalPath } from "./paths";
 import { noticeActions, noticeSource, type ManagerStatus } from "./notice-actions";
 import { effectId, type Effect, type EffectKind, type EffectPhase, type Store } from "./store";
@@ -42,7 +42,7 @@ export function createSweep(store: Store, transport: Transport) {
   let boardManagers = new Map<string, { board: string; id: string }>();
   const boardManager = (project: string, cfg: Config) => {
     const row = boardManagers.get(project);
-    return row?.board === cfg.boardProject ? row.id : undefined;
+    return row && (!cfg.boardProject || row.board === cfg.boardProject) ? row.id : undefined;
   };
   function mark(p: Proposal, kind: string, message: string) {
     store.event(p.projectId, p.id, { actor, kind, message });
@@ -199,7 +199,7 @@ export function createSweep(store: Store, transport: Transport) {
     const c = store.config(project);
     const r = store.run(project, runId);
     return r.status === "pending" && c.scheduleEnabled && effectAllowed(c, "run", "run")
-      && (!c.incidentOnly || r.managerId === (c.scheduleManager ?? boardManager(project, c) ?? c.defaultManager));
+      && (!c.incidentOnly || r.managerId === (c.scheduleManager ?? fallbackManager(c, boardManager(project, c)) ?? null));
   };
   async function dispatchRun(item: Effect, cfg: Config) {
     const run = store.run(item.project, item.subject);
@@ -236,7 +236,7 @@ export function createSweep(store: Store, transport: Transport) {
     for (const { projectId, config: cfg } of store.configuredProjects()) {
       if (!cfg.enabled) continue;
       for (const p of store.openProposals(projectId)) stage(p, cfg, at);
-      const manager = cfg.scheduleManager ?? boardManager(projectId, cfg) ?? cfg.defaultManager;
+      const manager = cfg.scheduleManager ?? fallbackManager(cfg, boardManager(projectId, cfg));
       if (cfg.scheduleEnabled && manager && cfg.scheduleSkill) {
         const day = occurrence(at, cfg);
         if (cfg.scheduleCoveredThrough !== null && day <= cfg.scheduleCoveredThrough) continue;

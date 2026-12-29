@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { UrlLink, useRpc } from "@get-bb/plugin-sdk/app";
-import { configSchema, type Config, type rpcContract } from "./contract";
+import { configSchema, fallbackManager, type Config, type rpcContract } from "./contract";
 import { reviewRunsPath } from "./paths";
 import { scheduleInput, ScheduleSkillPicker, ScheduleThreadPicker, useScheduleCatalog } from "./schedule-pickers";
 
@@ -31,7 +31,9 @@ export function ScheduleSettings({ projectId, managers, boardManagerId }: {
   const [error, setError] = useState<{ key?: ScheduleKey; message: string }>();
   const [notice, setNotice] = useState("");
   const [attempt, setAttempt] = useState(0);
-  const runner = config?.scheduleManager ?? boardManagerId ?? config?.defaultManager ?? null;
+  const runner = config ? (config.scheduleManager ?? fallbackManager(config, boardManagerId) ?? null) : null;
+  const fromBoard = Boolean(config && !config.scheduleManager && boardManagerId && runner === boardManagerId
+    && (config.boardProject || !config.defaultManager));
   const catalog = useScheduleCatalog(projectId, runner);
   const sessionName = catalog?.title ?? managers.find(candidate => candidate.id === runner)?.name ?? runner;
   const skills = catalog?.skills;
@@ -144,7 +146,7 @@ export function ScheduleSettings({ projectId, managers, boardManagerId }: {
         {config.scheduleManager || chooseSession
           ? <ScheduleThreadPicker projectId={projectId} label={config.scheduleManager ? sessionName ?? "Choose a session" : "Choose a session"}
               disabled={!!busy} onPick={id => void save("scheduleManager", id)} />
-          : <p className="text-xs text-muted-foreground">{sessionName ?? "No project manager configured."}{boardManagerId && runner === boardManagerId ? " · from Work Board" : ""}</p>}
+          : <p className="text-xs text-muted-foreground">{sessionName ?? "No project manager configured."}{fromBoard ? " · from Work Board" : ""}</p>}
         {chooseSession && !config.scheduleManager && <p className="text-xs text-muted-foreground">The project manager stays assigned until you choose a session.</p>}
         {fieldError("scheduleManager")}
       </div>

@@ -101,6 +101,9 @@ const timezone = z.string().max(80).refine(value => {
   catch { return false; }
 }, "Expected an IANA timezone");
 export const automationOn = (config: { enabled: boolean; incidentOnly: boolean }) => config.enabled && !config.incidentOnly;
+// Explicit boardProject prefers the Work Board manager; without a mapping, local defaultManager takes precedence and Work Board is the fallback.
+export const fallbackManager = (config: { boardProject: string | null; defaultManager: string | null }, boardManager?: string) =>
+  (config.boardProject ? boardManager ?? config.defaultManager : config.defaultManager ?? boardManager) ?? undefined;
 // Effect policy: a disabled project allows nothing; incident-only allows only metric/manual checks, deadline wakes and scheduled runs.
 export function effectAllowed(config: { enabled: boolean; incidentOnly: boolean }, kind: string, phase: string) {
   if (!config.enabled) return false;

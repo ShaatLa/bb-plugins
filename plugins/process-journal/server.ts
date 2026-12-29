@@ -1,6 +1,6 @@
 import { cliCommand, defineCli, experimental_PluginRpcRefusal, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { automationOn, isOpen, methods, rpcContract, type Config, type Input, type Proposal, type ReviewStage } from "./contract";
+import { automationOn, fallbackManager, isOpen, methods, rpcContract, type Config, type Input, type Proposal, type ReviewStage } from "./contract";
 import { SecretDetectedError } from "./secret-guard";
 import { boardDisplayMigration, boardManagerMigration, createStore, entryEditMigration, JournalError, requireCondition, versionOne } from "./store";
 import { registerRecoveryWait } from "./recovery-wait";
@@ -23,27 +23,27 @@ export default function plugin(bb: BbPluginApi) {
   const store = createStore(db);
   const boardApi = workBoardApi(bb);
   const board = createWorkBoard(store, boardApi, p => verifyApproval(p, "hypothesis"));
-  async function resolveBoardManager(projectId: string) {
-    const board = store.config(projectId).boardProject;
-    if (!board) return undefined;
+  // A linked tracker's manager also counts without a `boardProject` mapping; an explicit mapping must match it.
+  async function linkedBoardManager(projectId: string, board: string | null) {
     try {
       const answer = await boardApi.projectManager(projectId);
-      if (answer.status === "assigned" && answer.tracker.id === board && store.config(projectId).boardProject === board)
-        return { board, id: answer.manager.threadId };
+      if (answer.status === "assigned" && (!board || answer.tracker.id === board)) {
+        return { board: answer.tracker.id, id: answer.manager.threadId };
+      }
     } catch { /* Local settings are the fallback for this decision. */ }
     return undefined;
   }
-  const currentBoardManager = (projectId: string, value: Awaited<ReturnType<typeof resolveBoardManager>>) =>
-    value && store.config(projectId).boardProject === value.board ? value.id : undefined;
-
-  // A linked tracker's manager also counts without a `boardProject` mapping; an explicit mapping must match it.
+  async function resolveBoardManager(projectId: string) {
+    const board = store.config(projectId).boardProject;
+    const manager = await linkedBoardManager(projectId, board);
+    return manager && store.config(projectId).boardProject === board ? manager : undefined;
+  }
+  const currentBoardManager = (projectId: string, value: Awaited<ReturnType<typeof resolveBoardManager>>) => {
+    const board = store.config(projectId).boardProject;
+    return value && (!board || board === value.board) ? value.id : undefined;
+  };
   async function reviewFallbackManager(projectId: string) {
-    try {
-      const answer = await boardApi.projectManager(projectId);
-      const board = store.config(projectId).boardProject;
-      if (answer.status === "assigned" && (!board || answer.tracker.id === board)) return answer.manager.threadId;
-    } catch { /* The next sweep retries. */ }
-    return undefined;
+    return (await resolveBoardManager(projectId))?.id;
   }
 
   const publish = (projectId: string) => bb.realtime.publish(changed, { projectId });
@@ -147,7 +147,7 @@ export default function plugin(bb: BbPluginApi) {
       const count = (before.get() as { count: number }).count;
       const managers = new Map<string, { board: string; id: string }>();
       for (const { projectId, config } of store.configuredProjects()) {
-        if (!config.enabled || !config.boardProject) continue;
+        if (!config.enabled || (!config.boardProject && config.defaultManager !== null)) continue;
         try {
           const manager = await resolveBoardManager(projectId);
           if (manager) {
@@ -248,7 +248,8 @@ export default function plugin(bb: BbPluginApi) {
       }
       if (next.key === "managers") {
         const ids = z.array(z.string()).max(50).parse(next.value);
-        await Promise.all(ids.map(id => validManager(next.projectId, id)));
+        const existing = new Set(store.config(next.projectId).managers);
+        await Promise.all(ids.filter(id => !existing.has(id)).map(id => validManager(next.projectId, id)));
       }
       if ((next.key === "defaultManager" || next.key === "scheduleManager") && typeof next.value === "string") {
         await validManager(next.projectId, next.value);
@@ -259,7 +260,17 @@ export default function plugin(bb: BbPluginApi) {
         requireCondition(boardProject && (!boardProject.linkedBbProjectId || boardProject.linkedBbProjectId === next.projectId),
           "board_scope", "Choose a Work Board project mapped to this BB project or an unlinked board");
       }
-      const result = store.setConfig(next.projectId, next.key, next.value);
+      const current = store.config(next.projectId);
+      const willEnable = next.key === "enabled" ? next.value === true : current.enabled;
+      const willIncidentOnly = next.key === "incidentOnly" ? next.value === true : current.incidentOnly;
+      const willHaveDefault = next.key === "defaultManager" ? typeof next.value === "string" : current.defaultManager !== null;
+      const willSchedule = next.key === "scheduleEnabled" ? next.value === true : current.scheduleEnabled;
+      const willHaveScheduleManager = next.key === "scheduleManager" ? typeof next.value === "string" : current.scheduleManager !== null;
+      const targetBoard = next.key === "boardProject" ? (typeof next.value === "string" ? next.value : null) : current.boardProject;
+      const needsBoardManager = willEnable && !willIncidentOnly && !willHaveDefault
+        || willSchedule && !willHaveScheduleManager && !willHaveDefault;
+      const hasBoardManager = needsBoardManager ? Boolean(await linkedBoardManager(next.projectId, targetBoard)) : false;
+      const result = store.setConfig(next.projectId, next.key, next.value, hasBoardManager);
       publish(next.projectId);
       return result;
     },
@@ -267,7 +278,7 @@ export default function plugin(bb: BbPluginApi) {
       const board = await resolveBoardManager(i.projectId);
       store.requireCreator(i.projectId, actor, currentBoardManager(i.projectId, board));
       if (i.proposal) {
-        await validManager(i.projectId, i.proposal.managerId ?? currentBoardManager(i.projectId, board) ?? store.config(i.projectId).defaultManager);
+        await validManager(i.projectId, i.proposal.managerId ?? fallbackManager(store.config(i.projectId), currentBoardManager(i.projectId, board)));
         await commandConfigured(i.proposal.metric);
       }
       return store.addEntry(i, actor, currentBoardManager(i.projectId, board));
@@ -287,7 +298,7 @@ export default function plugin(bb: BbPluginApi) {
     "proposal.add": (i: Input<"proposal.add">, caller: Caller) => write(i, caller, async actor => {
       const board = await resolveBoardManager(i.projectId);
       store.requireCreator(i.projectId, actor, currentBoardManager(i.projectId, board));
-      await validManager(i.projectId, i.proposal.managerId ?? currentBoardManager(i.projectId, board) ?? store.config(i.projectId).defaultManager);
+      await validManager(i.projectId, i.proposal.managerId ?? fallbackManager(store.config(i.projectId), currentBoardManager(i.projectId, board)));
       await commandConfigured(i.proposal.metric);
       return store.insertProposal(i, actor, currentBoardManager(i.projectId, board));
     }),

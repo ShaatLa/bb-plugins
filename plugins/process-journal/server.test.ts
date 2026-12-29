@@ -570,3 +570,184 @@ it("sends a review reminder to the linked tracker's manager without a boardProje
     expect(sent).toEqual([{ threadId: boardManager, text: expect.stringContaining("Proposal reviewer needs attention") }]);
   } finally { await harness.dispose(); }
 });
+
+it("replaces an archived default manager without disabling the journal and rejects adding archived or external threads", async () => {
+  const projectId = "proj_example", old = "thr_old", next = "thr_new", archivedOther = "thr_archived_other", outsider = "thr_outside";
+  const archived = new Set([archivedOther]);
+  const { bb, harness } = createFakePluginHost({ pluginId: "process-journal", sdk: {
+    threads: {
+      get: async ({ threadId: id }) => makeThreadResponse({
+        id, projectId: id === outsider ? "proj_other" : projectId,
+        archivedAt: archived.has(id) ? Date.now() : null,
+      }),
+    },
+  } });
+  harness.sdk.stub("projects.get", async ({ projectId: id }) => ({ id, name: "Example" }) as never);
+  try {
+    plugin(bb);
+    const set = (key: string, value: unknown) => harness.callRpc("config.set", { projectId, key, value });
+    await expect(set("enabled", true)).rejects.toThrow(/default manager/);
+    await set("managers", [old]);
+    await set("defaultManager", old);
+    await set("enabled", true);
+    archived.add(old);
+
+    await expect(set("managers", [old, archivedOther])).rejects.toThrow(/active thread in this project/);
+    await expect(set("managers", [old, outsider])).rejects.toThrow(/active thread in this project/);
+    await expect(set("defaultManager", next)).rejects.toThrow(/must be in Managers/);
+    await expect(set("defaultManager", null)).rejects.toThrow(/default manager/);
+
+    await expect(set("managers", [old, next])).resolves.toEqual([old, next]);
+    await expect(set("defaultManager", next)).resolves.toBe(next);
+    await expect(set("managers", [next])).resolves.toEqual([next]);
+    await expect(set("managers", [next, old])).rejects.toThrow(/active thread in this project/);
+    expect(await harness.callRpc("config.get", { projectId })).toMatchObject({
+      enabled: true, incidentOnly: false, managers: [next], defaultManager: next,
+    });
+  } finally { await harness.dispose(); }
+});
+
+it("clears defaultManager and managers with an assigned Work Board manager and rejects manager-free unlinked boards", async () => {
+  const projectId = "proj_example", board = "board_example", unlinkedBoard = "board_unlinked";
+  const old = "thr_old", first = "thr_board", second = "thr_board_next";
+  const archived = new Set<string>();
+  let linkedProject: string | null = projectId;
+  let boardManager: string | null = first;
+  const { bb, harness } = createFakePluginHost({ pluginId: "process-journal", sdk: {
+    threads: {
+      get: async ({ threadId: id }) => makeThreadResponse({
+        id, projectId, title: id, archivedAt: archived.has(id) ? Date.now() : null,
+      }),
+    },
+  } });
+  harness.sdk.stub("projects.get", async ({ projectId: id }) => ({ id, name: "Example" }) as never);
+  harness.sdk.stub("projects.list", async () => [{ id: projectId, name: "Example" }] as never);
+  harness.sdk.stub("plugins.callRpc", async ({ method }) => {
+    if (method === "listProjects") {
+      return { projects: [
+        { id: board, linkedBbProjectId: linkedProject },
+        { id: unlinkedBoard, linkedBbProjectId: null },
+      ] };
+    }
+    if (method === "projectManager.v1") {
+      return linkedProject === projectId && boardManager
+        ? { status: "assigned", tracker: { id: board }, manager: { threadId: boardManager } }
+        : { status: "unavailable", reason: "manager_unverified", tracker: null };
+    }
+    throw new Error(`Unexpected RPC: ${method}`);
+  });
+  try {
+    plugin(bb);
+    const set = (key: string, value: unknown) => harness.callRpc("config.set", { projectId, key, value });
+    // Linked tracker with an assigned manager and no explicit boardProject mapping.
+    await set("managers", [old]);
+    await set("defaultManager", old);
+    await set("enabled", true);
+    archived.add(old);
+
+    await expect(set("defaultManager", null)).resolves.toBeNull();
+    await expect(set("managers", [])).resolves.toEqual([]);
+    await expect(set("boardProject", unlinkedBoard)).rejects.toThrow(/default manager/);
+
+    const proposal = { title: "Assign owner", hypothesis: "Assignment helps", rollbackCondition: "Wrong owner",
+      deadlineAt: Date.now() + 3600_000, metric: { definition: "Count" } };
+    const created = await harness.callRpc("entry.add", {
+      projectId, title: "Missed check", failure: "Skipped", gap: "No owner", proposal,
+    }) as { entry: Entry; proposal: Proposal };
+    expect(created.proposal.managerId).toBe(first);
+
+    const list = await harness.callRpc("projects", {}) as { boardManagerId?: string; managers: { id: string }[] }[];
+    expect(list[0]).toMatchObject({ boardManagerId: first, managers: [{ id: first }] });
+
+    await harness.runService("process-journal-startup").done;
+    boardManager = second;
+    await harness.runService("process-journal-startup").done;
+    expect(await harness.callRpc("proposal.detail", { projectId, proposalId: created.proposal.id })).toMatchObject({
+      proposal: { managerId: second },
+    });
+
+    // Matching boardProject mapping also works without local defaultManager or managers.
+    await expect(set("boardProject", board)).resolves.toBe(board);
+    expect((await harness.callRpc("proposal.add", { projectId, entryId: created.entry.id, proposal }) as Proposal).managerId).toBe(second);
+
+    // Without a Work Board manager, disabling and re-enabling full mode requires a default manager, even with an unlinked boardProject.
+    boardManager = null;
+    linkedProject = null;
+    await expect(harness.callRpc("proposal.add", { projectId, entryId: created.entry.id, proposal })).rejects.toThrow(/configured manager/);
+    await set("enabled", false);
+    await set("boardProject", unlinkedBoard);
+    await expect(set("enabled", true)).rejects.toThrow(/default manager/);
+  } finally { await harness.dispose(); }
+});
+
+it("preserves local proposal and schedule ownership without boardProject, then hands schedule to Work Board after clearing local defaults", async () => {
+  const projectId = "proj_example", board = "board_linked", local = "thr_local", rotated = "thr_board_next", reviewerId = "thr_reviewer";
+  let boardManager: string | null = local;
+  const sent: { threadId: string; text: string }[] = [];
+  vi.setSystemTime(new Date("2026-10-30T12:00:00Z"));
+  const { bb, harness } = createFakePluginHost({ pluginId: "process-journal", sdk: {
+    threads: {
+      get: async ({ threadId: id }) => makeThreadResponse({ id, projectId, title: id }),
+      send: async ({ threadId, input }) => { sent.push({ threadId, text: JSON.stringify(input) }); return {} as never; },
+    },
+  } });
+  harness.sdk.stub("projects.get", async ({ projectId: id }) => ({ id, name: "Example" }) as never);
+  harness.sdk.stub("plugins.callRpc", async ({ method }) => {
+    if (method === "projectManager.v1") return boardManager
+      ? { status: "assigned", tracker: { id: board }, manager: { threadId: boardManager } }
+      : { status: "unavailable", reason: "manager_unverified", tracker: null };
+    throw new Error(`Unexpected RPC: ${method}`);
+  });
+  try {
+    plugin(bb);
+    const set = (key: string, value: unknown) => harness.callRpc("config.set", { projectId, key, value });
+    await set("managers", [local]);
+    await set("defaultManager", local);
+    await set("enabled", true);
+    await set("scheduleSkill", "review");
+    await set("scheduleTime", "12:00");
+    await set("scheduleEnabled", true);
+
+    const created = await harness.callRpc("entry.add", {
+      projectId, title: "Local check", failure: "Skipped", gap: "No owner",
+      proposal: { title: "Keep local owner", hypothesis: "Local stays owner", rollbackCondition: "None",
+        deadlineAt: Date.now() + 10 * 86_400_000, metric: { definition: "Count" } },
+    }) as { proposal: Proposal };
+    expect(created.proposal.managerId).toBe(local);
+
+    await harness.runService("process-journal-startup").done;
+    const scheduled = () => sent.filter(item => item.text.includes("scheduled Process Journal review")).map(item => item.threadId);
+    expect(scheduled()).toEqual([local]);
+    const firstRuns = await harness.callRpc("run.list", { projectId }) as { items: { id: string }[] };
+    expect((await harness.runCli(["run-finish", "--input", JSON.stringify({ runId: firstRuns.items[0]!.id, status: "completed" })],
+      { projectId, threadId: local })).exitCode).toBe(0);
+
+    // Rotating the Work Board manager while local defaultManager is active must not reassign local proposals or hijack scheduled runs.
+    boardManager = rotated;
+    vi.setSystemTime(new Date("2026-10-31T12:00:00Z"));
+    await harness.runService("process-journal-startup").done;
+    expect(await harness.callRpc("proposal.detail", { projectId, proposalId: created.proposal.id })).toMatchObject({
+      proposal: { managerId: local },
+    });
+    const ref = { proposalId: created.proposal.id, revision: created.proposal.revision };
+    expect((await harness.runCli(["review-assign", "--input", JSON.stringify({ ...ref, reviewerId, generation: 0, reason: "Independent" })],
+      { projectId, threadId: local })).exitCode).toBe(0);
+    expect((await harness.runCli(["review-submit", "--input", JSON.stringify({ ...ref, generation: 1, baseVersion: 0, submission: { stage: "hypothesis" } })],
+      { projectId, threadId: local })).exitCode).toBe(0);
+    expect(scheduled()).toEqual([local, local]);
+    const secondRuns = await harness.callRpc("run.list", { projectId }) as { items: { id: string }[] };
+    const secondRun = secondRuns.items.find(run => run.id !== firstRuns.items[0]!.id)!;
+    expect((await harness.runCli(["run-finish", "--input", JSON.stringify({ runId: secondRun.id, status: "completed" })],
+      { projectId, threadId: local })).exitCode).toBe(0);
+
+    // Clearing defaultManager and managers with an active schedule succeeds only when a Work Board manager is assigned, and hands future runs to it.
+    boardManager = null;
+    await expect(set("defaultManager", null)).rejects.toThrow(/default manager|scheduled skill/);
+    boardManager = rotated;
+    await expect(set("defaultManager", null)).resolves.toBeNull();
+    await expect(set("managers", [])).resolves.toEqual([]);
+    vi.setSystemTime(new Date("2026-11-01T12:00:00Z"));
+    await harness.runService("process-journal-startup").done;
+    expect(scheduled()).toEqual([local, local, rotated]);
+  } finally { await harness.dispose(); vi.useRealTimers(); }
+});

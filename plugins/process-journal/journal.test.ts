@@ -1241,6 +1241,20 @@ it("enables incident-only mode without a manager but keeps the schedule validati
   store.setConfig(second, "defaultManager", null);
   expect(store.config(second)).toMatchObject({ enabled: true, incidentOnly: true, defaultManager: null });
   expect(store.config(projectId)).toMatchObject({ enabled: true, incidentOnly: false });
+
+  const linked = "proj_linked";
+  store.setConfig(linked, "managers", [manager]);
+  store.setConfig(linked, "defaultManager", manager);
+  store.setConfig(linked, "enabled", true);
+  expect(() => store.setConfig(linked, "defaultManager", null)).toThrow("default manager");
+  expect(store.setConfig(linked, "defaultManager", null, true)).toBeNull();
+  expect(store.setConfig(linked, "managers", [], true)).toEqual([]);
+  expect(() => store.setConfig(linked, "boardProject", null, false)).toThrow("default manager");
+  expect(store.addEntry(methods["entry.add"].input.parse({
+    projectId: linked, title: "Linked fallback", failure: "No local default", gap: "Uses board manager",
+    proposal: { title: "Use board manager", hypothesis: "Fallback assigns board manager",
+      deadlineAt: store.now() + minute, metric, rollbackCondition: "None" },
+  }), other, replacement).proposal!.managerId).toBe(replacement);
 });
 
 const incident = (store: ReturnType<typeof createStore>) => store.setConfig(projectId, "incidentOnly", true);
@@ -1604,6 +1618,20 @@ it("hands open obligations to the newly observed board manager and preserves oth
   store.setConfig(projectId, "boardProject", "board_example");
   store.observeBoardManager(projectId, "board_example", manager);
   expect(store.proposal(projectId, original.id).managerId).toBe(replacement);
+
+  // Without a boardProject mapping, observeBoardManager ignores rotations while defaultManager is set.
+  const unmapped = "proj_unmapped";
+  store.setConfig(unmapped, "managers", [manager]);
+  store.setConfig(unmapped, "defaultManager", manager);
+  store.setConfig(unmapped, "enabled", true);
+  const localProposal = store.addEntry(methods["entry.add"].input.parse({
+    projectId: unmapped, title: "Local proposal", failure: "Missed check", gap: "No owner",
+    proposal: { title: "Keep local", hypothesis: "Local manager stays owner",
+      deadlineAt: store.now() + 2 * minute, metric, rollbackCondition: "None" },
+  }), manager).proposal!;
+  store.observeBoardManager(unmapped, "board_linked", manager);
+  store.observeBoardManager(unmapped, "board_linked", replacement);
+  expect(store.proposal(unmapped, localProposal.id)).toMatchObject({ managerId: manager, obligation: localProposal.obligation });
 });
 
 it("uses the board manager for incident-only scheduling unless a session was chosen", async () => {

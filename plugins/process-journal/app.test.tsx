@@ -1037,9 +1037,46 @@ it("shows the Work Board runner and loads its skill catalog while retaining the 
   const screen = renderSlot(app.settingsSections[0], {}, { experimental_rpcContract: rpcContract, rpc: {
     projects: () => [{ ...project, boardManagerId: boardId, managers: [...project.managers, { id: boardId, name: "Board manager", reachable: true }] }],
     "config.get": request => methods["config.get"].input.parse(request).key === "boardDisplay" ? { revision: 0, columns: null }
-      : configSchema.parse({ enabled: true, defaultManager: managerId, managers: [managerId] }),
+      : configSchema.parse({ enabled: true, defaultManager: managerId, managers: [managerId], boardProject: "board_example" }),
   }, sdk: { threads: { get: async ({ threadId }) => makeThreadResponse({ id: threadId, projectId, title: "Board manager", environmentId: "env_board", providerId: "codex" }) }, projects: { commands } } });
   expect(await screen.findByText("Board manager · from Work Board")).toBeTruthy();
   await waitFor(() => expect(commands).toHaveBeenCalledWith({ projectId, environmentId: "env_board", provider: "codex" }));
   expect(screen.getByRole("switch", { name: "Use project's manager", checked: true })).toBeTruthy();
+});
+
+it("prefers the local default manager in Self-compound when boardProject is unset and falls back to Work Board when defaultManager is null", async () => {
+  const boardId = "thr_board";
+  const commands = vi.fn(async () => ({ commands: [] }));
+  let currentDefault: string | null = managerId;
+  const screen = renderSlot(app.settingsSections[0], {}, { experimental_rpcContract: rpcContract, rpc: {
+    projects: () => [{ ...project, boardManagerId: boardId, managers: [...project.managers, { id: boardId, name: "Board manager", reachable: true }] }],
+    "config.get": request => methods["config.get"].input.parse(request).key === "boardDisplay" ? { revision: 0, columns: null }
+      : configSchema.parse({ enabled: true, defaultManager: currentDefault, managers: currentDefault ? [currentDefault] : [], boardProject: null }),
+  }, sdk: {
+    threads: { get: async ({ threadId }) => makeThreadResponse({
+      id: threadId, projectId,
+      title: threadId === boardId ? "Board manager" : "Release manager",
+      environmentId: threadId === boardId ? "env_board" : "env_local",
+      providerId: "codex",
+    }) },
+    projects: { commands },
+  } });
+  expect(await screen.findByText("Release manager")).toBeTruthy();
+  expect(screen.queryByText(/from Work Board/)).toBeNull();
+  await waitFor(() => expect(commands).toHaveBeenCalledWith({ projectId, environmentId: "env_local", provider: "codex" }));
+  screen.unmount();
+
+  currentDefault = null;
+  const fallbackScreen = renderSlot(app.settingsSections[0], {}, { experimental_rpcContract: rpcContract, rpc: {
+    projects: () => [{ ...project, boardManagerId: boardId, managers: [{ id: boardId, name: "Board manager", reachable: true }] }],
+    "config.get": request => methods["config.get"].input.parse(request).key === "boardDisplay" ? { revision: 0, columns: null }
+      : configSchema.parse({ enabled: true, defaultManager: null, managers: [], boardProject: null }),
+  }, sdk: {
+    threads: { get: async ({ threadId }) => makeThreadResponse({
+      id: threadId, projectId, title: "Board manager", environmentId: "env_board", providerId: "codex",
+    }) },
+    projects: { commands },
+  } });
+  expect(await fallbackScreen.findByText("Board manager · from Work Board")).toBeTruthy();
+  await waitFor(() => expect(commands).toHaveBeenCalledWith({ projectId, environmentId: "env_board", provider: "codex" }));
 });

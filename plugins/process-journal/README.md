@@ -28,7 +28,7 @@ bb process-journal config get --project proj_example
 
 | Field | Purpose |
 | --- | --- |
-| `managers`, `defaultManager` | Local allowed manager threads and fallback assignment. The current Work Board manager is also eligible. |
+| `managers`, `defaultManager` | Local allowed manager threads and fallback assignment. Full mode needs `defaultManager` or an assigned Work Board manager. The current Work Board manager is also eligible. |
 | `timeZone`, `checkTime` | Project timezone and the local check time used for a date-only Work Board edit. |
 | `graceMinutes`, `appliedMinutes` | Time between escalations and the initial deadline after Work Board confirms a fix. |
 | `boardProject` | Optional Work Board project ID. Use a linked or unlinked board scoped to this project. Work Board 0.257.0 or newer supplies guarded writes and card PR links. |
@@ -37,7 +37,17 @@ bb process-journal config get --project proj_example
 | `incidentOnly` | Default `false`. When `true`, the project records incidents only: see Incident-only mode. |
 | `scheduleCoveredThrough` | Optional local `YYYY-MM-DD` of the last occurrence covered by an earlier workflow. The journal starts after this date. |
 
-Use **Settings → Plugins → Process Journal → Self-compound** to set the daily time and choose a skill from the run session's BB skill catalog. The time saves when you leave the field or press Enter, and a skill saves when selected or entered by exact name. **Use project’s manager** follows the current Work Board manager when the linked tracker supplies one, otherwise the local default manager. Turn it off and choose another active session in the project to override it. Enabling can queue the most recent eligible run immediately. **Review runs** opens the selected project's run history.
+To replace an archived `defaultManager` without disabling the journal, keep it in `managers` while adding the new active thread, move `defaultManager`, then drop the old thread:
+
+```sh
+bb process-journal config set managers '["thr_old","thr_example"]' --project proj_example
+bb process-journal config set defaultManager thr_example --project proj_example
+bb process-journal config set managers '["thr_example"]' --project proj_example
+```
+
+Adding an archived or cross-project thread to `managers` is still rejected; only entries already in `managers` are kept without re-checking activity. When the project has an assigned Work Board manager (from its linked tracker, or matching `boardProject` if set), you can clear `defaultManager` to `null` and `managers` to `[]` while enabled, and the journal continues using the Work Board manager.
+
+Use **Settings → Plugins → Process Journal → Self-compound** to set the daily time and choose a skill from the run session's BB skill catalog. The time saves when you leave the field or press Enter, and a skill saves when selected or entered by exact name. **Use project’s manager** follows the current Work Board manager when `boardProject` is set and the linked tracker supplies one, otherwise the local default manager, falling back to the linked Work Board manager when `defaultManager` is unset. Turn it off and choose another active session in the project to override it. Enabling can queue the most recent eligible run immediately. **Review runs** opens the selected project's run history.
 
 The schedule queues the configured manager once for the most recent eligible local date. An active run blocks later dispatches until it has an outcome. **Review runs** shows each automatic review’s status and outcome and flags unfinished runs once another occurrence is due. The manager submits results from the assigned thread with stable keys and finishes the run. Use the local CLI to close an abandoned run with a reason.
 
@@ -54,7 +64,7 @@ Set `incidentOnly` to `true` for an owner-led project. The setting keeps its nam
 - **Who writes.** Only an active thread listed in `managers` or the current Work Board manager creates entries and proposals (`entry-add`, including a nested `proposal`, and `proposal-add`). This includes the local CLI outside a thread and the UI: create records through a configured manager thread. A manager records an entry or a goal proposal only after discussing it with the owner; the journal records that as human policy and does not verify it. Threads outside `managers` are told to report a process failure to their manager and not to write to the journal. Enabling the journal needs no default manager, but creating records needs a configured manager.
 - **No mandatory review.** A proposal's own manager, while still eligible as a local or Work Board manager, moves it to Applied, Measuring, Kept or Reverted without hypothesis or result review rounds. Put the owner's approval reference in the required transition `reason`, for example `Owner approved goal EXA-1`; the timeline stores the actor and reason. The journal does not verify that reference. Revision, state, date and measurement rules still apply: a manual observation (`proposal-measure`) is required before Kept or a normal Reverted, and a pending entry translation still blocks Applied and Kept. Other callers and full mode keep the review requirements. Review requests stay optional: the board shows a review status only for a requested review that is still current.
 - **Automation that stays.** Due metric commands and manual check reminders, deadline reminders and scheduled review runs continue. Reminders go only to the proposal's current manager if it is eligible as a local or Work Board manager; while it is not listed, that work waits and is delivered after the manager returns or the mode is turned off; a scheduled run goes only to the current schedule manager. The scheduled prompt asks the manager to record an item only if it was already discussed with the owner.
-- **Automation that stops.** Review wake-ups and delivery, manager escalations, owner questions and notices, Work Board reconciliation and automatic proposal creation do not run, including work queued before the switch. Entries, proposals, review history and settings are kept. Turning `incidentOnly` off restores the full lifecycle and its review requirements, and any proposal already past its deadline is handled on the next sweep; turning `enabled` on in full mode again needs a default manager.
+- **Automation that stops.** Review wake-ups and delivery, manager escalations, owner questions and notices, Work Board reconciliation and automatic proposal creation do not run, including work queued before the switch. Entries, proposals, review history and settings are kept. Turning `incidentOnly` off restores the full lifecycle and its review requirements, and any proposal already past its deadline is handled on the next sweep; turning `enabled` on in full mode again needs a default manager or an assigned Work Board manager.
 
 Other projects are unaffected. The board lists proposals only, so read incidents with `entry-list`.
 
