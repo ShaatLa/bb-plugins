@@ -153,9 +153,9 @@ export function createClosureStore(db: Database) {
       const reason = link.link_origin === "parent" && link.role === null ? REASON.parentLink : null;
       insertRow(id, link.thread_id, { id: link.id, liveStatus: link.live_status, origin: link.link_origin, created: link.created_for_task === 1 }, reason ? "kept" : "candidate", reason);
     }
-    // In autonomous mode the card's own Oracle ends here; in test mode it stays bound.
+    // Every card's own Oracle ends here in any mode; permanent sessions are never in `oracle_sessions`.
     const oracles = db.prepare<[string], { thread_id: string }>(
-      "SELECT o.thread_id FROM oracle_sessions o JOIN oracle_settings s ON s.tracker_id = o.tracker_id WHERE o.task_id = ? AND CASE o.audience WHEN 'ui' THEN s.ui_mode ELSE s.mode END = 'autonomous'",
+      "SELECT thread_id FROM oracle_sessions WHERE task_id = ?",
     ).all(taskId);
     for (const oracle of oracles) {
       addOracle(id, oracle.thread_id);

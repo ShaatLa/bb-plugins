@@ -367,6 +367,44 @@ describe("one UI Oracle session per card", () => {
     await f.close(f.card);
     await vi.waitFor(() => expect([...f.world.archived].sort()).toEqual(["thr_card_oracle_1", "thr_card_oracle_2"]));
   });
+
+  it.each(["done", "canceled"] as const)("archives the UI Oracle on %s in test mode (busy after idle) and starts a new one after reopening, while keeping open cards and permanent sessions", async (status) => {
+    const f = await setup({ ui: "test", perCard: true });
+    const other = f.newCard("Open card");
+    await f.delivered((await f.ask({ prompt: "Which store?" })).id);
+    const uiCheck = await f.check({ ui: true, mockup: f.attach() });
+    await vi.waitFor(() => expect(f.starts).toHaveLength(2));
+    await f.structured.handlers.createQuestion({ taskId: other.id, kind: "check", askedByThread: ASKER, prompt: "Open mockup?", mode: "single", options: ["Approve", "Reject"], ui: true, mockup: f.attach("open.html", other.id) } as never);
+    await vi.waitFor(() => expect(f.starts).toHaveLength(3));
+    expect(uiCheck.id).toBeDefined();
+
+    f.world.threads.set("thr_card_oracle_2", { projectId: ORACLE_PROJECT, status: "active", runtime: { displayStatus: "active" } });
+    await f.close(f.card, undefined, status);
+    await vi.waitFor(() => expect(f.world.archived).toEqual(["thr_card_oracle_1"]));
+    expect(f.world.archived).not.toContain("thr_card_oracle_2");
+    expect(f.world.archived).not.toContain("thr_card_oracle_3");
+
+    f.store.tasks.updateTask(f.card.id, { status: "in_progress" });
+    await f.check({ ui: true, mockup: f.attach("reopened.html") });
+    await vi.waitFor(() => expect(f.starts).toHaveLength(4));
+    expect(f.starts[3]!.title).toBe("UI Oracle · EXA-1");
+
+    await f.emit("thread.active", "thr_card_oracle_2");
+    f.world.threads.set("thr_card_oracle_2", { projectId: ORACLE_PROJECT, status: "idle" });
+    await f.emit("thread.idle", "thr_card_oracle_2");
+    await vi.waitFor(() => expect([...f.world.archived].sort()).toEqual(["thr_card_oracle_1", "thr_card_oracle_2"]));
+    expect(f.db.prepare<[], { thread_id: string }>("SELECT thread_id FROM oracle_sessions ORDER BY thread_id").all().map((row) => row.thread_id)).toEqual(["thr_card_oracle_3", "thr_card_oracle_4"]);
+
+    writeOracleCardSetting(f.bb, f.project.id, "sessionType", "permanent", undefined, "ui");
+    const permanent = f.newCard("Permanent");
+    const permCheck = await f.structured.handlers.createQuestion({ taskId: permanent.id, kind: "check", askedByThread: ASKER, prompt: "Permanent mockup?", mode: "single", options: ["Approve", "Reject"], ui: true, mockup: f.attach("perm.html", permanent.id) } as never);
+    await vi.waitFor(() => expect(f.recipients(permCheck.question.id)).toEqual([UI]));
+    await f.close(other);
+    await f.close(permanent);
+    await vi.waitFor(() => expect(f.world.archived).toContain("thr_card_oracle_3"));
+    expect(f.world.archived).not.toContain(UI);
+    expect(f.world.archived).not.toContain(ORACLE);
+  });
 });
 
 describe("the question a card's UI Oracle is started for", () => {

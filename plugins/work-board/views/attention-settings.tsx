@@ -162,7 +162,7 @@ const ORACLE_MODE_HINTS = {
       autonomous: "The Oracle answers decision questions on the card. Checks, permissions and approvals stay with you.",
     },
     card: {
-      test: "You answer on the card. The Oracle replies in its own chat, which remains available after the card closes.",
+      test: "You answer on the card. The Oracle replies in its own chat, which is archived when the card moves to Done or Canceled.",
       autonomous: "The Oracle answers decision questions on the card. Its chat is archived when the card moves to Done or Canceled.",
     },
   },
@@ -172,7 +172,7 @@ const ORACLE_MODE_HINTS = {
       autonomous: "The UI Oracle answers mockup checks and interface decisions on the card. Acceptance of the installed product, permissions and approvals stay with you.",
     },
     card: {
-      test: "You answer on the card. The UI Oracle replies in its own chat, which remains available after the card closes.",
+      test: "You answer on the card. The UI Oracle replies in its own chat, which is archived when the card moves to Done or Canceled.",
       autonomous: "The UI Oracle answers mockup checks and interface decisions on the card. Its chat is archived when the card moves to Done or Canceled.",
     },
   },

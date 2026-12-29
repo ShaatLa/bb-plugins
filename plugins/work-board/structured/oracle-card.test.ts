@@ -311,7 +311,7 @@ describe("the per-card Oracle's listing, cost and time", () => {
 });
 
 describe("the per-card Oracle's modes and archive", () => {
-  it("only copies in test mode: the tool refuses, and closing the card archives nothing", async () => {
+  it.each(["done", "canceled"] as const)("only copies in test mode: the tool refuses, closing as %s archives the session, and reopening starts a new one", async (status) => {
     const f = await setup({ mode: "test" });
     const card = f.card();
     const question = await f.ask(card);
@@ -320,9 +320,41 @@ describe("the per-card Oracle's modes and archive", () => {
     expect(f.route(question.id)).toBeUndefined();
     expect(await f.answer("thr_oracle_1", card, question)).toMatchObject({ isError: true });
     expect(f.answeredBy(card, question.id)).toBeNull();
-    await f.close(card);
-    expect(f.world.archived).not.toContain("thr_oracle_1");
-    expect(f.sessions()).toEqual(["thr_oracle_1"]);
+    await f.close(card, undefined, status);
+    await f.archived("thr_oracle_1");
+    expect(f.sessions()).toEqual([]);
+    expect(f.comments(card).join("\n")).toContain("Thread archived (automatic): @thread:thr_oracle_1");
+
+    f.store.tasks.updateTask(card.id, { status: "in_progress" });
+    const reopened = await f.ask(card, "After reopening?");
+    await f.briefed(2, reopened.id);
+    expect(f.starts).toHaveLength(2);
+    expect(f.sessions()).toEqual(["thr_oracle_2"]);
+  });
+
+  it("does not start a session on an already-closed card in test mode, and keeps open cards' and permanent sessions", async () => {
+    const f = await setup({ mode: "test" });
+    const closed = f.card("Closed");
+    const open = f.card("Open");
+    await f.briefed(1, (await f.ask(closed, "First?")).id);
+    await f.briefed(2, (await f.ask(open, "Open?")).id);
+    await f.close(closed);
+    await f.archived("thr_oracle_1");
+    expect(f.world.archived).toEqual(["thr_oracle_1"]);
+    expect(f.sessions()).toEqual(["thr_oracle_2"]);
+
+    await f.ask(closed, "While closed?");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(f.starts).toHaveLength(2);
+    expect(f.sessions()).toEqual(["thr_oracle_2"]);
+
+    writeOracleCardSetting(f.bb, f.project.id, "sessionType", "permanent");
+    f.world.threads.set("thr_permanent", { projectId: "proj_example", status: "idle" });
+    await writeOracleBinding(f.bb, f.project.id, { threadId: "thr_permanent" });
+    await f.ask(open, "Permanent?");
+    await f.close(open);
+    await f.archived("thr_oracle_2");
+    expect(f.world.archived).not.toContain("thr_permanent");
   });
 
   it.each(["done", "canceled"])("answers on the card and archives an idle session when the card becomes %s", async (status) => {
@@ -339,17 +371,17 @@ describe("the per-card Oracle's modes and archive", () => {
     expect(f.comments(card).join("\n")).toContain("Thread archived (automatic): @thread:thr_oracle_1");
   });
 
-  it("archives a busy session at its idle, also after the card was reopened and got a new one", async () => {
-    const f = await setup();
+  it.each(["autonomous", "test"] as const)("archives a busy session at its idle in %s mode, also after the card was reopened and got a new one", async (mode) => {
+    const f = await setup({ mode });
     const card = f.card();
-    await f.delivered((await f.ask(card)).id);
+    await f.briefed(1, (await f.ask(card)).id);
     f.world.threads.set("thr_oracle_1", { projectId: ORACLE_PROJECT, status: "active", runtime: { displayStatus: "active" } });
     const { id } = await f.close(card);
     expect(f.row(id, "thr_oracle_1")).toMatchObject({ action: "on_idle" });
     expect(f.world.archived).toEqual([]);
 
     f.store.tasks.updateTask(card.id, { status: "in_progress" });
-    await f.delivered((await f.ask(card, "After reopening?")).id);
+    await f.briefed(2, (await f.ask(card, "After reopening?")).id);
     expect(f.starts).toHaveLength(2);
     expect(f.sessions()).toEqual(["thr_oracle_2"]);
 
@@ -360,8 +392,8 @@ describe("the per-card Oracle's modes and archive", () => {
     expect(f.world.archived).toEqual(["thr_oracle_1"]);
   });
 
-  it("archives a session whose start ended after the close, once its waiting turn is over", async () => {
-    const f = await setup();
+  it.each(["autonomous", "test"] as const)("archives a session whose start ended after the close in %s mode, once its waiting turn is over", async (mode) => {
+    const f = await setup({ mode });
     const held = gate();
     f.start.hold = held.promise;
     f.start.status = "active";
@@ -371,7 +403,7 @@ describe("the per-card Oracle's modes and archive", () => {
     held.open();
     await vi.waitFor(() => expect(f.row(f.store.tasks.closures.currentId(card.id)!, "thr_oracle_1")).toMatchObject({ action: "on_idle" }));
     expect(f.sent("thr_oracle_1")).toEqual([]);
-    expect(f.route(question.id)).toMatchObject({ state: "released" });
+    if (mode === "autonomous") expect(f.route(question.id)).toMatchObject({ state: "released" });
     await f.emit("thread.active", "thr_oracle_1");
     f.world.threads.set("thr_oracle_1", { projectId: ORACLE_PROJECT, status: "idle" });
     await f.emit("thread.idle", "thr_oracle_1");
@@ -398,8 +430,8 @@ describe("the per-card Oracle's modes and archive", () => {
     expect(f.world.archived).toEqual([]);
   });
 
-  it("gives a reopened card its own session even while the first start is still running", async () => {
-    const f = await setup();
+  it.each(["autonomous", "test"] as const)("gives a reopened card its own session in %s mode even while the first start is still running", async (mode) => {
+    const f = await setup({ mode });
     const held = gate();
     f.start.hold = held.promise;
     const card = f.card();
@@ -408,13 +440,13 @@ describe("the per-card Oracle's modes and archive", () => {
     f.store.tasks.updateTask(card.id, { status: "in_progress" });
     f.start.hold = null;
     const second = await f.ask(card, "After reopening?");
-    await f.delivered(second.id);
+    await f.briefed(2, second.id);
     expect(f.starts).toHaveLength(2);
     expect(f.sessions()).toEqual(["thr_oracle_2"]);
     held.open();
     await f.archived("thr_oracle_1");
     expect(f.sent("thr_oracle_1")).toEqual([]);
-    expect(f.route(first.id)).toMatchObject({ state: "released" });
+    if (mode === "autonomous") expect(f.route(first.id)).toMatchObject({ state: "released" });
     expect(f.starts[1]!.brief).toContain("After reopening?");
     expect(f.sessions()).toEqual(["thr_oracle_2"]);
   });

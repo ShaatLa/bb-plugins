@@ -94,6 +94,8 @@ export function captureOracle(db: Database, question: TaskQuestion): OracleSnaps
       .run(question.id, card.id, card.trackerId, binding.bb_project_id, binding.thread_id, generation, question.revision, nowIso(), audience);
     return { ...snapshot, text: textOf(db, audience, card, question, "autonomous"), route: { questionId: question.id, revision: question.revision, generation } };
   }
+  // A per-card session is never started or bound on an already-closed or archived card in test mode either.
+  if (binding.session_type === "card" && (card.archived === 1 || Boolean(card.closed))) return;
   return { ...snapshot, text: textOf(db, audience, card, question, "test") };
   } catch { console.warn(`oracle_capture_failed question=${question.id}`); return undefined; }
 }
@@ -285,9 +287,9 @@ async function dispatchCard(bb: BbPluginApi, snapshot: OracleSnapshot): Promise<
     let threadId: string | undefined = binding.thread_id;
     if (!threadId) {
       const db = bb.storage.database();
-      // The open period the start belongs to: a card closed and opened again gets a session of its own. A test binding outlives a close.
+      // The open period the start belongs to: a card closed and opened again gets a session of its own, in either mode.
       const closed = db.prepare<[string], { id: string }>("SELECT id FROM task_closures WHERE task_id=? ORDER BY rowid DESC LIMIT 1").get(taskId)?.id ?? "";
-      const key = [taskId, trackerId, binding.audience, binding.generation, binding.mode === "autonomous" ? closed : ""].join("\u0000");
+      const key = [taskId, trackerId, binding.audience, binding.generation, closed].join("\u0000");
       let running = starts.get(bb);
       if (!running) starts.set(bb, running = new Map());
       const start = running.get(key);
@@ -357,12 +359,10 @@ async function startSession(bb: BbPluginApi, first: OracleSnapshot, closedBefore
 
   const accepted = db().transaction((): { closureId: string } | "discarded" | "bound" => {
     insertOracleHistory(db(), threadId, taskId, startedAt, binding.audience);
-    if (binding.mode === "autonomous") {
-      // Closed since the start began, even if open again: the session belongs to the period that close ended.
-      const ended = db().prepare<[string, string], { id: string }>(
-        "SELECT id FROM task_closures WHERE task_id=? AND rowid > COALESCE((SELECT rowid FROM task_closures WHERE id=?), 0) ORDER BY rowid LIMIT 1").get(taskId, closedBefore);
-      if (ended) return { closureId: ended.id };
-    }
+    // Closed since the start began, even if open again: the session belongs to the period that close ended.
+    const ended = db().prepare<[string, string], { id: string }>(
+      "SELECT id FROM task_closures WHERE task_id=? AND rowid > COALESCE((SELECT rowid FROM task_closures WHERE id=?), 0) ORDER BY rowid LIMIT 1").get(taskId, closedBefore);
+    if (ended) return { closureId: ended.id };
     const current = db().prepare<[string, string], Binding & { tracker_id: string }>(`SELECT * FROM ${ORACLE_BINDINGS} WHERE task_id=? AND audience=?`).get(taskId, binding.audience);
     if (!current || current.tracker_id !== trackerId || current.generation !== binding.generation) return "discarded";
     db().prepare("INSERT INTO oracle_sessions (thread_id, task_id, tracker_id, bb_project_id, audience) VALUES (?, ?, ?, ?, ?)").run(threadId, taskId, trackerId, binding.bb_project_id, binding.audience);
