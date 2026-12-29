@@ -41,11 +41,17 @@ it("stores active state and expires it on the next scheduler pass", async () => 
   await f.harness.runSchedule("manager-rotation");
   expect(await settings()).toMatchObject({ manager: "thr_old", rotation: { state: "failed", reason: expect.stringMatching(/timed out/), successor: null } });
 });
-it("keeps the owner's manual choice and closes the active rotation", async () => {
+it("keeps the owner's manual choice and hides the warning when no successor is left open", async () => {
   const f = fixture();
   f.row(new Date(Date.now() + 60_000).toISOString());
+  const send = vi.fn(async (_input: unknown) => ({}));
+  f.harness.sdk.stub("threads.send", send as never);
+  f.harness.sdk.stub("threads.list", async () => []);
   await f.harness.callRpc("updateAttentionManager", { projectId: f.tracker.id, manager: "thr_pick" });
-  expect(await f.harness.callRpc("getAttentionSettings", { projectId: f.tracker.id })).toMatchObject({ manager: "thr_pick", rotation: { state: "failed", reason: expect.stringMatching(/manually/) } });
+  expect(f.db.prepare("SELECT state, reason FROM manager_rotations WHERE id=?").get("rotation_example")).toEqual({ state: "failed", reason: "The manager was changed manually." });
+  expect(await f.harness.callRpc("getAttentionSettings", { projectId: f.tracker.id })).toMatchObject({ manager: "thr_pick", rotation: null });
+  await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+  expect(JSON.stringify(send.mock.calls[0])).toContain("The manager was changed manually.");
 });
 
 it.each(["rejected", "no successor", "successor error", "successor archived", "successor ended"] as const)("closes a rotation after delivery evidence: %s", async scenario => {
@@ -179,7 +185,7 @@ it("does not leave the manually selected successor named as open", async () => {
   expect(text).toContain("thr_new");
   expect(text).not.toContain("Successor left open");
   expect(text).not.toMatch(/archive/i);
-  expect(await f.harness.callRpc("getAttentionSettings", { projectId: f.tracker.id })).toMatchObject({ manager: "thr_new", rotation: { state: "failed" } });
+  expect(await f.harness.callRpc("getAttentionSettings", { projectId: f.tracker.id })).toMatchObject({ manager: "thr_new", rotation: null });
 });
 
 it.each(["card", "script", "instruction"] as const)("sends the %s policy's concrete launch instruction", async method => {
@@ -260,4 +266,43 @@ it("does not report an archived stored successor as left open", async () => {
   expect(text).not.toContain("Successor left open");
   expect(text).not.toContain("timed out..");
   expect(await f.harness.callRpc("getAttentionSettings", { projectId: f.tracker.id })).toMatchObject({ rotation: { state: "failed", successor: null } });
+});
+
+it("keeps the warning after a manual change when an open successor session remains", async () => {
+  const f = fixture();
+  f.row(new Date(Date.now() + 60_000).toISOString());
+  f.harness.sdk.stub("threads.list", async ({ archived }: { archived?: boolean }) => archived ? [] : [
+    makeThreadResponse({ id: "thr_open", parentThreadId: "thr_old", projectId: "proj_example", status: "idle", createdAt: Date.now() }),
+  ] as never);
+  const send = vi.fn(async (_input: unknown) => ({}));
+  f.harness.sdk.stub("threads.send", send as never);
+  await f.harness.callRpc("updateAttentionManager", { projectId: f.tracker.id, manager: "thr_pick" });
+  await vi.waitFor(async () => expect(await f.harness.callRpc("getAttentionSettings", { projectId: f.tracker.id })).toMatchObject({
+    manager: "thr_pick",
+    rotation: { state: "failed", reason: "The manager was changed manually.", successor: "thr_open" },
+  }));
+  await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+  expect(JSON.stringify(send.mock.calls[0])).toContain("Successor left open: thr_open");
+});
+
+it("dismisses a failed warning across restarts and shows a newer failed rotation again", async () => {
+  const f = fixture();
+  f.row(new Date(Date.now() - 1).toISOString());
+  await f.harness.runSchedule("manager-rotation");
+  expect(await f.harness.callRpc("getAttentionSettings", { projectId: f.tracker.id })).toMatchObject({ rotation: { state: "failed" } });
+
+  await expect(f.harness.callRpc("dismissRotationFailure", { projectId: f.tracker.id }, { experimental_caller: { kind: "plugin", pluginId: "example" } })).rejects.toThrow(/owner app/);
+  await expect(f.harness.callRpc("dismissRotationFailure", { projectId: f.tracker.id })).resolves.toEqual({ ok: true });
+  expect(await f.harness.callRpc("getAttentionSettings", { projectId: f.tracker.id })).toMatchObject({ rotation: null });
+
+  const restarted = createFakePluginHost({ pluginId: "work-board" });
+  const bb = { ...restarted.bb, storage: { ...restarted.bb.storage, database: () => f.db } };
+  registerTasksApi(bb, createStore(bb));
+  registerAttention(bb);
+  disposers.push(() => restarted.harness.dispose());
+  expect(await restarted.harness.callRpc("getAttentionSettings", { projectId: f.tracker.id })).toMatchObject({ rotation: null });
+
+  f.db.prepare("INSERT INTO manager_rotations(id, tracker_id, manager, state, started_at, expires_at) VALUES (?, ?, ?, 'active', ?, ?)").run("rotation_second", f.tracker.id, "thr_old", new Date(Date.now() - 2000).toISOString(), new Date(Date.now() - 1).toISOString());
+  await f.harness.runSchedule("manager-rotation");
+  expect(await restarted.harness.callRpc("getAttentionSettings", { projectId: f.tracker.id })).toMatchObject({ rotation: { state: "failed", reason: expect.stringMatching(/timed out/) } });
 });

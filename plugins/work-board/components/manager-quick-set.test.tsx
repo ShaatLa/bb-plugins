@@ -43,7 +43,7 @@ async function setup(options: { manager?: string; activeRotation?: boolean; fail
   });
   const stored = async () => ({ manager: ((await harness.callRpc("getAttentionSettings", { projectId: project.id })) as { manager: string | null }).manager });
   const writes = () => slot.rpcCalls.filter((call) => call.method === "updateAttentionManager");
-  return { slot, project, stored, writes, dispose: async () => { cleanup(); await harness.dispose(); } };
+  return { slot, project, harness, stored, writes, dispose: async () => { cleanup(); await harness.dispose(); } };
 }
 const rowNames = (dialog: HTMLElement) => within(dialog).getAllByRole("button").map((button) => button.textContent).filter((text) => /coordinator|No manager/.test(text ?? ""));
 
@@ -166,16 +166,47 @@ it("shows a persisted rotation as disabled and spinning on mount", async () => {
 });
 
 
-it("shows the failure details and leaves rotation available", async () => {
+it("shows the failure details, matches square/full hover sizing, and dismisses across reloads", async () => {
   const t = await setup({ manager: "thr_example", failedRotation: true });
   try {
-    const button = await t.slot.findByRole("button", { name: "Rotate manager" });
-    expect(button).toHaveProperty("disabled", false);
-    fireEvent.click(await t.slot.findByRole("button", { name: "Rotation failed" }));
+    const rotate = await t.slot.findByRole("button", { name: "Rotate manager" });
+    expect(rotate).toHaveProperty("disabled", false);
+    const failed = await t.slot.findByRole("button", { name: "Rotation failed" });
+    expect(failed.className).toContain("size-7");
+    expect(failed.className).toContain("p-0");
+    expect(failed.className).toContain("@[1280px]:w-auto");
+    expect(failed.className).toContain("@[1280px]:px-2");
+    expect(failed.className).not.toContain("px-0");
+
+    fireEvent.click(failed);
     expect(await t.slot.findByText("Example failure")).toBeTruthy();
     expect(await t.slot.findByText("Second coordinator")).toBeTruthy();
     expect(await t.slot.findByText(/stays the manager/)).toBeTruthy();
     expect(await t.slot.findByText(/Still open:/)).toBeTruthy();
+
+    fireEvent.click(await t.slot.findByRole("button", { name: "Dismiss" }));
+    await waitFor(() => expect(t.slot.queryByRole("button", { name: "Rotation failed" })).toBeNull());
+    expect(t.slot.rpcCalls.filter((call) => call.method === "dismissRotationFailure")).toEqual([{ method: "dismissRotationFailure", input: { projectId: t.project.id } }]);
+    expect(await t.harness.callRpc("getAttentionSettings", { projectId: t.project.id })).toMatchObject({ rotation: null });
+  } finally { await t.dispose(); }
+});
+
+it("keeps the failure popover open and shows an error if dismiss fails", async () => {
+  const t = await setup({ manager: "thr_example", failedRotation: true });
+  try {
+    const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [
+      method,
+      method === "dismissRotationFailure" ? async () => { throw new Error("Server offline"); } : (input: unknown) => t.harness.callRpc(method, input),
+    ]));
+    cleanup();
+    const retrySlot = renderSlot(app.navPanels[0]!, { subPath: t.project.id }, {
+      rpc,
+      sdk: { threads: { list: async () => [] } },
+    });
+    fireEvent.click(await retrySlot.findByRole("button", { name: "Rotation failed" }));
+    fireEvent.click(await retrySlot.findByRole("button", { name: "Dismiss" }));
+    expect((await retrySlot.findByRole("alert")).textContent).toContain("Server offline");
+    expect(retrySlot.queryByRole("button", { name: "Rotation failed" })).toBeTruthy();
   } finally { await t.dispose(); }
 });
 

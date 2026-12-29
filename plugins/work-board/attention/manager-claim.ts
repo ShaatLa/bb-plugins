@@ -4,7 +4,7 @@ import { z } from "zod";
 import { publishProjectsChanged } from "../api";
 import { isSideChatShapedThread } from "../shared/side-chat";
 import { attentionService } from "./service";
-import { activeRotation, notifyFailure } from "./manager-rotation";
+import { activeRotation, MANUAL_CHANGE_REASON, notifyFailure } from "./manager-rotation";
 import { successorInstruction } from "./manager-rotation-text";
 import { reportRoute } from "../config/report-notifications";
 import { resolveRoles } from "../shared/status-roles";
@@ -47,7 +47,7 @@ function writeManager(db: Database, trackerId: string, manager: string | null, b
   db.prepare(`INSERT INTO attention_manager(tracker_id, manager, changed_at, previous, revision) VALUES (?, ?, ?, ?, ?)
     ON CONFLICT(tracker_id) DO UPDATE SET manager=excluded.manager, changed_at=excluded.changed_at, previous=excluded.previous, revision=excluded.revision`)
     .run(trackerId, manager, at, before?.manager ?? null, revision);
-  if (!rotation && manager !== before?.manager) db.prepare("UPDATE manager_rotations SET state='failed', reason='The manager was changed manually.', successor=CASE WHEN successor IS ? THEN NULL ELSE successor END, ended_at=?, ended_revision=? WHERE tracker_id=? AND state='active'").run(manager, at, revision, trackerId);
+  if (!rotation && manager !== before?.manager) db.prepare("UPDATE manager_rotations SET state='failed', reason=?, successor=CASE WHEN successor IS ? THEN NULL ELSE successor END, ended_at=?, ended_revision=? WHERE tracker_id=? AND state='active'").run(MANUAL_CHANGE_REASON, manager, at, revision, trackerId);
   // The history delivery reports read: the same manager chosen again keeps its interval.
   if (manager !== before?.manager) {
     db.prepare("UPDATE manager_history SET ended_at=? WHERE tracker_id=? AND ended_at IS NULL").run(at, trackerId);

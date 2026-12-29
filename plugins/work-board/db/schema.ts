@@ -458,6 +458,8 @@ export const MIGRATIONS: readonly Migration[] = [
       SELECT task_id, author_name, created_at, row_number() OVER (PARTITION BY task_id ORDER BY created_at, rowid) AS position
       FROM comments WHERE kind = 'system' AND author_name LIKE 'plugin:%' AND body LIKE 'Definition of done created by plugin:%'
     ) WHERE position = 1;`,
+  // A dismissed rotation failure stays hidden across windows and reloads until a newer rotation fails.
+  "ALTER TABLE manager_rotations ADD COLUMN dismissed_at TEXT;",
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

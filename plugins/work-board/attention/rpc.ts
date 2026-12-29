@@ -6,7 +6,7 @@ import { managerProblemText, type ManagerLookup } from "../shared/attention";
 import type { tasksRpcContract } from "../shared/contract";
 import { leadIdleService } from "./lead-idle";
 import { assignManager, currentManagerClaim, readManagerRow, registerManagerClaim, revertManagerClaim } from "./manager-claim";
-import { registerManagerRotation, rotationStatus, startRotation } from "./manager-rotation";
+import { dismissRotationFailure, registerManagerRotation, rotationStatus, startRotation } from "./manager-rotation";
 import { attentionService } from "./service";
 import { readOracleSettings, uiOracleEnabled, writeOracleBinding, writeOracleCardSetting, writeOracleMode, writeUiOracleEnabled } from "./oracle-settings";
 import { readModelTiers } from "../schedule/policy";
@@ -20,7 +20,7 @@ export function registerAttention(bb: BbPluginApi): void {
 }
 
 /** The owner's settings calls, served on the app's tasks contract. */
-export function attentionUiHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<PluginRpcHandlers<typeof tasksRpcContract>, "getOracleSettings" | "updateOracleBinding" | "updateOracleMode" | "updateOracleCardSetting" | "updateUiOracleEnabled" | "listOracleTiers" | "getAttentionSettings" | "updateAttentionManager" | "rotateManager" | "revertAttentionManagerClaim"> {
+export function attentionUiHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<PluginRpcHandlers<typeof tasksRpcContract>, "getOracleSettings" | "updateOracleBinding" | "updateOracleMode" | "updateOracleCardSetting" | "updateUiOracleEnabled" | "listOracleTiers" | "getAttentionSettings" | "updateAttentionManager" | "rotateManager" | "dismissRotationFailure" | "revertAttentionManagerClaim"> {
   const db = bb.storage.database();
   const service = attentionService(bb);
   const requireTracker = (projectId: string) => {
@@ -93,6 +93,11 @@ export function attentionUiHandlers(bb: BbPluginApi, store: TasksApiStore): Pick
       if (context?.experimental_caller.kind === "plugin") throw new Error("Only the owner app can rotate the manager");
       requireTracker(projectId);
       return startRotation(bb, projectId);
+    },
+    dismissRotationFailure({ projectId }, context?: ExperimentalPluginRpcHandlerContext) {
+      if (context?.experimental_caller.kind === "plugin") throw new Error("Only the owner app can dismiss a rotation warning");
+      requireTracker(projectId);
+      return dismissRotationFailure(bb, projectId);
     },
     revertAttentionManagerClaim({ projectId, claimId }, context?: ExperimentalPluginRpcHandlerContext) {
       if (context?.experimental_caller.kind === "plugin") throw new Error("Only the owner app can revert a manager claim");

@@ -85,6 +85,10 @@ export const attentionUiMethods = {
     input: z.object({ projectId: trackerProjectId }).strict(),
     output: z.object({ ok: z.literal(true) }).strict(),
   },
+  dismissRotationFailure: {
+    input: z.object({ projectId: trackerProjectId }).strict(),
+    output: z.object({ ok: z.literal(true) }).strict(),
+  },
   revertAttentionManagerClaim: {
     input: z.object({ projectId: trackerProjectId, claimId: z.string().uuid() }).strict(),
     output: z.object({ manager: z.string().nullable() }).strict(),

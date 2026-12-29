@@ -26,6 +26,8 @@ export function ManagerQuickSet({ projectId }: { projectId: string }) {
   const [confirming, setConfirming] = useState<{ id: string; title: string } | null>(null);
   const [rotating, setRotating] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [dismissing, setDismissing] = useState(false);
+  const [dismissError, setDismissError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [errorAction, setErrorAction] = useState<"save" | "rotation">("save");
   const settings = query.data;
@@ -44,6 +46,12 @@ export function ManagerQuickSet({ projectId }: { projectId: string }) {
     try { await rpc.call("rotateManager", { projectId }); await query.refresh(); }
     catch (cause) { setError(errorMessage(cause)); }
     finally { setBusy(false); }
+  };
+  const dismiss = async () => {
+    setDismissing(true); setDismissError(null);
+    try { await rpc.call("dismissRotationFailure", { projectId }); await query.refresh(); }
+    catch (cause) { setDismissError(errorMessage(cause)); }
+    finally { setDismissing(false); }
   };
 
   // Locked until the refreshed settings land, so a second pick sees the manager just set.
@@ -69,7 +77,7 @@ export function ManagerQuickSet({ projectId }: { projectId: string }) {
   };
   return (
     <>
-      <span className={cn("flex min-w-[80px] shrink items-center gap-0.5", rotation?.state === "failed" && "min-w-[98px]")}>
+      <span className={cn("flex min-w-[80px] shrink items-center gap-0.5", rotation?.state === "failed" && "min-w-[110px]")}>
         <span className="flex min-w-0 shrink" title={linked ? name || undefined : UNLINKED}>
           <Button type="button" size="sm" variant="outline" className="h-7 min-w-0 max-w-56 shrink gap-1.5 overflow-hidden rounded-md pl-2 pr-2 text-xs font-normal shadow-none @[480px]:pl-2.5"
             disabled={busy || !linked} aria-label={current ? `Manager: ${name}` : "Set manager"} onClick={() => setChoosing(true)}>
@@ -81,7 +89,34 @@ export function ManagerQuickSet({ projectId }: { projectId: string }) {
         <TooltipProvider delayDuration={300}><Tooltip><TooltipTrigger asChild><span className="inline-flex shrink-0" tabIndex={disabledReason || rotatingNow ? 0 : undefined}><Button type="button" size="sm" variant="ghost" className={cn("size-7 shrink-0 p-0 text-muted-foreground", rotatingNow && "disabled:opacity-100")} aria-label="Rotate manager" disabled={busy || !!disabledReason || rotatingNow} onClick={() => setRotating(true)}>
           <HugeiconsIcon icon={Refresh04Icon} aria-hidden className={cn("size-3.5", rotatingNow && "animate-spin")} />
         </Button></span></TooltipTrigger><TooltipContent side="bottom">{rotationHint}</TooltipContent></Tooltip></TooltipProvider>
-        {rotation?.state === "failed" ? <Popover><PopoverTrigger asChild><Button type="button" variant="ghost" size="sm" className="ml-1 h-6 min-w-3.5 max-w-[200px] shrink overflow-hidden gap-1 px-0 text-destructive" aria-label="Rotation failed"><Icon name="AlertTriangle" className="size-3.5 shrink-0" /><span className="hidden min-w-0 truncate @[1280px]:inline">Rotation failed: {rotation.reason}</span></Button></PopoverTrigger><PopoverContent className="w-80 space-y-2 text-sm"><p className="font-medium">Rotation failed</p><p>{rotation.reason}</p><p>{name || "The current session"} stays the manager.</p>{rotation.successor ? <p>Still open: <ThreadChip threadId={rotation.successor} /></p> : null}</PopoverContent></Popover> : null}
+        {rotation?.state === "failed" ? (
+          <Popover onOpenChange={(open) => { if (!open) setDismissError(null); }}>
+            <PopoverTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="size-7 shrink-0 gap-1.5 overflow-hidden p-0 text-destructive hover:text-destructive data-[state=open]:text-destructive @[1280px]:w-auto @[1280px]:max-w-[216px] @[1280px]:shrink @[1280px]:px-2"
+                aria-label="Rotation failed"
+              >
+                <Icon name="AlertTriangle" className="size-3.5 shrink-0" />
+                <span className="hidden min-w-0 truncate @[1280px]:inline">Rotation failed: {rotation.reason}</span>
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent mobileTitle="Rotation failed" className="w-80 max-w-full space-y-2 text-sm">
+              <p className="font-medium">Rotation failed</p>
+              <p>{rotation.reason}</p>
+              <p>{name || "The current session"} stays the manager.</p>
+              {rotation.successor ? <p>Still open: <ThreadChip threadId={rotation.successor} /></p> : null}
+              {dismissError ? <p role="alert" className="text-xs text-destructive">{dismissError}</p> : null}
+              <div className="flex justify-end pt-1">
+                <Button type="button" size="sm" variant="outline" disabled={dismissing || busy} onClick={() => void dismiss()}>
+                  Dismiss
+                </Button>
+              </div>
+            </PopoverContent>
+          </Popover>
+        ) : null}
       </span>
       {error ? <span role="alert" className="min-w-0 truncate text-xs text-destructive" title={error}>{errorAction === "rotation" ? "Rotation not started" : "Manager not saved"}: {error}</span> : null}
       {choosing && linked ? <ThreadChooserDialog kind="manager" bbProjectId={linked} current={current} onPick={pick} onClose={() => setChoosing(false)} /> : null}

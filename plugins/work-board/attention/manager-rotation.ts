@@ -9,7 +9,8 @@ import { attentionService } from "./service";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 type Thread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["list"]>>[number];
-export interface RotationRow { id: string; tracker_id: string; manager: string; successor: string | null; state: "active" | "done" | "failed"; reason: string | null; started_at: string; expires_at: string; ended_at: string | null; ended_revision: number | null }
+export interface RotationRow { id: string; tracker_id: string; manager: string; successor: string | null; state: "active" | "done" | "failed"; reason: string | null; started_at: string; expires_at: string; ended_at: string | null; ended_revision: number | null; dismissed_at: string | null }
+export const MANUAL_CHANGE_REASON = "The manager was changed manually.";
 export const activeRotation = (db: Database, tracker: string) => db.prepare<[string], RotationRow>("SELECT * FROM manager_rotations WHERE tracker_id=? AND state='active'").get(tracker);
 const now = () => new Date().toISOString();
 const marker = (id: string) => `<!-- work-board-rotation:${id} -->`;
@@ -17,9 +18,19 @@ const marker = (id: string) => `<!-- work-board-rotation:${id} -->`;
 export function rotationStatus(db: Database, tracker: string, revision: number) {
   const active = activeRotation(db, tracker);
   if (active) return { state: "active" as const };
-  const failed = db.prepare<[string, number, string], RotationRow>("SELECT * FROM manager_rotations WHERE tracker_id=? AND state='failed' AND ended_revision=? AND ended_at>=? ORDER BY ended_at DESC LIMIT 1")
+  const failed = db.prepare<[string, number, string], RotationRow>("SELECT * FROM manager_rotations WHERE tracker_id=? AND state='failed' AND ended_revision=? AND ended_at>=? AND dismissed_at IS NULL ORDER BY ended_at DESC LIMIT 1")
     .get(tracker, revision, new Date(Date.now() - 86_400_000).toISOString());
-  return failed ? { state: "failed" as const, reason: failed.reason!, successor: failed.successor } : null;
+  if (!failed) return null;
+  if (failed.reason === MANUAL_CHANGE_REASON && !failed.successor) return null;
+  return { state: "failed" as const, reason: failed.reason!, successor: failed.successor };
+}
+
+export function dismissRotationFailure(bb: BbPluginApi, tracker: string): { ok: true } {
+  const db = bb.storage.database();
+  const changed = db.prepare("UPDATE manager_rotations SET dismissed_at=? WHERE tracker_id=? AND state='failed' AND dismissed_at IS NULL")
+    .run(now(), tracker).changes;
+  if (changed) publishProjectsChanged(bb, tracker);
+  return { ok: true };
 }
 
 /** Close synchronously; host operations are detached from the scheduler and from the write transaction. */
