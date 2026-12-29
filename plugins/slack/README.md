@@ -20,12 +20,14 @@ The plugin posts these messages in the thread, the same way in Discussion and Al
 
 | When | Message |
 | --- | --- |
-| The task is created | `Задача EXA-1 создана. Она ждёт разбора.` The same message shows its queue position while queued, refreshed every minute. |
+| The task is created | `Задача EXA-1 создана. Она ждёт разбора. <emoji>` The same message shows its queue position while queued, refreshed every minute, keeping the chosen emoji at the end. |
 | The task could not be created | `Не удалось создать задачу. Проверьте текст заявки.` |
 | The project requires an expected result before creating the task | `Что должно измениться, чтобы задачу можно было закрыть?` with a button |
-| The task is taken: it reaches the Planning or In progress role | `Задача EXA-1 взята в работу.` |
-| The task reaches the Done role | `Задача EXA-1 выполнена.` |
-| The task reaches the Canceled role, also before anyone took it | `Задача EXA-1 отменена.` |
+| The task is taken: it reaches the Planning or In progress role | `Задача EXA-1 взята в работу. <emoji>` |
+| The task reaches the Done role | `Задача EXA-1 выполнена. <emoji>` |
+| The task reaches the Canceled role, also before anyone took it | `Задача EXA-1 отменена. <emoji>` |
+
+Creation, taken, done and canceled messages pick one random emoji from their state set once when created, so retries and queue updates keep the same emoji. All other bot messages stay without emojis.
 
 A state message goes out when the state differs from the last one the thread was told. A return from review to In progress or from In progress to Planning sends nothing. A done or canceled task that is taken again is reported again, and so is its new outcome. The states come from the project's workflow roles, not from status names. The reason for a cancellation is never posted: a channel may have outside participants. After updating to 0.7.0, the first successful check records where each linked task stands and sends nothing about it, except a completion that was not yet reported. So a task taken or canceled between the update and that check is not reported. A task reported done before the update stays done for its thread while it is in Review: its next completion is reported only after it has been in Planning or In progress again.
 

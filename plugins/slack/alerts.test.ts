@@ -3,7 +3,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { interact } from "./actions";
 import { costs } from "./costs";
 import { fixture, identity, message, project } from "./fixture";
-import { Intake } from "./intake";
+import { Intake, statusEmojis } from "./intake";
 import { messages } from "./messages";
 import { recover, SlackError } from "./slack";
 import { receive } from "./socket";
@@ -474,9 +474,15 @@ it("lets any person confirm an alert's offer, once per thread, and never the bot
   f.task.status = "canceled";
   await f.intake.complete();
   await f.drain();
-  expect(f.posts().slice(-3)).toMatchObject(
-    ["взята в работу", "выполнена", "отменена"].map((text) => ({ thread_ts: "11.0", text: `Задача EXA-1 ${text}.` })),
-  );
+  const statePosts = f.posts().slice(-3);
+  const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const matchEmoji = (base: string, emojis: readonly string[]) =>
+    expect.stringMatching(new RegExp(`^${escape(base)} (${emojis.map(escape).join("|")})$`));
+  expect(statePosts).toMatchObject([
+    { thread_ts: "11.0", text: matchEmoji("Задача EXA-1 взята в работу.", statusEmojis.working) },
+    { thread_ts: "11.0", text: matchEmoji("Задача EXA-1 выполнена.", statusEmojis.done) },
+    { thread_ts: "11.0", text: matchEmoji("Задача EXA-1 отменена.", statusEmojis.canceled) },
+  ]);
   expect(f.of("reactions.add")).toEqual([
     { channel: "CONE", timestamp: "11.0", name: "workingonit" },
     { channel: "CONE", timestamp: "11.0", name: "white_check_mark" },

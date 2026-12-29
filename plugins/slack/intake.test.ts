@@ -5,6 +5,7 @@ import { receive } from "./socket";
 import { interact } from "./actions";
 import { recover, SlackError } from "./slack";
 import { title } from "./messages";
+import { statusEmojis } from "./intake";
 import type { Card, Row } from "./store";
 
 it("sends all human text to the manager without assigning meaning in the plugin", async () => {
@@ -399,4 +400,63 @@ it("backfills earlier cards once without changing description and handles refuse
 
   await f.intake.syncSources(f.error);
   expect(updated).toHaveLength(2);
+});
+
+it("adds one random state emoji once per message and preserves it across delivery retries", async () => {
+  const f = fixture();
+  f.store.ingest(f.link, message("Add random emoji"), identity);
+  await f.selectTask();
+  f.call.mockClear();
+  f.call.mockImplementation(async (method) => {
+    if (method === "chat.getPermalink") return { permalink: "https://example.com/p1" };
+    if (method === "conversations.info") return { channel: { name: "requests", is_private: false } };
+    if (method === "chat.postMessage") throw new SlackError("ratelimited");
+    return { ok: true };
+  });
+  await f.drain();
+  const createdAttempt = String(f.call.mock.calls.find(([m]) => m === "chat.postMessage")?.[1]?.text);
+  const createdEmoji = createdAttempt.split(" ").at(-1)!;
+  expect(statusEmojis.waiting).toContain(createdEmoji);
+  expect(createdAttempt).toBe(`Задача EXA-1 создана. Она ждёт разбора. ${createdEmoji}`);
+
+  f.call.mockClear().mockImplementation(async (method) => {
+    if (method === "chat.postMessage") return { ok: true, ts: "12.000001" };
+    return { ok: true };
+  });
+  await f.drain();
+  const createdSent = String(f.call.mock.calls.find(([m]) => m === "chat.postMessage")?.[1]?.text);
+  expect(createdSent).toBe(createdAttempt);
+
+  f.task.status = "in_progress";
+  await f.intake.complete();
+  f.call.mockClear().mockRejectedValueOnce(new SlackError("ratelimited")).mockResolvedValueOnce({ ok: true, ts: "13.000001" });
+  await f.drain();
+  const workingAttempt = String(f.call.mock.calls[0]?.[1]?.text);
+  const workingEmoji = workingAttempt.split(" ").at(-1)!;
+  expect(statusEmojis.working).toContain(workingEmoji);
+  expect(workingAttempt).toBe(`Задача EXA-1 взята в работу. ${workingEmoji}`);
+  await f.drain();
+  expect(String(f.call.mock.calls[1]?.[1]?.text)).toBe(workingAttempt);
+
+  f.task.status = "delivered";
+  await f.intake.complete();
+  f.call.mockClear().mockRejectedValueOnce(new SlackError("ratelimited")).mockResolvedValueOnce({ ok: true, ts: "14.000001" });
+  await f.drain();
+  const doneAttempt = String(f.call.mock.calls[0]?.[1]?.text);
+  const doneEmoji = doneAttempt.split(" ").at(-1)!;
+  expect(statusEmojis.done).toContain(doneEmoji);
+  expect(doneAttempt).toBe(`Задача EXA-1 выполнена. ${doneEmoji}`);
+  await f.drain();
+  expect(String(f.call.mock.calls[1]?.[1]?.text)).toBe(doneAttempt);
+
+  f.task.status = "canceled";
+  await f.intake.complete();
+  f.call.mockClear().mockRejectedValueOnce(new SlackError("ratelimited")).mockResolvedValueOnce({ ok: true, ts: "15.000001" });
+  await f.drain();
+  const canceledAttempt = String(f.call.mock.calls[0]?.[1]?.text);
+  const canceledEmoji = canceledAttempt.split(" ").at(-1)!;
+  expect(statusEmojis.canceled).toContain(canceledEmoji);
+  expect(canceledAttempt).toBe(`Задача EXA-1 отменена. ${canceledEmoji}`);
+  await f.drain();
+  expect(String(f.call.mock.calls[1]?.[1]?.text)).toBe(canceledAttempt);
 });

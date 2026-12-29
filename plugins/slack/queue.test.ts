@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { fixture, identity, message } from "./fixture";
+import { statusEmojis } from "./intake";
 import { SlackError } from "./slack";
 import { queuePlaces } from "./board";
 
@@ -11,28 +12,33 @@ async function created() {
     { id: "FONE", name: "report.txt", mimetype: "text/plain", size: 12, url_private_download: "https://files.slack.com/report.txt" },
   ] }, identity);
   await f.selectTask();
+  f.call.mockClear();
   f.call.mockImplementation(async (method) => method === "chat.getPermalink" ? { permalink: "https://example.com" }
     : method === "conversations.info" ? { channel: { name: "requests", is_private: false } }
     : method === "chat.postMessage" ? { ok: true, ts: "12.000001" } : { ok: true });
   await f.drain();
+  const postedText = String(f.call.mock.calls.find(([m]) => m === "chat.postMessage")?.[1]?.text);
   f.call.mockClear();
-  return f;
+  return { ...f, postedText };
 }
 
 it("updates the original message with the board position, preserves file errors, and clears it on exit", async () => {
   const f = await created();
+  const emoji = f.postedText.split(" ").at(-1)!;
+  expect(statusEmojis.waiting).toContain(emoji);
+  expect(f.postedText).toBe(`Задача EXA-1 создана. Она ждёт разбора. Не удалось приложить: report.txt: не удалось скачать файл (404) ${emoji}`);
   const queue = vi.spyOn(f.board, "queue").mockResolvedValue([...Array.from({ length: 8 }, (_, i) => ({ taskId: `other${i}`, position: i + 1, threadId: null })), { taskId: f.task.id, position: 9, threadId: null }]);
   await f.intake.syncQueue();
-  expect(f.call).toHaveBeenCalledWith("chat.update", expect.objectContaining({ channel: "CONE", ts: "12.000001", text: expect.stringContaining("Задача EXA-1 создана. В очереди 9-я. Не удалось приложить: report.txt") }));
+  expect(f.call).toHaveBeenCalledWith("chat.update", expect.objectContaining({ channel: "CONE", ts: "12.000001", text: `Задача EXA-1 создана. В очереди 9-я. Не удалось приложить: report.txt: не удалось скачать файл (404) ${emoji}` }));
   f.call.mockClear();
   await f.intake.syncQueue();
   expect(f.call).not.toHaveBeenCalled();
   queue.mockResolvedValue([{ taskId: "other1", position: 1, threadId: null }, { taskId: "other2", position: 2, threadId: null }, { taskId: f.task.id, position: 3, threadId: null }]);
   await f.intake.syncQueue();
-  expect(f.call).toHaveBeenCalledWith("chat.update", expect.objectContaining({ text: expect.stringContaining("В очереди 3-я.") }));
+  expect(f.call).toHaveBeenCalledWith("chat.update", expect.objectContaining({ text: `Задача EXA-1 создана. В очереди 3-я. Не удалось приложить: report.txt: не удалось скачать файл (404) ${emoji}` }));
   queue.mockResolvedValue([]);
   await f.intake.syncQueue();
-  expect(f.call).toHaveBeenLastCalledWith("chat.update", expect.objectContaining({ text: expect.stringContaining("Она ждёт разбора. Не удалось приложить: report.txt") }));
+  expect(f.call).toHaveBeenLastCalledWith("chat.update", expect.objectContaining({ text: f.postedText }));
   expect(f.call.mock.calls.every(([method]) => method === "chat.update")).toBe(true);
 });
 

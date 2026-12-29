@@ -1,7 +1,7 @@
 import { expect, it, onTestFinished, vi } from "vitest";
 import { taskState } from "./board";
 import { fixture, identity, message, project } from "./fixture";
-import { Intake } from "./intake";
+import { Intake, statusEmojis } from "./intake";
 import { SlackError } from "./slack";
 import { Store } from "./store";
 
@@ -57,9 +57,12 @@ const roles = {
   doneStatus: "shipped",
   canceledStatus: "abandoned",
 };
-const taken = "Задача EXA-1 взята в работу.";
-const completed = "Задача EXA-1 выполнена.";
-const canceled = "Задача EXA-1 отменена.";
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const withEmoji = (base: string, emojis: readonly string[]) =>
+  expect.stringMatching(new RegExp(`^${escapeRegExp(base)} (${emojis.map(escapeRegExp).join("|")})$`));
+const taken = withEmoji("Задача EXA-1 взята в работу.", statusEmojis.working);
+const completed = withEmoji("Задача EXA-1 выполнена.", statusEmojis.done);
+const canceled = withEmoji("Задача EXA-1 отменена.", statusEmojis.canceled);
 
 async function withRoles() {
   const f = await linked();

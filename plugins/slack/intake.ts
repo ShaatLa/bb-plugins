@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomInt, randomUUID } from "node:crypto";
 import { download, extracted, storedFiles } from "./files";
 import { askResult } from "./actions";
 import { channelName, title } from "./messages";
@@ -14,6 +14,33 @@ const readLimit = 8;
 const history = z.object({ messages: z.array(z.unknown()) });
 const marks = { working: "workingonit", done: "white_check_mark", canceled: "" };
 const notices = { working: "взята в работу", done: "выполнена", canceled: "отменена" };
+export const statusEmojis = {
+  waiting: [":waiting:", ":sonic-im-waiting:", ":stopwatch:", ":alarm_clock:"],
+  working: [
+    ":loading:",
+    ":work_in_progress:",
+    ":male-technologist:",
+    ":shovel:",
+    ":adventure_time:",
+    ":cat-roomba:",
+    ":sticker:",
+    ":cat_salute:",
+    ":elmofire:",
+    ":pepesaber:",
+    ":startyem:",
+  ],
+  done: [
+    ":done:",
+    ":heavy_check_mark:",
+    ":ballot_box_with_check:",
+    ":sticker:",
+    ":cat_salute:",
+    ":pepesaber:",
+    ":cat-roomba:",
+  ],
+  canceled: [":heavy_multiplication_x:", ":no_entry:", ":no_entry_sign:", ":man-gesturing-no:"],
+} as const;
+const pickEmoji = (kind: keyof typeof statusEmojis) => statusEmojis[kind][randomInt(statusEmojis[kind].length)];
 // Why a file was not attached. The task's thread reads Russian; a tool result keeps the English reason.
 const russianReasons: [RegExp, string][] = [
   [/^File count limit/, "больше 5 файлов в сообщении"],
@@ -173,7 +200,16 @@ export class Intake {
           s.reactions.set(task.id, "");
           s.run("INSERT OR IGNORE INTO task_notices(task,project,key) VALUES(?,?,?)", task.id, link.project, task.key);
         }
-        s.post(row, "created", "Задача " + task.key + " создана. Она ждёт разбора." + (failures.length ? " Не удалось приложить: " + failures.join("; ") : ""));
+        s.post(
+          row,
+          "created",
+          "Задача " +
+            task.key +
+            " создана. Она ждёт разбора." +
+            (failures.length ? " Не удалось приложить: " + failures.join("; ") : "") +
+            " " +
+            pickEmoji("waiting"),
+        );
       }
       finish();
     })();
@@ -270,7 +306,7 @@ export class Intake {
         s.db.transaction(() => {
           // A thread hears of a state once in a row, and again when the task returns to it from another one.
           if (state && state !== known)
-            s.post(card, state + "-" + randomUUID(), "Задача " + task.key + " " + notices[state] + ".");
+            s.post(card, state + "-" + randomUUID(), "Задача " + task.key + " " + notices[state] + ". " + pickEmoji(state));
           s.run("UPDATE cards SET state=? WHERE id=?", next, card.id);
         })();
       }
