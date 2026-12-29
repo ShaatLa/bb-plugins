@@ -78,6 +78,24 @@ describe('server',()=>{
   const all=await harness.behavior.callRpc('markRead',{all:true}) as any; expect(read).toHaveBeenLastCalledWith({threadId:'u'});
   await harness.behavior.callRpc('undoRead',{batch:all.batch}); await vi.waitFor(()=>expect(unread).toHaveBeenCalledWith({threadId:'u'}));
  });
+ it('marks replies and failed turns in a group, synchronizes only changed threads, and undoes groups independently',async()=>{
+  const {harness,db}=setup(), call=harness.behavior.callRpc, read=vi.fn(async(_a:unknown)=>({}));
+  harness.sdk.stub('threads.markRead',read as any);
+  for (const [id,thread] of [['ans_a','a'],['ans_sub','sub'],['ans_b','b']]) { seed(db,id,'mine',thread); db.prepare("UPDATE items SET status='answered',answer='a' WHERE id=?").run(id); }
+  seed(db,'ans_question','for_me','a'); seed(db,'ans_failure','mine','a'); seed(db,'ans_failed_only','mine','c');
+  db.prepare("UPDATE items SET failed_at=1 WHERE id IN ('ans_failure','ans_failed_only')").run();
+  const before=await call('recipients',{}) as any;
+  expect(before.readableMessages).toMatchObject({a:2,sub:1,b:1,c:1});
+  const first=await call('markThreadsRead',{threadIds:['a','sub','c','quiet']}) as any;
+  expect(first.count).toBe(4);
+  expect(db.prepare('SELECT id FROM items WHERE read_at IS NULL ORDER BY id').all()).toEqual([{id:'ans_b'},{id:'ans_question'}]);
+  expect(read.mock.calls.map(([arg]:any[])=>arg.threadId).sort()).toEqual(['c','sub']); // a has an open question; quiet had no changed items.
+  const second=await call('markThreadsRead',{threadIds:['b']}) as any;
+  expect(second.count).toBe(1);
+  expect(await call('undoRead',{batch:first.batch})).toEqual({ok:true,count:4});
+  expect(db.prepare('SELECT id FROM items WHERE read_at IS NULL ORDER BY id').all()).toEqual([{id:'ans_a'},{id:'ans_failed_only'},{id:'ans_failure'},{id:'ans_question'},{id:'ans_sub'}]);
+  expect(await call('undoRead',{batch:second.batch})).toEqual({ok:true,count:1});
+ });
  it('marks answers read when the thread was read in bb after they arrived',async()=>{
   const {harness,db}=setup();
   seed(db,'ans_old','mine','t'); seed(db,'ans_new','mine','t');

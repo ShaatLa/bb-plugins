@@ -673,11 +673,14 @@ function start(bb: BbPluginApi, migrationError: string | null) {
       const plain=(text:string)=>unquote(text.replace(/^\[bb message from thread:(thr_[A-Za-z0-9_-]+)\]\s*/,(_,id:string)=>threadMap.get(id)?.title ? `${threadMap.get(id)!.title}: ` : '').replace(/^\[bb (?:message from plugin:([\w.-]+)|automation\b[^\]\n]*)\]\s*(?:\[(?![A-Z][A-Z0-9]*-\d)[^\]\n]{2,40}\](?![(:])\s+)?/,(_,id:string|undefined)=>`${names.get(id ?? 'automations') ?? id ?? 'Automations'}: `)).replace(/^\s*(?:#{1,6}|[-*+]|\d+[.)])\s+/gm,'').replace(/@thread:(thr_[A-Za-z0-9_-]+)(?:#msg=\d+)?/g,(_,id:string)=>'@'+(threadMap.get(id)?.title ?? 'thread')).replace(/\[([^\]]+)\]\([^)\s]+\)/g,'$1').replace(/\*\*|`/g,'').replace(/\s+/g,' ').trim();
       // Threads with open questions to the owner, so contacts can surface a sub-session that asks under its collapsed parent,
       // and a collapsed group can count them.
-      const openRows=db.prepare(`SELECT thread_id,count(*) AS open FROM items WHERE kind='for_me' AND status='open' AND dismissed_at IS NULL AND declined_at IS NULL AND thread_deleted=0 AND ${ACTIVE_THREAD_SQL} AND ${OWNER_ITEM_SQL} GROUP BY thread_id`).all() as {thread_id:string;open:number}[];
-      const asking=openRows.map(r=>r.thread_id), openQuestions=Object.fromEntries(openRows.map(r=>[r.thread_id,r.open]));
+      const openQuestion = `kind='for_me' AND status='open' AND dismissed_at IS NULL AND declined_at IS NULL AND thread_deleted=0 AND ${ACTIVE_THREAD_SQL} AND ${OWNER_ITEM_SQL}`;
+      const readableMessage = `${ATTENTION_SQL} AND NOT (kind='for_me' AND status='open') AND ${NOT_NOTICE_SQL}`;
+      const openRows=db.prepare(`SELECT thread_id,sum(CASE WHEN ${openQuestion} THEN 1 ELSE 0 END) AS open,sum(CASE WHEN ${readableMessage} THEN 1 ELSE 0 END) AS readable FROM items INDEXED BY items_open WHERE ${OPEN_ITEM_SQL} AND ((${openQuestion}) OR (${readableMessage})) GROUP BY thread_id`).all() as {thread_id:string;open:number;readable:number}[];
+      const asking=openRows.filter(r=>r.open>0).map(r=>r.thread_id), openQuestions=Object.fromEntries(openRows.filter(r=>r.open>0).map(r=>[r.thread_id,r.open]));
       // Slack text stays on the page: the server only forwards the request id and a neutral fallback label.
       const recipient=(r:Row)=>{const t=threadMap.get(r.thread_id),projectId=t?.projectId ?? r.project_id ?? null,body=previewFor(r).replace(/<!--[\s\S]*?-->\s*/g,''),slackId=r.trigger_kind==='plugin' ? slackQuestionId(r.trigger_source,body) : null; return {threadId:r.thread_id,threadTitle:t?.title ?? null,projectId,projectName:projectMap.get(projectId)?.name ?? null,unread:r.unread,questions:r.questions,lastAt:r.last_at,preview:slackId ? 'Slack message' : plain(inlineCommentPreview(body)).slice(0,160),...(slackId ? {slackQuestionId:slackId} : {})};};
-      return {asking,openQuestions,subUnread,recipients:rows.map(recipient),pinned:pinnedRows.map(recipient)};
+      const readableMessages=Object.fromEntries(openRows.filter(r=>r.readable>0).map(r=>[r.thread_id,r.readable]));
+      return {asking,openQuestions,subUnread,readableMessages,recipients:rows.map(recipient),pinned:pinnedRows.map(recipient)};
     },
     // A UI crash caught by the app's CrashGuard, so its stack reaches `bb plugin logs agent-hub`.
     logClientError(raw:z.infer<typeof inputs.logClientError>) {const p=inputs.logClientError.parse(raw); bb.log.error(`Agent Hub UI crash (${p.where}): ${p.message}${p.stack ? `\n${p.stack}` : ''}`); return {ok:true as const};},
@@ -696,6 +699,11 @@ function start(bb: BbPluginApi, migrationError: string | null) {
     },
     contextStamp(raw:z.infer<typeof inputs.contextStamp>) {return contextStamps.get(inputs.contextStamp.parse(raw).threadId) ?? {stamp:0,compactedAt:null};},
     async markThreadRead(raw:z.infer<typeof inputs.markThreadRead>) {const p=inputs.markThreadRead.parse(raw), result=markRead({all:true,threadId:p.threadId}); await syncBbRead([p.threadId],true); return result;},
+    async markThreadsRead(raw:z.infer<typeof inputs.markThreadsRead>) {
+      const {threadIds}=inputs.markThreadsRead.parse(raw), batch=randomUUID(), now=Date.now();
+      const count=db.prepare(`UPDATE items SET read_at=?,read_batch=? WHERE ${ATTENTION_SQL} AND NOT (kind='for_me' AND status='open') AND ${NOT_NOTICE_SQL} AND thread_id IN (SELECT value FROM json_each(?))`).run(now,batch,JSON.stringify(threadIds)).changes;
+      invalidate(); if (count) await syncBbRead(threadsOf('read_batch=?',batch),true); return {ok:true as const,batch:count ? batch : null,count};
+    },
     async pools(raw:z.infer<typeof inputs.pools>) {
       inputs.pools.parse(raw);
       const rows=db.prepare('SELECT * FROM pool_entries ORDER BY created_at,rowid').all() as Row[];
