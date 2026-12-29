@@ -140,6 +140,9 @@ export class Store {
       `ALTER TABLE inbox ADD COLUMN handed INTEGER NOT NULL DEFAULT 0;
        ALTER TABLE inbox ADD COLUMN promised INTEGER NOT NULL DEFAULT 0;`,
       "ALTER TABLE cards ADD COLUMN sourced INTEGER NOT NULL DEFAULT 0",
+      `ALTER TABLE cards ADD COLUMN created_ts TEXT;
+       ALTER TABLE cards ADD COLUMN created_body TEXT;
+       ALTER TABLE cards ADD COLUMN queue_position INTEGER;`,
     ]);
     // A posting job without a delivery was being published by a tool call that a reload cut off.
     this.db

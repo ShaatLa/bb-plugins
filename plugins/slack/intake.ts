@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { download, extracted, storedFiles } from "./files";
 import { askResult } from "./actions";
 import { channelName, title } from "./messages";
-import { describeError, pastStart, taskState, type Board, type TaskSource } from "./board";
+import { describeError, pastStart, queuePlaces, taskState, type Board, type TaskSource } from "./board";
 import { z } from "zod";
 import { SlackError, type Slack, type Identity } from "./slack";
 import { botMessage } from "./routing";
@@ -197,12 +197,17 @@ export class Intake {
     if (!this.valid(link)) return;
     if (alert) s.run("UPDATE outbox SET tried=1 WHERE id=?", d.id);
     try {
-      await this.api.call("chat.postMessage", {
+      const posted = await this.api.call("chat.postMessage", {
         ...JSON.parse(d.body),
         channel: link.channel,
         thread_ts: d.root,
         client_msg_id: d.id,
       });
+      if (d.kind === "created") {
+        const ts = (posted as { ts?: unknown })?.ts;
+        if (typeof ts === "string" && ts)
+          s.run("UPDATE cards SET created_ts=?,created_body=? WHERE link=? AND root=?", ts, d.body, d.link, d.root);
+      }
     } catch (e) {
       if (!(e instanceof SlackError && e.code === "duplicate_message")) {
         if (alert) this.settle(d, "unconfirmed");
@@ -271,6 +276,40 @@ export class Intake {
       }
     }
     return changes;
+  }
+  /** Refresh only creation messages for which Slack returned a timestamp. */
+  async syncQueue() {
+    const s = this.store;
+    for (const link of s.links(this.identity.team)) {
+      const cards = s.all<{ id: string; key: string; created_ts: string; created_body: string; queue_position: number | null }>(
+        "SELECT id,key,created_ts,created_body,queue_position FROM cards WHERE link=? AND created_ts IS NOT NULL", link.id,
+      );
+      if (!cards.length) continue;
+      let queue: Awaited<ReturnType<Board["queue"]>>;
+      try {
+        queue = await this.board.queue(link.project);
+      } catch (error) {
+        this.board.bb.log.warn(`Could not read Work Board queue for ${link.project}: ${errorDetail(error)}`);
+        continue;
+      }
+      if (!this.valid(link)) continue;
+      const places = queuePlaces(queue);
+      for (const card of cards) {
+        if (!this.valid(link)) break;
+        const position = places.get(card.id) ?? null;
+        if (position === card.queue_position) continue;
+        const body = JSON.parse(card.created_body) as { text: string };
+        const text = position === null ? body.text : body.text.replace("Она ждёт разбора.", `В очереди ${position}-я.`);
+        try {
+          await this.api.call("chat.update", { channel: link.channel, ts: card.created_ts, text, mrkdwn: false, parse: "none" });
+          if (this.valid(link)) s.run("UPDATE cards SET queue_position=? WHERE id=? AND created_ts=?", position, card.id, card.created_ts);
+        } catch (error) {
+          this.board.bb.log.warn(`Could not update Slack creation message for ${card.key}: ${errorDetail(error)}`);
+          if (this.valid(link) && (isPermanentSlackError(error) || (error instanceof SlackError && error.code === "cant_update_message")))
+            s.run("UPDATE cards SET created_ts=NULL WHERE id=? AND created_ts=?", card.id, card.created_ts);
+        }
+      }
+    }
   }
   /** Run only after waking the delivery queue. Failed changes are recomputed next minute. */
   async react(changes: Change[]) {

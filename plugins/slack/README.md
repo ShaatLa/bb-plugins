@@ -20,7 +20,7 @@ The plugin posts these messages in the thread, the same way in Discussion and Al
 
 | When | Message |
 | --- | --- |
-| The task is created | `Задача EXA-1 создана. Она ждёт разбора.` |
+| The task is created | `Задача EXA-1 создана. Она ждёт разбора.` The same message shows its queue position while queued, refreshed every minute. |
 | The task could not be created | `Не удалось создать задачу. Проверьте текст заявки.` |
 | The project requires an expected result before creating the task | `Что должно измениться, чтобы задачу можно было закрыть?` with a button |
 | The task is taken: it reaches the Planning or In progress role | `Задача EXA-1 взята в работу.` |

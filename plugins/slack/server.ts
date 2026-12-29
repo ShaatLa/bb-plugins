@@ -177,6 +177,7 @@ export default function plugin(bb: BbPluginApi) {
     } catch {
       failed();
     }
+    await intake.syncQueue();
   });
 
   async function resolve(name: string) {

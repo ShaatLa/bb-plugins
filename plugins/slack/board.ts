@@ -58,6 +58,24 @@ export function pastStart({ workflowPolicy: policy = {} }: Project, status: stri
   return [reviewStatus, testingStatus, bugfixStatus].includes(status);
 }
 
+// Match Work Board's shared/queue-place.ts and card-state.tsx display rules.
+export function queuePlaces(entries: Awaited<ReturnType<Board["queue"]>>) {
+  const places = new Map<string, number>();
+  const lanes = new Map<string, number>();
+  let ready = 0;
+  for (const entry of entries) {
+    const lane = entry.threadId ? (lanes.get(entry.threadId) ?? 0) + 1 : 0;
+    if (entry.threadId) lanes.set(entry.threadId, lane);
+    const reason = entry.waiting?.reason;
+    const waiting = entry.waiting?.cap || (reason === "behind_head" && entry.threadId !== null) ||
+      ["blocked", "auto_skipped", "start_unresolved", "delivery_held"].includes(reason ?? "");
+    if (waiting) continue;
+    ready++;
+    if (entry.threadId === null || entry.waiting || lane !== 1) places.set(entry.taskId, ready);
+  }
+  return places;
+}
+
 export class Board {
   warnedUnsupportedSource = false;
   constructor(readonly bb: BbPluginApi) {}
@@ -120,6 +138,12 @@ export class Board {
       for (const task of page.tasks) tasks.set(task.id, task);
     }
     return tasks;
+  }
+  async queue(projectId: string) {
+    return (await this.rpc("projectQueueList", { projectId }, z.object({
+      entries: z.array(z.object({ taskId: z.string(), position: z.number().int().positive(),
+        threadId: z.string().nullable(), waiting: z.object({ reason: z.string(), cap: z.boolean().optional() }).optional() })),
+    }))).entries;
   }
   async attachments(taskId: string) {
     return (await this.rpc("listAttachments", { taskId }, z.object({ attachments: z.array(z.object({ fileName: z.string() })) }))).attachments;
