@@ -109,14 +109,14 @@ it('updates the collapsed failure count when a session recovers or is archived',
   expect((await group('Alpha')).queryByLabelText(/failed threads?$/)).toBeNull();
 });
 
-it('keeps Undo visible for eight seconds', async () => {
+it('keeps Undo visible for three seconds', async () => {
   const {group}=setup();
   const alpha=await group('Alpha');
   vi.useFakeTimers();
   try {
     await act(async () => { fireEvent.click(alpha.getByRole('button',{name:'Mark all read in Alpha'})); });
     expect(alpha.getByRole('button',{name:'Undo'})).toBeTruthy();
-    act(() => vi.advanceTimersByTime(7750));
+    act(() => vi.advanceTimersByTime(2750));
     expect(alpha.getByRole('button',{name:'Undo'})).toBeTruthy();
     act(() => vi.advanceTimersByTime(250));
     expect(alpha.queryByRole('button',{name:'Undo'})).toBeNull();
