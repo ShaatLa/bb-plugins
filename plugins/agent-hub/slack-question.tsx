@@ -1,5 +1,5 @@
 import { defineRpcContract } from '@get-bb/plugin-sdk';
-import { experimental_Icon as Icon, experimental_useRpcQuery as useQuery, UrlLink } from '@get-bb/plugin-sdk/app';
+import { experimental_useRpcQuery as useQuery, UrlLink } from '@get-bb/plugin-sdk/app';
 import { z } from 'zod';
 import { slackQuestionId } from './contract';
 
@@ -31,8 +31,7 @@ function useSlackMessages(id: string) {
 type Message = NonNullable<ReturnType<typeof useSlackMessages>['messages']>[number];
 
 function Channel({ channel }: { channel: Message['channel'] }) {
-  if (!channel.name) return null;
-  return channel.private ? <><span role="img" aria-label="Private channel" className="mr-0.5 inline-block align-[-2px]"><Icon name="Lock" aria-hidden className="size-3" /></span>{channel.name}</> : <>#{channel.name}</>;
+  return channel.name ? <>#{channel.name}</> : null;
 }
 
 /** The channel after "Message from Slack". */

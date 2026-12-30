@@ -47,8 +47,8 @@ it('shows every message of a request with its reply, outcome and links, and foll
   await waitFor(() => expect(t.row('ans_r1')?.querySelectorAll('[data-slack-messages] > li')).toHaveLength(8));
   expect(t.read).toHaveBeenCalledWith({ id: 'r1' });
   const caption = t.row('ans_r1').querySelector('[data-update-caption]') as HTMLElement;
-  await waitFor(() => expect(caption.textContent).toMatch(/^Message from Slackproject-help/));
-  expect(within(caption).getByRole('img', { name: 'Private channel' })).toBeTruthy();
+  await waitFor(() => expect(caption.textContent).toMatch(/^Message from Slack#project-help/));
+  expect(within(caption).queryByRole('img')).toBeNull();
   const lines = Array.from(t.row('ans_r1').querySelectorAll<HTMLElement>('[data-slack-messages] > li'));
   expect(lines[0]!.textContent).toMatch(/^Example Author.*When is the next version\?Bot reply .*On Thursday\.Answered·Open in Slack$/);
   expect(lines[0]!.querySelectorAll('time')).toHaveLength(2);
@@ -111,7 +111,7 @@ it('queues a request in two lines: channel, author and how many wait, then the f
   const t = setup([], ({ id }) => data[id], [queued('q1', 'named'), queued('q2', 'unnamed'), queued('q3', 'unknown')]);
   await t.open();
   const lines = async (id: string) => { await waitFor(() => expect(document.querySelector(`[data-queue-row="${id}"] [data-slack-queue]`)).toBeTruthy()); return Array.from(document.querySelector(`[data-queue-row="${id}"] [data-slack-queue]`)!.children, line => line.textContent); };
-  expect(await lines('q1')).toEqual(['project-help · Example Author+2 more', 'Can I change the language?']);
+  expect(await lines('q1')).toEqual(['#project-help · Example Author+2 more', 'Can I change the language?']);
   expect(await lines('q2')).toEqual(['#project-help', 'When is the next version?']);
   // jsdom lays nothing out: each of the two lines must be one that cannot wrap.
   for (const line of Array.from(document.querySelector('[data-queue-row="q1"] [data-slack-queue]')!.children)) expect((line.querySelector('.truncate') ?? line).classList.contains('truncate')).toBe(true);
@@ -198,8 +198,8 @@ it('shows channel, author and text start in contacts for Slack sessions and a ne
   } as any);
   const listbox = within(slot.container).getByRole('listbox', { name: 'Recipients' });
   const row1 = await within(listbox).findByRole('option', { name: /Separate session/ });
-  await waitFor(() => expect(row1.querySelector('[data-slack-contact]')?.textContent).toContain('Slack · project-help · Example Author+1 moreWhen is the next version?'));
-  expect(within(row1).getByRole('img', { name: 'Private channel' })).toBeTruthy();
+  await waitFor(() => expect(row1.querySelector('[data-slack-contact]')?.textContent).toContain('Slack · #project-help · Example Author+1 moreWhen is the next version?'));
+  expect(within(row1.querySelector('[data-slack-contact]') as HTMLElement).queryByRole('img')).toBeNull();
   const row2 = within(listbox).getByRole('option', { name: /Manager session/ });
   expect(row2.querySelector('[data-slack-contact]')?.textContent).toContain('Slack · #general · Second PersonCan we deploy today?');
   const row3 = within(listbox).getByRole('option', { name: /Missing message/ });
