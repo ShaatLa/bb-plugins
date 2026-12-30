@@ -18,6 +18,8 @@ const role = z.object({
   grants: z.string().max(2_000).optional(),
   // Plugins that may start this role without a card (`roles.start.v1`).
   cardlessPlugins: z.array(z.string().regex(/^[a-z0-9][a-z0-9_-]{0,99}$/)).min(1).max(16).optional(),
+  // The project's current manager may start this role without a card (`start`).
+  cardlessManager: z.boolean().optional(),
 }).strict();
 const frontMatter = z.object({
   version: z.literal(1),
@@ -51,8 +53,9 @@ export function parseTemplate(text: string, path: string) {
   try { json = JSON.parse(lines.slice(1, end).join("\n")); } catch (error) { throw invalid(`the front matter is not JSON (${(error as Error).message})`); }
   const parsed = frontMatter.safeParse(json);
   if (!parsed.success) throw invalid(parsed.error.issues.map(issue => `${issue.path.join(".") || "front matter"}: ${issue.message}`).join("; "));
-  for (const [role, { grants, cardlessPlugins }] of Object.entries(parsed.data.roles ?? {})) {
+  for (const [role, { grants, cardlessPlugins, cardlessManager }] of Object.entries(parsed.data.roles ?? {})) {
     if (cardlessPlugins && role === "*") throw invalid("roles.*.cardlessPlugins: a start without a card requires an exact role");
+    if (cardlessManager !== undefined && role === "*") throw invalid("roles.*.cardlessManager: a start without a card requires an exact role");
     if (grants === undefined) continue;
     if (role === "*") throw invalid('roles.*.grants: grants require an exact role');
     const unknown = [...grants.matchAll(token)].find(([, name]) => name && !grantPlaceholders.has(name));
@@ -108,7 +111,7 @@ export function renderBrief(body: string, values: Record<string, string>) {
   return `${fill(blocks.join("\n\n"), values).trim()}\n`;
 }
 
-const usage = "Pass --card KEY --role ROLE --tier TIER --effort LEVEL --task TEXT, each once, and optionally --brief-file, --consumers, --boundary, --reason, --environment or --new-environment worktree [--base-branch], --permission-mode, --plan-part. Only a manager successor omits --card (--role manager --tier TIER --effort LEVEL --task TEXT); there --brief-file adds to --task instead of replacing it.";
+const usage = "Pass --card KEY --role ROLE --tier TIER --effort LEVEL --task TEXT, each once, and optionally --brief-file, --consumers, --boundary, --reason, --environment or --new-environment worktree [--base-branch], --permission-mode, --plan-part. Only the project's current manager omits --card: for a successor (--role manager) or a role whose template entry sets cardlessManager. There --brief-file adds to --task instead of replacing it, and --plan-part is not available.";
 const argumentsError = (message = usage) => new StartRefusal("invalid_arguments", message);
 function readArguments(args: string[]) {
   const names = ["card", "role", "tier", "effort", "task", "brief-file", "consumers", "boundary", "reason", "environment", "new-environment", "base-branch", "permission-mode", "plan-part", "model", "provider"] as const;
@@ -134,7 +137,7 @@ function readArguments(args: string[]) {
     briefFile: one("brief-file"), consumers: one("consumers") ?? "", boundary: one("boundary") ?? "", reason: one("reason")?.trim() ?? "",
     environment: one("environment"), newEnvironment: one("new-environment"), baseBranch: one("base-branch"), permissionMode: one("permission-mode"),
   };
-  if ((!read.card && (read.role !== "manager" || read.planPart)) || (read.card && !cardKey.safeParse(read.card).success) || !roleName.safeParse(read.role).success || !tierName.safeParse(read.tier).success
+  if ((!read.card && read.planPart) || (read.card && !cardKey.safeParse(read.card).success) || !roleName.safeParse(read.role).success || !tierName.safeParse(read.tier).success
     || !/^[a-z0-9_-]{1,32}$/.test(read.effort) || (read.newEnvironment !== undefined && read.newEnvironment !== "worktree")
     || (read.permissionMode !== undefined && !permissionMode.safeParse(read.permissionMode).success)) throw argumentsError();
   return read;
@@ -203,6 +206,7 @@ export async function buildFromCard(context: CardContext) {
   const { rules, body } = parseTemplate(text, context.templateFile);
   const lookup = async () => readCard(await context.showCard(args.card!), args.card!, context.projectId);
   const roleRules = mergedRole(rules, args.role);
+  if (!args.card && args.role !== "manager" && !roleRules.cardlessManager) throw argumentsError();
   const { providerId } = resolveTier(context.tiers, args.tier);
   if (roleRules.tiers && !roleRules.tiers.includes(args.tier) && !roleRules.tiers.includes(`${args.tier}:${args.effort}`)) {
     throw new StartRefusal("tier_not_allowed", `A ${args.role} may start only: ${roleRules.tiers.map(item => item.replace(":", " ")).join(", ")}.`);
@@ -229,9 +233,13 @@ export async function buildFromCard(context: CardContext) {
   if (!args.card) {
     const brief = [args.task.trim(), args.briefFile && task.trim(), roleFile && `Role file: ${roleFile}`, args.consumers && `Consumers: ${args.consumers}`, args.boundary && `Boundary: ${args.boundary}`, args.reason && `Reason: ${args.reason}`].filter(Boolean).join("\n\n") + "\n";
     const permission = args.permissionMode ?? provider?.permissionMode;
-    return { missingRoleGrants: undefined, rolePath: roleFile ? rolePath : undefined, managerSuccessor: true as const, build: {
+    const successor = args.role === "manager";
+    const titleTask = shortTaskTitle(args.task.trim().split(/\r?\n/, 1)[0], [], args.role);
+    return { missingRoleGrants: undefined, rolePath: roleFile ? rolePath : undefined, cardlessRole: args.role, build: {
       version: 1 as const, brief, providerPolicy: { eligible: [{ providerId, tier: args.tier }] },
-      spawn: { parentThreadId: context.parentThreadId, tier: args.tier, reasoningLevel: args.effort, parentNotifications: rules.parentNotifications ?? "stuck", title: "Project manager",
+      // The manager waits for a role's answer, so the template's parentNotifications applies to a successor only.
+      spawn: { parentThreadId: context.parentThreadId, tier: args.tier, reasoningLevel: args.effort,
+        parentNotifications: successor ? rules.parentNotifications ?? "stuck" : "auto" as const, title: successor ? "Project manager" : `${args.role}: ${titleTask}`,
         ...(permission ? { permissionMode: permission } : {}),
         ...(args.environment ? { environment: { type: "reuse" as const, environmentId: args.environment } } : worktree ? { environment: { type: "host" as const, workspace: { type: "managed-worktree" as const, baseBranch: args.baseBranch ? { kind: "named" as const, name: args.baseBranch } : { kind: "default" as const } } } } : {}) },
     } };

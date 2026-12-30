@@ -268,7 +268,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
     dropUnusedRoleSessions.run();
     return expired;
   });
-  const insertToken = db.transaction((digest: string, project: string, parent: string, brief: string, expiresAt: number, activeCardAttemptId?: string, verifiedCardAdmission = false, verifiedManagerAdmission = false) => {
+  const insertToken = db.transaction((digest: string, project: string, parent: string, brief: string, expiresAt: number, activeCardAttemptId?: string, verifiedCardAdmission = false, verifiedManagerAdmission = false, sessionRole?: string) => {
     const now = Date.now(), briefDigest = hash(brief);
     expireTokens(now, -1);
     proofs.removeOrphans();
@@ -279,25 +279,22 @@ Use the configured workflow. Changing gate settings to get a child started chang
       proofs.issue(digest, project, parent, briefDigest, activeCardAttemptId);
     }
     if (verifiedManagerAdmission) proofs.issueManager(digest);
+    if (sessionRole) addRoleSession.run(digest, project, sessionRole);
   });
-  const mint = async ({ projectId, parentThreadId, brief, activeCardAttemptId, verifiedCardAdmission, verifiedManagerAdmission }: {
-    projectId: string; parentThreadId: string; brief: string; activeCardAttemptId?: string; verifiedCardAdmission?: boolean; verifiedManagerAdmission?: boolean;
+  const mint = async ({ projectId, parentThreadId, brief, activeCardAttemptId, verifiedCardAdmission, verifiedManagerAdmission, sessionRole }: {
+    projectId: string; parentThreadId: string; brief: string; activeCardAttemptId?: string; verifiedCardAdmission?: boolean; verifiedManagerAdmission?: boolean; sessionRole?: string;
   }, verifySource?: () => Promise<void>) => {
     const parent = await bb.sdk.threads.get({ threadId: parentThreadId });
     if (parent.projectId !== projectId) throw new Error("Use a parent thread in the requested project, or change projectId to match the parent");
     if (verifySource) await verifySource();
     const token = randomBytes(32).toString("hex"), expiresAt = Date.now() + policy(projectId).ttl;
-    insertToken(hash(token), projectId, parentThreadId, brief, expiresAt, activeCardAttemptId, verifiedCardAdmission, verifiedManagerAdmission);
+    insertToken(hash(token), projectId, parentThreadId, brief, expiresAt, activeCardAttemptId, verifiedCardAdmission, verifiedManagerAdmission, sessionRole);
     return { token, expiresAt, prompt: admissionPrompt(token, brief) };
   };
-  const addRoleAdmission = db.transaction((digest: string, project: string, role: string, brief: string, expiresAt: number) => {
-    // No parent: `mint` requires one, so no ordinary admission matches a parentless start.
-    insertToken(digest, project, "", brief, expiresAt, undefined, false, true);
-    addRoleSession.run(digest, project, role);
-  });
   const admitRole = (projectId: string, role: string, brief: string) => {
     const token = randomBytes(32).toString("hex");
-    addRoleAdmission(hash(token), projectId, role, brief, Date.now() + policy(projectId).ttl);
+    // No parent: `mint` requires one, so no ordinary admission matches a parentless start.
+    insertToken(hash(token), projectId, "", brief, Date.now() + policy(projectId).ttl, undefined, false, true, role);
     return { prompt: admissionPrompt(token, brief), revoke: () => revoke(token) };
   };
   const requireProject = async (projectId: string) => {

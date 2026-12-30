@@ -15,7 +15,7 @@ const CHECKOUT = "/example/checkout";
 const slack = { experimental_caller: { kind: "plugin", pluginId: "slack" } } as const;
 
 const cleanups: (() => Promise<unknown>)[] = [];
-afterEach(async () => { vi.useRealTimers(); ownSource.answer = undefined; for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+afterEach(async () => { vi.useRealTimers(); vi.unstubAllEnvs(); ownSource.answer = undefined; for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 const roles = {
   responder: { cardlessPlugins: ["slack"], tiers: ["simple", "top"], aboveTiers: ["top"] },
@@ -23,6 +23,7 @@ const roles = {
   builder: { cardlessPlugins: ["slack"], worktree: true },
   other: { cardlessPlugins: ["digest"] },
   reviewer: {},
+  scout: { cardlessManager: true },
   manager: { cardlessPlugins: ["slack"] },
 };
 
@@ -36,6 +37,7 @@ async function setup({ method = "card", enabled = true, root = "Project rules.\n
   await writeFile(join(clone, "roles", "responder.md"), "Answer in one paragraph.\n");
   await writeFile(join(clone, "roles", "helper.md"), "Help.\n");
   await writeFile(join(clone, "roles", "builder.md"), "Build.\n");
+  await writeFile(join(clone, "roles", "scout.md"), "Report what you found.\n");
   await writeFile(join(clone, "brief.md"), `---\n${JSON.stringify({ version: 1, title: "{card}", requireCardParentRole: true, roles, providers })}\n---\n{task}\n`);
   git("add", "."); git("commit", "-m", "policy");
   const head = git("rev-parse", "HEAD");
@@ -60,7 +62,7 @@ async function setup({ method = "card", enabled = true, root = "Project rules.\n
   const rpc = (name: string, input: unknown, context?: Parameters<typeof harness.behavior.callRpc>[2]) => harness.behavior.callRpc(name, input, context);
   await rpc("settings.write", { projectId: PROJECT, values: {
     enabled, method, templateFile: "brief.md", ...ownSettings(clone), rolesEnabled: true,
-    roleFiles: { responder: "roles/responder.md", helper: "roles/helper.md", builder: "roles/builder.md" },
+    roleFiles: { responder: "roles/responder.md", helper: "roles/helper.md", builder: "roles/builder.md", scout: "roles/scout.md" },
     modelTiers: { simple: ["claude-code/model-a"], top: ["codex/model-b", "claude-code/model-a"] },
   } });
   const input = { projectId: PROJECT, role: "responder", tier: "simple", title: "Example", brief: "Answer the question.\nKeep it short." };
@@ -194,6 +196,27 @@ it("removes an unused role row with its expired admission", async () => {
   vi.useFakeTimers(); vi.setSystemTime(Date.now() + 600_001);
   await h.start();
   expect(h.rows("gate_role_sessions")).toBe(1);
+});
+
+it("gives the manager's cardless session its role file once its admission is consumed", async () => {
+  const h = await setup();
+  await h.rpc("config.set", { projectId: PROJECT, key: "modelTiers.plain", value: "claude-code/model-a" });
+  const bin = join(h.clone, "bb");
+  await writeFile(bin, "#!/bin/sh\n", { mode: 0o755 });
+  vi.stubEnv("BB_CLI", bin);
+  h.harness.sdk.stub("threads.get", async () => makeThreadResponse({ id: "thr_manager", projectId: PROJECT, environmentId: "env_sample" }));
+  h.harness.sdk.stub("environments.get", async () => ({ hostId: "host_a" }));
+  h.harness.sdk.stub("plugins.callRpc", async () => ({ status: "assigned", tracker: { id: "tracker_sample", name: "Sample", url: "/sample" }, manager: { threadId: "thr_manager" } }));
+  const result = await h.harness.behavior.runCli(["start", "--project", PROJECT, "--parent-thread", "thr_manager", "--",
+    "--role", "scout", "--tier", "plain", "--effort", "high", "--task", "Find the slow step"], { threadId: "thr_manager" });
+  expect(result).toMatchObject({ exitCode: 0 });
+  expect(h.instructions()).not.toContain("Report what you found.");
+  expect(await h.dispatch(h.prompt(), { parentThreadId: "thr_manager", requestedExecution: { providerId: "claude-code", model: "model-a" } })).toEqual({ action: "proceed" });
+  for (const text of [h.instructions(), h.instructions()]) {
+    expect(text).toContain("Your role is scout.");
+    expect(text).toContain("Report what you found.");
+  }
+  expect(h.rows("tokens")).toBe(0);
 });
 
 it("counts the starts and refusals in the report and in launch activity", async () => {

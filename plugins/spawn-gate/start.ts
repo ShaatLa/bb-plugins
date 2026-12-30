@@ -195,7 +195,7 @@ export type StartPreview = {
 export const wrongModeMessage = "start requires Script or Card mode. In Instruction mode, follow the configured instructions and call the spawn-gate mint RPC";
 const unrecorded = { record: () => {}, recordRoleGrantEvent: () => {}, recordSelection: () => {} };
 
-export function createStart(bb: BbPluginApi, mint: (request: { projectId: string; parentThreadId: string; brief: string; activeCardAttemptId?: string; verifiedCardAdmission?: boolean; verifiedManagerAdmission?: boolean }) => Promise<{ prompt: string; token: string }>, policy: (id: string) => { method: string; script: string; remote: string; branch: string; machine: string; modelTiers: ModelTiers; templateFile: string }, revoke: (token: string) => void, metrics: Pick<Awaited<ReturnType<typeof createMetrics>>, "record" | "recordRoleGrantEvent" | "recordSelection">, resolveSource: ResolveProcessSource, _legacyThreshold?: () => Promise<number>, ledger?: ReturnType<typeof createActiveCardLedger>, activity?: LaunchActivity) {
+export function createStart(bb: BbPluginApi, mint: (request: { projectId: string; parentThreadId: string; brief: string; activeCardAttemptId?: string; verifiedCardAdmission?: boolean; verifiedManagerAdmission?: boolean; sessionRole?: string }) => Promise<{ prompt: string; token: string }>, policy: (id: string) => { method: string; script: string; remote: string; branch: string; machine: string; modelTiers: ModelTiers; templateFile: string }, revoke: (token: string) => void, metrics: Pick<Awaited<ReturnType<typeof createMetrics>>, "record" | "recordRoleGrantEvent" | "recordSelection">, resolveSource: ResolveProcessSource, _legacyThreshold?: () => Promise<number>, ledger?: ReturnType<typeof createActiveCardLedger>, activity?: LaunchActivity) {
   const activeCards = createActiveCards(bb.sdk);
   const controller = new AbortController();
   bb.onDispose(() => controller.abort());
@@ -258,7 +258,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       let cardScope: { taskId: string; workBoardProjectId: string; bbProjectId: string; role: string; cardKey: string } | undefined;
       let refreshCard: ((readSignal?: AbortSignal) => Promise<void>) | undefined;
       let refreshParentRole: (() => Promise<void>) | undefined;
-      let managerSuccessor = false;
+      let cardlessRole: string | undefined;
       let refreshBuilderAuthority: (() => Promise<void>) | undefined;
       const checkCard = async (card: WorkBoardCard, role: string, env: Awaited<ReturnType<typeof builderEnvironment>>, requireParentRole = false) => {
         requireOpenCard(card);
@@ -321,9 +321,9 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         capture();
         if (preview) preview.rolePath = card.rolePath;
         missingRoleGrants = card.missingRoleGrants;
-        managerSuccessor = "managerSuccessor" in card && card.managerSuccessor === true;
-        if (managerSuccessor) {
-          if (request.workBoardLaunchId) throw new StartRefusal("invalid_arguments", "A manager successor cannot use a Work Board launch ID.");
+        cardlessRole = "cardlessRole" in card ? card.cardlessRole : undefined;
+        if (cardlessRole) {
+          if (request.workBoardLaunchId) throw new StartRefusal("invalid_arguments", "A start without a card cannot use a Work Board launch ID.");
           refreshBuilderAuthority = async () => {
             if (!callerThreadId) throw new StartRefusal("card_parent_role_unverified", "The caller and parent must be the current linked tracker manager; CLI thread context is required.");
             const manager = await readLinkedProjectManager(bb.sdk, request.projectId, signal).catch((error: Error) => { throw new StartRefusal("card_parent_role_unverified", `Cannot verify the linked tracker and its live manager. ${error.message}`); });
@@ -332,7 +332,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
               throw new StartRefusal("card_parent_role_forbidden", "No manager is set in the linked tracker (manager_not_set). Set one in Work Board.");
             }
             if (manager.manager.threadId !== callerThreadId || callerThreadId !== request.parentThreadId) {
-              throw new StartRefusal("card_parent_role_forbidden", "Only the current linked tracker manager can start a manager successor, with itself as the parent.");
+              throw new StartRefusal("card_parent_role_forbidden", "Only the current linked tracker manager can start a session without a card, with itself as the parent.");
             }
           };
           await refreshBuilderAuthority();
@@ -453,7 +453,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           throw error;
         }
       }
-      if (source?.cardAdmissionRequired && !managerSuccessor && (!cardScope || !refreshParentRole)) throw cardAdmissionRequired();
+      if (source?.cardAdmissionRequired && !cardlessRole && (!cardScope || !refreshParentRole)) throw cardAdmissionRequired();
       if (build.spawn.parentThreadId !== request.parentThreadId) throw new StartRefusal("invalid_builder_output", "Builder parent must match the requested parent. Copy parentThreadId from the builder stdin into spawn.parentThreadId");
       try { applyTiers(build.spawn, build.providerPolicy?.eligible ?? [], rules.modelTiers); }
       catch (error) {
@@ -695,7 +695,9 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         projectId: request.projectId, parentThreadId: request.parentThreadId,
         brief: marker ? `${build.brief}\n\n${marker}` : build.brief,
         ...(attemptId ? { activeCardAttemptId: attemptId } : {}),
-        ...(source?.cardAdmissionRequired ? (managerSuccessor ? { verifiedManagerAdmission: true } : { verifiedCardAdmission: true }) : {}),
+        ...(source?.cardAdmissionRequired ? (cardlessRole ? { verifiedManagerAdmission: true } : { verifiedCardAdmission: true }) : {}),
+        // A card session's role comes from its ledger row; without a card the admission carries it.
+        ...(cardlessRole && cardlessRole !== "manager" ? { sessionRole: cardlessRole } : {}),
       }).catch(async error => {
         await settleNoStart("dispatching");
         throw error;

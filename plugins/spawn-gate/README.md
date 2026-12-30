@@ -347,6 +347,25 @@ project's checkout, or in its own worktree for a `worktree` role. Add this key
 only after installing this version. See
 [START-CONTRACT.md](START-CONTRACT.md#starts-without-a-card).
 
+The project's current manager can also start a role without a card, for
+example to have a question researched in a separate session. Permit it for an
+exact role in the template:
+
+```json
+"roles": {"scout": {"cardlessManager": true}}
+```
+
+```sh
+bb agent-spawn-gate start --project proj_example -- --role scout --tier standard --effort medium --task "Find out why the export is slow"
+```
+
+Only that manager can run it, from its own session, and it becomes the parent
+and receives the final answer. The role's tiers, provider limits and role file
+apply as for a card, and the session takes no place among the active cards. Add
+the key only after installing 0.63.0: an older version refuses the whole
+template. See
+[START-CONTRACT.md](START-CONTRACT.md#starts-by-the-manager-without-a-card).
+
 ## Start command and RPC
 
 ```sh

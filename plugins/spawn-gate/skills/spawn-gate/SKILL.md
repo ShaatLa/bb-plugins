@@ -114,7 +114,9 @@ or `--new-environment worktree [--base-branch NAME]`, `--permission-mode`.
 Never pass `--model` or `--provider`. A refusal names its rule; fix the
 arguments or the card, not the template.
 
-Only the current manager's successor starts without `--card`, and there
+Only the project's current manager starts without `--card`, from its own
+session: its successor, or a role whose template entry sets
+`"cardlessManager": true` (the answer comes back to the manager). There
 `--brief-file` adds to `--task` instead of replacing it:
 `bb agent-spawn-gate start -- --role manager --tier standard --effort medium --task "Manage the project"`.
 

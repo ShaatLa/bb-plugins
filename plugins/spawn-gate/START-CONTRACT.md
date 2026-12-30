@@ -250,7 +250,7 @@ Arguments after `--`, each at most once:
 The role is one word (`^[a-z][a-z0-9-]{0,31}$`). `--model` and `--provider` are
 refused: the tier sets both. `--brief-file` is an absolute path on the bb
 server to a UTF-8 file of at most 100 KB; its text replaces `--task` in the
-brief. Without `--card` (a [cardless manager successor](#cardless-manager-successor)),
+brief. Without `--card` (a [start by the manager](#starts-by-the-manager-without-a-card)),
 its text is added after `--task` and does not replace it.
 
 The template starts with a `---` line, a strict JSON object and another `---`
@@ -265,6 +265,7 @@ line; the brief template follows. See [examples/card/brief.md](examples/card/bri
 | `roles.<role>` | `worktree` (always a new managed worktree), `tiers` (only these `tier` or `tier:effort` values), `aboveTiers` (need `--reason`). `roles["*"]` gives defaults; a role's own entry replaces them field by field. See also the exact-role `grants` field below. |
 | `providers.<providerId>` | `roles` that may start it and a forced `permissionMode`. |
 | `roles.<role>.cardlessPlugins` | 1-16 plugin ids that may start the role without a card (see Starts without a card). Exact roles only: `roles["*"]` with it is `invalid_template`. |
+| `roles.<role>.cardlessManager` | `true` lets the project's current manager start the role without a card (see [Starts by the manager without a card](#starts-by-the-manager-without-a-card)). Exact roles only: `roles["*"]` with it is `invalid_template`. |
 | `taskRoles` | Up to 16 `{pattern, role}`: a case-insensitive JavaScript regular expression on `--task` and the brief file that requires the role. |
 | `quotaLimits` | Ignored legacy compatibility input. |
 
@@ -798,8 +799,17 @@ rejects the request, and the start is refused as
 That includes `unknown_method`: a request with recipient fields never uses the
 legacy limit fallback.
 
-### Cardless manager successor
+### Starts by the manager without a card
 
-In Card mode, the linked tracker's current manager can use `bb agent-spawn-gate start --project proj_example -- --role manager --tier standard --effort medium --task "Manage the project"` without `--card`. The CLI-supplied thread context and the parent must both identify that manager; the context is caller-supplied, not authenticated process identity. RPC starts without that context are refused. Another session, or any session while no manager is set, gets `card_parent_role_forbidden`; missing context or an unreadable manager gets `card_parent_role_unverified`. `--dry-run` before `--` performs the same authority checks without minting or spawning. Work Board launch IDs and `--plan-part` are unavailable on this path. Assign the successor as manager in Work Board separately.
+In Card mode, the linked tracker's current manager can start two kinds of session without `--card`:
 
-The template's front matter supplies role and provider policy and spawn settings. Its title, body, role grants and required card sections apply to card-backed starts only; the successor receives the fixed title `Project manager` and a brief built from the supplied task, available role file and non-card context. Supplying a card follows the ordinary card path.
+- a successor: `bb agent-spawn-gate start --project proj_example -- --role manager --tier standard --effort medium --task "Manage the project"`;
+- a role whose template entry sets `cardlessManager`, such as a session that researches a question: `"roles": {"scout": {"cardlessManager": true}}` and `bb agent-spawn-gate start --project proj_example -- --role scout --tier standard --effort medium --task "Find out why the export is slow"`.
+
+Any other role without `--card` is refused as `invalid_arguments`. An installed version older than 0.63.0 refuses a whole template that has `cardlessManager` as `invalid_template`, so add the key only after the upgrade.
+
+The CLI-supplied thread context and the parent must both identify the manager; the context is caller-supplied, not authenticated process identity. RPC starts without that context are refused. Another session, or any session while no manager is set, gets `card_parent_role_forbidden`; missing context or an unreadable manager gets `card_parent_role_unverified`. `--dry-run` before `--` performs the same authority checks without minting or spawning. Work Board launch IDs and `--plan-part` are unavailable on this path. No card is read, attached or reserved, so the session takes no place among the active cards.
+
+The template's front matter supplies role and provider policy and spawn settings: `tiers`, `aboveTiers` (with `--reason`), `providers`, `taskRoles` and `worktree` apply as for a card. Its title, body, role grants and required card sections apply to card-backed starts only. The brief is the `--task` text, then the `--brief-file` text, the role file path and the non-card arguments. `--brief-file` is read the same way as for a card.
+
+A successor gets the fixed title `Project manager` and the template's `parentNotifications`. Assign it as manager in Work Board separately. A `cardlessManager` role gets the title `<role>: <first line of --task>`, always reports its final answer to the manager (`parentNotifications: auto`), and receives the configured `roleFiles.<role>` text in its instructions as a card session does, also after compaction. Supplying a card follows the ordinary card path.

@@ -2471,6 +2471,33 @@ it("authorizes only the live linked manager for a cardless successor and recheck
   expect(rpc.mock.calls.every(([arg]) => ["projectManager.v1"].includes(arg.method))).toBe(true);
 });
 
+it("lets only the live linked manager start a permitted role without a card or an active card", async () => {
+  const f = await cardFixture("card", { roles: { scout: { cardlessManager: true } } }, true, true);
+  f.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, projectId: f.request.projectId, environmentId: "env_example" }));
+  f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
+  let manager = "thr_parent", calls = 0, replace = false;
+  const rpc = vi.fn(async ({ method }: { method: string }) => {
+    if (method !== "projectManager.v1") throw new Error(`Unexpected Work Board operation ${method}`);
+    if (++calls > 1 && replace) manager = "thr_other";
+    return managerAnswer(manager);
+  });
+  f.harness.sdk.stub("plugins.callRpc", rpc);
+  const request = { ...f.request, args: ["--role", "scout", "--tier", "standard", "--effort", "medium", "--task", "Find the slow step"] };
+  await expect(f.start(request, undefined, true)).rejects.toMatchObject({ reasonCode: "card_parent_role_unverified" });
+  await expect(f.start(request, undefined, true, "thr_other")).rejects.toMatchObject({ reasonCode: "card_parent_role_forbidden", message: expect.stringContaining("without a card") });
+  await expect(f.start({ ...request, parentThreadId: "thr_other" }, undefined, true, "thr_parent")).rejects.toMatchObject({ reasonCode: "card_parent_role_forbidden" });
+  await expect(f.start({ ...request, workBoardLaunchId: "00000000-0000-4000-8000-000000000001" }, undefined, true, "thr_parent")).rejects.toMatchObject({ reasonCode: "invalid_arguments" });
+  calls = 0; replace = true;
+  await expect(f.start(request, undefined, true, "thr_parent")).rejects.toMatchObject({ reasonCode: "card_parent_role_forbidden" });
+  replace = false; manager = "thr_parent";
+  expect(f.mint).not.toHaveBeenCalled();
+  expect(await f.start(request, undefined, true, "thr_parent")).toMatchObject({ threadId: "thr_child" });
+  expect(f.mint).toHaveBeenCalledWith({ projectId: f.request.projectId, parentThreadId: "thr_parent", brief: "Find the slow step\n",
+    verifiedManagerAdmission: true, sessionRole: "scout" });
+  expect(f.spawn).toHaveBeenCalledWith(expect.objectContaining({ parentThreadId: "thr_parent", parentNotifications: "auto", title: "scout: Find the slow step" }));
+  expect(f.ledger!.pending()).toEqual([]);
+});
+
 it("uses decision RPC once, falls back only for a missing method, and refuses broken responses", async () => {
   const f = await builderStartFixture();
   const original = f.call.getMockImplementation()!;

@@ -314,6 +314,37 @@ it("builds a cardless manager from the task without the card template", async ()
   await refusal(buildFromCard(context(args.map(x => x === "manager" ? "executor" : x))), "invalid_arguments", "Pass --card");
 });
 
+it("builds a start without a card for a role whose template entry permits the manager", async () => {
+  const roles = { ...rules.roles, scout: { cardlessManager: true, tiers: ["mid:medium", "high:high"] } };
+  const permitted = (args: string[]) => context(args, { readTemplate: async () => template({ ...rules, roles, parentNotifications: "stuck" }),
+    showCard: async () => { throw new Error("unexpected card lookup"); }, processFileExists: async () => true });
+  const args = ["--role", "scout", "--tier", "mid", "--effort", "medium", "--task", "Find the slow step"];
+  const result = await buildFromCard(permitted(args));
+  expect(result).toMatchObject({ cardlessRole: "scout", rolePath: "docs/roles/scout.md" });
+  expect(result.build.brief).toBe("Find the slow step\n\nRole file: /srv/process/docs/roles/scout.md\n");
+  expect(result.build.spawn).toEqual({ parentThreadId: "thr_parent", tier: "mid", reasoningLevel: "medium", parentNotifications: "auto", title: "scout: Find the slow step" });
+  expect(result.build.providerPolicy).toEqual({ eligible: [{ providerId: "codex", tier: "mid" }] });
+
+  const root = await mkdtemp(join(tmpdir(), "spawn-card-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, "brief.md");
+  await writeFile(file, "Read the export logs.\n");
+  expect((await buildFromCard(permitted([...args, "--brief-file", file]))).build.brief)
+    .toContain("Find the slow step\n\nRead the export logs.\n\nRole file:");
+
+  const changed = (from: string, to: string) => permitted(args.map(value => value === from ? to : value));
+  await refusal(buildFromCard(changed("medium", "high")), "tier_not_allowed", "A scout may start only");
+  const high = args.map(value => value === "mid" ? "high" : value === "medium" ? "high" : value);
+  await refusal(buildFromCard(permitted(high)), "reason_required", "--reason");
+  expect((await buildFromCard(permitted([...high, "--reason", "Hard question"]))).build.brief).toContain("Reason: Hard question");
+  await refusal(buildFromCard(context([...args.map(value => value === "mid" ? "local" : value)], { readTemplate: async () => template({ ...rules, roles: { scout: { cardlessManager: true } } }) })),
+    "provider_not_allowed", "starts only: executor");
+  await refusal(buildFromCard(permitted([...args, "--plan-part", "Goal"])), "invalid_arguments", "Pass --card");
+  await refusal(buildFromCard(changed("scout", "reader")), "invalid_arguments", "cardlessManager");
+  await refusal(buildFromCard(context(args, { readTemplate: async () => template({ ...rules, roles: { scout: { cardlessManager: false } } }) })),
+    "invalid_arguments", "Pass --card");
+});
+
 it("directs ordered tier requests to the tier launch RPC", async () => {
   await refusal(buildFromCard(context(base, { tiers: { mid: ["codex/model-a", "claude-code/model-b"] } })), "ordered_tier_requires_rpc", "tiers.start.v1");
 });
@@ -324,5 +355,6 @@ it("permits a start without a card on an exact role only", () => {
   for (const [roles, message] of [
     [{ "*": { cardlessPlugins: ["slack"] } }, "requires an exact role"],
     [{ responder: { cardlessPlugins: [] } }, "roles.responder.cardlessPlugins"],
+    [{ "*": { cardlessManager: true } }, "requires an exact role"],
   ] as const) expect(() => parse(roles)).toThrow(message);
 });
