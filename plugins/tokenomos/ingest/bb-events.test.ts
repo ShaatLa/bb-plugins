@@ -2,12 +2,13 @@ import Database from 'better-sqlite3';
 import { beforeEach, afterEach, it, expect, vi } from 'vitest';
 import type { PluginBbSdk, PluginLogger } from '@get-bb/plugin-sdk';
 import { readFileSync } from 'node:fs';
-import { type UsageRow, BACKFILLED, ESTIMATED, RECOVERED } from '../contract';
+import { type UsageRow, BACKFILLED, ESTIMATED, RECOVERED, bandOf } from '../contract';
 import { MIGRATIONS } from '../store/schema';
+import { compactionsInRange } from '../store/read';
 import { costUsd } from '../pricing/price';
 import { createStore } from '../store/write';
 import { createBbEvents, onRowsApplied } from './bb-events';
-import { createCompactions } from './compactions';
+import { createCompactions, recomputeCrossCompactions } from './compactions';
 
 type Event={id:string;seq:number;createdAt:number;scope:{kind:'thread'}|{kind:'turn';turnId:string};type:string;data:unknown};
 let db:Database.Database, events:Event[], seq:number, time:number;
@@ -227,4 +228,79 @@ it('recomputes adjacent and empty compaction intervals in one pass, keeping the 
  // Older raw calls are pruned: the effects counted from them stay.
  db.prepare('DELETE FROM usage_raw WHERE ts<?').run(2100);
  engine.recompute('t');expect(state()).toEqual(expected);
+});
+
+it('counts band crossings as savings when model price does not change, and leaves true OpenAI 272K crossings partial',async()=>{
+ const store=createStore(db), s=source();
+ const setup=(threadId:string,provider:string,beforeTokens:number,afterTokens:number)=>{
+  db.prepare('INSERT OR REPLACE INTO threads(id,provider_id,project_id) VALUES (?,?,?)').run(threadId,provider,'p');
+  db.prepare('INSERT INTO compactions(id,thread_id,at,seq,before_tokens,after_tokens,before_known,after_known,own_cost_known) VALUES (?,?,?,?,?,?,1,1,1)')
+    .run(`cmp:${threadId}`,threadId,2000,1,beforeTokens,afterTokens);
+ };
+ // Claude Sonnet 5.6 crossing 100K (80K + 50K = 130K) and Claude Opus 5.6 crossing 272K (200K + 100K = 300K)
+ setup('t-claude-100','claude-code',60_000,10_000);
+ setup('t-claude-272','claude-code',120_000,20_000);
+ // OpenAI gpt-6.1-terra crossing 100K (80K + 50K = 130K) vs gpt-6.2-sol crossing 272K (200K + 100K = 300K)
+ setup('t-openai-100','codex',60_000,10_000);
+ setup('t-openai-272','codex',120_000,20_000);
+
+ const repeat=(n:number,fn:(i:number)=>UsageRow)=>Array.from({length:n},(_,i)=>fn(i));
+ const rows: UsageRow[] = [
+  row({key:'c100-0',threadId:'t-claude-100',ts:1000,model:'claude-sonnet-5-6',promptTokens:50_000,band:bandOf(50_000)}),
+  ...repeat(10,i=>row({key:`c100-${i+1}`,threadId:'t-claude-100',ts:3000+i,model:'claude-sonnet-5-6',promptTokens:80_000,band:bandOf(80_000)})),
+  row({key:'c272-0',threadId:'t-claude-272',ts:1000,model:'claude-opus-5-6',promptTokens:110_000,band:bandOf(110_000)}),
+  ...repeat(10,i=>row({key:`c272-${i+1}`,threadId:'t-claude-272',ts:3000+i,model:'claude-opus-5-6',promptTokens:200_000,band:bandOf(200_000)})),
+  row({key:'o100-0',threadId:'t-openai-100',ts:1000,provider:'codex',model:'gpt-6.1-terra',promptTokens:50_000,band:bandOf(50_000)}),
+  ...repeat(10,i=>row({key:`o100-${i+1}`,threadId:'t-openai-100',ts:3000+i,provider:'codex',model:'gpt-6.1-terra',promptTokens:80_000,band:bandOf(80_000)})),
+  row({key:'o272-0',threadId:'t-openai-272',ts:1000,provider:'codex',model:'gpt-6.2-sol',promptTokens:110_000,band:bandOf(110_000)}),
+  row({key:'o272-1',threadId:'t-openai-272',ts:3000,provider:'codex',model:'gpt-6.2-sol',promptTokens:200_000,band:bandOf(200_000)}),
+ ];
+ store.applyRows(rows);
+ s.onRowsApplied(rows);
+
+ const effectOf=(id:string)=>db.prepare('SELECT calls_hit,calls_miss,calls_cross FROM compaction_effect WHERE compaction_id=?').get(`cmp:${id}`);
+ expect(effectOf('t-claude-100')).toEqual({calls_hit:10,calls_miss:0,calls_cross:0});
+ expect(effectOf('t-claude-272')).toEqual({calls_hit:10,calls_miss:0,calls_cross:0});
+ expect(effectOf('t-openai-100')).toEqual({calls_hit:10,calls_miss:0,calls_cross:0});
+ expect(effectOf('t-openai-272')).toEqual({calls_hit:0,calls_miss:0,calls_cross:1});
+
+ const est = compactionsInRange(db,'week',{},4000).items;
+ const byId = Object.fromEntries(est.map(i=>[i.threadId,i.saving]));
+ expect(byId['t-claude-100'].partial).toBe(false);
+ expect(byId['t-claude-100'].usd!).toBeGreaterThan(0);
+ expect(byId['t-claude-272'].partial).toBe(false);
+ expect(byId['t-claude-272'].usd!).toBeGreaterThan(0);
+ expect(byId['t-openai-100'].partial).toBe(false);
+ expect(byId['t-openai-100'].usd!).toBeGreaterThan(0);
+ expect(byId['t-openai-272']).toMatchObject({partial:true,tokens:100_000});
+ expect(byId['t-openai-272'].usd!).toBeLessThan(0);
+
+ // Recompute produces identical results.
+ createCompactions(db,store,()=>time,false).recompute('t-claude-100');
+ createCompactions(db,store,()=>time,false).recompute('t-openai-272');
+ expect(effectOf('t-claude-100')).toEqual({calls_hit:10,calls_miss:0,calls_cross:0});
+ expect(effectOf('t-openai-272')).toEqual({calls_hit:0,calls_miss:0,calls_cross:1});
+});
+
+it('recomputeCrossCompactions updates stored compactions with raw rows and leaves pruned ones intact',()=>{
+ const store=createStore(db);
+ const raw=db.prepare("INSERT INTO usage_raw(key,ts,thread_id,provider,model,tier,prompt_tokens,band) VALUES (?,?,?,?,?,?,?,?)");
+ const cmp=db.prepare("INSERT INTO compactions(id,thread_id,at,seq,before_tokens,after_tokens,before_known,after_known,own_cost_known) VALUES (?,?,?,?,?,?,1,1,1)");
+ const eff=db.prepare("INSERT INTO compaction_effect(compaction_id,model,tier,band,calls_hit,calls_miss,calls_cross,first_gap_hit,overhead_fresh_in) VALUES (?,?,?,?,?,?,?,?,?)");
+ // Thread with raw data: legacy calls_cross=1 on claude-opus-5-6 across 272K
+ raw.run('r0',1000,'t1','claude-code','claude-opus-5-6','standard',120_000,bandOf(120_000));
+ raw.run('r1',3000,'t1','claude-code','claude-opus-5-6','standard',200_000,bandOf(200_000));
+ cmp.run('c1','t1',2000,1,200_000,20_000);
+ eff.run('c1','claude-opus-5-6','standard',1,0,0,1,1,100);
+ // Thread with pruned raw data: stays untouched
+ cmp.run('c-old','t-old',2000,1,200_000,20_000);
+ eff.run('c-old','claude-opus-5-6','standard',1,0,0,4,0,50);
+
+ expect(recomputeCrossCompactions(db,store,()=>time)).toBe(1);
+ expect(db.prepare("SELECT calls_hit,calls_miss,calls_cross,first_gap_hit,overhead_fresh_in FROM compaction_effect WHERE compaction_id='c1'").get())
+   .toEqual({calls_hit:1,calls_miss:0,calls_cross:0,first_gap_hit:1,overhead_fresh_in:100});
+ expect(db.prepare("SELECT calls_hit,calls_miss,calls_cross,overhead_fresh_in FROM compaction_effect WHERE compaction_id='c-old'").get())
+   .toEqual({calls_hit:0,calls_miss:0,calls_cross:4,overhead_fresh_in:50});
+ // Second run is a no-op because the cursor is set.
+ expect(recomputeCrossCompactions(db,store,()=>time)).toBe(0);
 });

@@ -105,6 +105,29 @@ export function ratesFor(
 }
 
 /**
+ * Whether a model's rates are identical across two prompt-size bands for a tier.
+ * Unpriced models or tiers return `false` so band crossings stay conservative.
+ */
+export function sameRatesAcrossBands(
+  model: string,
+  tier: string,
+  bandA: number,
+  bandB: number,
+): boolean {
+  if (bandA === bandB) return true;
+  const rA = ratesFor(model, tier, bandA);
+  const rB = ratesFor(model, tier, bandB);
+  if (!rA || !rB) return false;
+  return (
+    rA.input === rB.input &&
+    rA.output === rB.output &&
+    rA.cacheRead === rB.cacheRead &&
+    rA.cacheWriteShort === rB.cacheWriteShort &&
+    rA.cacheWriteLong === rB.cacheWriteLong
+  );
+}
+
+/**
  * Compute the USD cost for a set of token usages.
  * Returns `null` when the model/tier combination is unknown.
  */

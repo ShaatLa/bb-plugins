@@ -9,6 +9,7 @@ import { createStore } from "./store/write";
 import { createClaudeSource } from "./ingest/claude";
 import { createCodexSource } from "./ingest/codex";
 import { createBbEvents } from "./ingest/bb-events";
+import { recomputeCrossCompactions } from "./ingest/compactions";
 import { createExtSource } from "./ingest/ext";
 import { createScheduler } from "./ingest/scheduler";
 import { registerRpc } from "./rpc";
@@ -28,6 +29,7 @@ export default function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define(SETTINGS);
 
   const store = createStore(db);
+  recomputeCrossCompactions(db, store);
   const scheduler=createScheduler({ bb, db, store, settings,
     files: {
       'claude-file': createClaudeSource({ store, db, root: process.env.TOKENOMOS_CLAUDE_ROOT }),

@@ -5,6 +5,7 @@ import {
   parseOverrides,
   ratesFor,
   resolveModel,
+  sameRatesAcrossBands,
 } from "./price";
 
 describe("costUsd — Opus 5.5", () => {
@@ -246,5 +247,35 @@ describe("BAND_EDGES invariant", () => {
     // We import something to ensure the module is loaded.
     // Just verify the check works by importing.
     expect(true).toBe(true);
+  });
+});
+
+describe("sameRatesAcrossBands", () => {
+  test("Claude Opus/Sonnet keep identical rates across 100K and 272K bands", () => {
+    for (const model of ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-6[1m]", "claude-sonnet-5-6-20260101"]) {
+      expect(sameRatesAcrossBands(model, "standard", 0, 1)).toBe(true);
+      expect(sameRatesAcrossBands(model, "standard", 1, 2)).toBe(true);
+      expect(sameRatesAcrossBands(model, "standard", 0, 2)).toBe(true);
+    }
+    expect(sameRatesAcrossBands("claude-opus-5-6", "fast", 0, 2)).toBe(true);
+  });
+
+  test("OpenAI models keep identical rates across 100K and differ at 272K", () => {
+    for (const model of ["gpt-6.1-terra", "gpt-6.2-sol"]) {
+      expect(sameRatesAcrossBands(model, "standard", 0, 1)).toBe(true);
+      expect(sameRatesAcrossBands(model, "standard", 1, 2)).toBe(false);
+      expect(sameRatesAcrossBands(model, "standard", 0, 2)).toBe(false);
+    }
+  });
+
+  test("Haiku 5.5 differs at 100K and keeps identical long rates across 272K", () => {
+    expect(sameRatesAcrossBands("claude-haiku-5-5", "standard", 0, 1)).toBe(false);
+    expect(sameRatesAcrossBands("claude-haiku-5-5", "standard", 1, 2)).toBe(true);
+  });
+
+  test("unpriced model or tier is conservative across distinct bands", () => {
+    expect(sameRatesAcrossBands("unknown-model", "standard", 0, 0)).toBe(true);
+    expect(sameRatesAcrossBands("unknown-model", "standard", 0, 1)).toBe(false);
+    expect(sameRatesAcrossBands("claude-sonnet-5-6", "fast", 0, 1)).toBe(false);
   });
 });

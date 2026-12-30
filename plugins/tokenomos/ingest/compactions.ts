@@ -1,6 +1,9 @@
 import type { Database } from "better-sqlite3";
 import { bandOf, type UsageRow } from "../contract";
+import { sameRatesAcrossBands } from "../pricing/price";
 import type { Store } from "../store/write";
+
+const CROSS_RECOMPUTE_CURSOR = "compaction-cross-v1";
 
 export type FileCompaction = { threadId: string; at: number; before: number; after: number | null; conv: ''; source: 'claude-file' | 'codex-file'; key: string };
 type Compaction = { id: string; thread_id: string; turn_id: string; at: number; seq: number; before_tokens: number; after_tokens: number; before_known: number; after_known: number; ttl_ms: number };
@@ -50,12 +53,7 @@ export function createCompactions(db: Database, store: Store, now: () => number,
         if (!c.before_known || !c.after_known || c.before_tokens<=c.after_tokens) continue;
         const previous=rows[j-1], ttl=store.getCursor<number>(`cache-ttl:${threadId}`) ?? (row.provider==='claude-code'?3_600_000:1_800_000);
         const hit=!!previous && previous.model===row.model && row.ts-previous.ts<=ttl;
-        const cross=bandOf(row.prompt_tokens+c.before_tokens-c.after_tokens)!==row.band;
-        db.prepare(`INSERT INTO compaction_effect(compaction_id,model,tier,band,calls_hit,calls_miss,calls_cross,first_gap_hit)
-          VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(compaction_id,model,tier,band) DO UPDATE SET
-          calls_hit=calls_hit+excluded.calls_hit,calls_miss=calls_miss+excluded.calls_miss,
-          calls_cross=calls_cross+excluded.calls_cross,first_gap_hit=first_gap_hit+excluded.first_gap_hit`)
-          .run(c.id,row.model,row.tier,row.band,+(!cross&&hit),+(!cross&&!hit),+cross,+(first&&hit));
+        recordCall(c, row.model, row.tier, row.band, row.prompt_tokens, hit, first);
         first=false;
       }
       overhead(c);
@@ -102,8 +100,16 @@ export function createCompactions(db: Database, store: Store, now: () => number,
     own: db.prepare("SELECT * FROM compactions WHERE thread_id=? AND turn_id=? AND at>=?"),
     latest: db.prepare("SELECT * FROM compactions WHERE thread_id=? AND at<=? ORDER BY at DESC,seq DESC LIMIT 1"),
     seen: db.prepare("INSERT OR IGNORE INTO compaction_seen(key,at) VALUES (?,?)"),
+    addEffect: db.prepare(`INSERT INTO compaction_effect(compaction_id,model,tier,band,calls_hit,calls_miss,calls_cross,first_gap_hit)
+      VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(compaction_id,model,tier,band) DO UPDATE SET
+      calls_hit=calls_hit+excluded.calls_hit,calls_miss=calls_miss+excluded.calls_miss,
+      calls_cross=calls_cross+excluded.calls_cross,first_gap_hit=first_gap_hit+excluded.first_gap_hit`),
   });
   let statements: ReturnType<typeof prepare> | undefined;
+  const recordCall = (c: Compaction, model: string, tier: string, band: number, promptTokens: number, hit: boolean, first: boolean) => {
+    const cross = !sameRatesAcrossBands(model, tier, band, bandOf(promptTokens + c.before_tokens - c.after_tokens));
+    (statements ??= prepare()).addEffect.run(c.id, model, tier, band, +(!cross && hit), +(!cross && !hit), +cross, +(first && hit));
+  };
   const applied = db.transaction((rows: UsageRow[]) => {
     const { own: ownCompactions, latest, seen } = statements ??= prepare();
     for (const row of [...rows].sort((a,b)=>a.ts-b.ts)) {
@@ -123,17 +129,35 @@ export function createCompactions(db: Database, store: Store, now: () => number,
       if (c && row.ts>=c.at && c.after_known && c.before_known && c.before_tokens>c.after_tokens) {
         const ttl = store.getCursor<number>(`cache-ttl:${row.threadId}`) ?? (row.provider==="claude-code" ? 3_600_000 : 1_800_000);
         const hit = !!previous && previous.model===row.model && row.ts>=previous.ts && row.ts-previous.ts<=ttl;
-        const cross = bandOf(row.promptTokens+c.before_tokens-c.after_tokens)!==row.band;
         const first = !db.prepare("SELECT 1 FROM compaction_effect WHERE compaction_id=? AND (calls_hit+calls_miss+calls_cross)>0 LIMIT 1").get(c.id);
-        db.prepare(`INSERT INTO compaction_effect(compaction_id,model,tier,band,calls_hit,calls_miss,calls_cross,first_gap_hit)
-          VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(compaction_id,model,tier,band) DO UPDATE SET
-          calls_hit=calls_hit+excluded.calls_hit,calls_miss=calls_miss+excluded.calls_miss,
-          calls_cross=calls_cross+excluded.calls_cross,first_gap_hit=first_gap_hit+excluded.first_gap_hit`)
-          .run(c.id,row.model,row.tier,row.band,+(!cross&&hit),+(!cross&&!hit),+cross,+(first&&hit));
+        recordCall(c, row.model, row.tier, row.band, row.promptTokens, hit, first);
       }
       if (!previous || row.ts>=previous.ts) store.setCursor(`main-call:${row.threadId}`,{ts:row.ts,model:row.model});
     }
   });
   if (register) applyEffects = applied;
   return { resolve, upsert, recompute, onRowsApplied: applied };
+}
+
+/**
+ * Recomputes stored compactions that still have raw calls when price-band crossing rules change.
+ * Older compactions whose raw calls were pruned stay untouched.
+ */
+export function recomputeCrossCompactions(db: Database, store: Store, now: () => number = Date.now): number {
+  if (store.getCursor<boolean>(CROSS_RECOMPUTE_CURSOR)) return 0;
+  return db.transaction(() => {
+    const threads = db.prepare(`
+      SELECT DISTINCT c.thread_id
+      FROM compactions c
+      JOIN compaction_effect e ON e.compaction_id = c.id
+      WHERE e.calls_cross > 0
+        AND EXISTS (SELECT 1 FROM usage_raw r WHERE r.thread_id = c.thread_id AND r.conv = '' AND r.ts >= c.at)
+    `).all() as { thread_id: string }[];
+    if (threads.length) {
+      const compactions = createCompactions(db, store, now, false);
+      for (const { thread_id } of threads) compactions.recompute(thread_id);
+    }
+    store.setCursor(CROSS_RECOMPUTE_CURSOR, true);
+    return threads.length;
+  })();
 }
