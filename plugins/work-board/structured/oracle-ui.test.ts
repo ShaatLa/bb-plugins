@@ -231,7 +231,10 @@ describe("back to the owner", () => {
     const check = () => f.check({ ui: true, mockup: f.attach() });
     const declined = await check();
     await f.delivered(declined.id);
-    expect((await f.answer(UI, declined, null, { cannotDecide: true })).isError).toBeUndefined();
+    const result = await f.answer(UI, declined, null, { cannotDecide: true, answerText: "Could not open" });
+    expect(JSON.parse(result.content[0]!.text)).toMatchObject({ routing: "owner", opinion: "saved" });
+    const listed = (await f.structured.handlers.listQuestions({ taskId: f.card.id })).questions.find(q => q.id === declined.id);
+    expect(listed?.opinion).toMatchObject({ audience: "ui", cannotDecide: true, answerText: "Could not open" });
     expect(f.route(declined.id)).toMatchObject({ state: "released", reason: "cannot_decide" });
     open(f, declined.id);
 

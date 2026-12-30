@@ -77,10 +77,10 @@ describe("autonomous Oracle routing", () => {
     const [sent] = f.sends();
     expect(sent).toMatchObject({ threadId: ORACLE, mode: "queue-if-active" });
     const [compact, spacious] = question.options;
-    expect(sent!.input[0]!.text).toBe(`[bb message from plugin:work-board]\n\n[work-board:oracle-question:v1]\n${JSON.stringify({ cardId: f.task.id, cardKey: "EXA-1", cardTitle: "Choose a layout", questionId: question.id, revision: 1, askedByThread: "thr_asker", mode: "autonomous", prompt: "Which layout?", steps: [], selectionMode: "single", allowOther: true, options: [{ id: compact!.id, label: "Compact", recommended: false }, { id: spacious!.id, label: "Spacious", recommended: false }], answerInstructions: "Call work_board_answer_oracle_question with cardId, questionId and revision from this message. Supply selectedOptionIds using the option IDs shown, answerText, or both for a multiple-choice question. If you cannot decide, supply cannotDecide: true instead. To revise your own answer, use the revision returned by the tool. If the tool rejects the request, stop and read its error. Do not retry an old revision." })}`);
-    // The expected payload above carries the 0.222.0 instruction bytes written out, not the production constant.
+    expect(sent!.input[0]!.text).toBe(`[bb message from plugin:work-board]\n\n[work-board:oracle-question:v1]\n${JSON.stringify({ cardId: f.task.id, cardKey: "EXA-1", cardTitle: "Choose a layout", questionId: question.id, revision: 1, askedByThread: "thr_asker", mode: "autonomous", prompt: "Which layout?", steps: [], selectionMode: "single", allowOther: true, options: [{ id: compact!.id, label: "Compact", recommended: false }, { id: spacious!.id, label: "Spacious", recommended: false }], answerInstructions: "Call work_board_answer_oracle_question with cardId, questionId and revision from this message. Supply selectedOptionIds using the option IDs shown, answerText, or both for a multiple-choice question. If you cannot decide, supply cannotDecide: true to return the question to the owner; you may include selectedOptionIds and/or answerText as an opinion. With answerText alone it records the reason. To revise your own answer, use the revision returned by the tool. If the tool rejects the request, stop and read its error. Do not retry an old revision." })}`);
+    // Pin the current instruction bytes independently of the production constant.
     expect(sent!.input[0]!.text.startsWith(ORACLE_PREFIX)).toBe(true);
-    expect(ORACLE_ANSWER_INSTRUCTIONS).toBe("Call work_board_answer_oracle_question with cardId, questionId and revision from this message. Supply selectedOptionIds using the option IDs shown, answerText, or both for a multiple-choice question. If you cannot decide, supply cannotDecide: true instead. To revise your own answer, use the revision returned by the tool. If the tool rejects the request, stop and read its error. Do not retry an old revision.");
+    expect(ORACLE_ANSWER_INSTRUCTIONS).toBe("Call work_board_answer_oracle_question with cardId, questionId and revision from this message. Supply selectedOptionIds using the option IDs shown, answerText, or both for a multiple-choice question. If you cannot decide, supply cannotDecide: true to return the question to the owner; you may include selectedOptionIds and/or answerText as an opinion. With answerText alone it records the reason. To revise your own answer, use the revision returned by the tool. If the tool rejects the request, stop and read its error. Do not retry an old revision.");
     await f.delivered(question.id);
     expect(f.route(question.id)).toMatchObject({ state: "assigned", revision: 1 });
     // Held by Oracle: it is on the card, not on the owner's list, and the card keeps its pending wait.
@@ -168,7 +168,7 @@ describe("the Oracle answer tool", () => {
     const asked = await auto.ask();
     await auto.delivered(asked.question.id);
     const ids = asked.question.options.map(option => option.id);
-    for (const bad of [{ revision: 0 }, { actor: "Owner" }, { selectedOptionIds: [ids[0], ids[0]] }, { selectedOptionIds: ids }, { selectedOptionIds: ["unknown"] }, { answerText: "   " }, { cannotDecide: true, answerText: "x" }, {}])
+    for (const bad of [{ revision: 0 }, { actor: "Owner" }, { selectedOptionIds: [ids[0], ids[0]] }, { selectedOptionIds: ids }, { selectedOptionIds: ["unknown"] }, { answerText: "   " }, {}])
       expect(await auto.answer({ questionId: asked.question.id, revision: 1, ...bad })).toMatchObject({ isError: true });
     expect(auto.questionOf(asked.question.id).answeredBy).toBeNull();
   });
@@ -197,7 +197,7 @@ describe("the Oracle answer tool", () => {
     expect(JSON.parse(result.content[0]!.text)).toEqual({ questionId: question.id, revision: 1, routing: "owner" });
     expect(f.route(question.id)).toMatchObject({ state: "released", reason: "cannot_decide" });
     expect(await f.counts()).toMatchObject({ unanswered: 1, waitingOnOwner: true });
-    expect(await f.answer({ questionId: question.id, revision: 1, selectedOptionIds: [question.options[0]!.id] })).toMatchObject({ isError: true });
+    expect(JSON.parse((await f.answer({ questionId: question.id, revision: 1, selectedOptionIds: [question.options[0]!.id] })).content[0]!.text)).toMatchObject({ opinion: "saved" });
     expect(await f.answer({ questionId: question.id, revision: 1, cannotDecide: true })).toMatchObject({ isError: true });
   });
 
@@ -232,7 +232,7 @@ describe("the Oracle answer tool", () => {
     await f.call("answerQuestion", { questionId: question.id, revision: 2, selectedOptionIds: [], authorName: "You" });
     expect(f.route(question.id)).toMatchObject({ state: "released" });
     expect(await f.counts()).toMatchObject({ unanswered: 1 });
-    expect(await f.answer({ questionId: question.id, revision: 3, selectedOptionIds: [question.options[0]!.id] })).toMatchObject({ isError: true });
+    expect(JSON.parse((await f.answer({ questionId: question.id, revision: 3, selectedOptionIds: [question.options[0]!.id] })).content[0]!.text)).toMatchObject({ opinion: "saved" });
   });
 
   it("is not reachable by the CLI or generic RPC, and the CLI points the Oracle session to the tool", async () => {
@@ -291,7 +291,7 @@ describe("card closure", () => {
     expect(f.route(open.question.id)).toMatchObject({ state: "released", reason: "card_closed" });
     f.store.tasks.updateTask(f.task.id, { status: "in_progress" });
     expect(await f.counts()).toMatchObject({ unanswered: 1, waitingOnOwner: true });
-    expect(await f.answer({ questionId: open.question.id, revision: 1, selectedOptionIds: [open.question.options[0]!.id] })).toMatchObject({ isError: true });
+    expect(JSON.parse((await f.answer({ questionId: open.question.id, revision: 1, selectedOptionIds: [open.question.options[0]!.id] })).content[0]!.text)).toMatchObject({ opinion: "saved" });
     // Issuance on a closed card is not routed.
     f.store.tasks.updateTask(f.task.id, { status: "done" });
     const sends = f.sends().length;
@@ -402,12 +402,45 @@ describe("CLI advice at the saved revision", () => {
 });
 
 describe("decline", () => {
-  it("refuses cannotDecide next to any answer field, even an empty one, and changes nothing", async () => {
+  it("returns with an opinion and accepts a later opinion without changing the owner wait", async () => {
+    const f = setup();
+    const { question } = await f.ask();
+    await f.delivered(question.id);
+    const id = question.options[0]!.id;
+    const result = await f.answer({ questionId: question.id, revision: 1, cannotDecide: true, selectedOptionIds: [id], answerText: "Clearer" });
+    expect(JSON.parse(result.content[0]!.text)).toEqual({ questionId: question.id, revision: 1, routing: "owner", opinion: "saved" });
+    const before = await f.counts();
+    const comments = f.db.prepare("SELECT COUNT(*) AS n FROM comments").get();
+    const sends = f.sends().length;
+    expect((await f.viewOf(question.id) as any).opinion).toMatchObject({ selectedOptionIds: [id], answerText: "Clearer", cannotDecide: false });
+    expect(JSON.parse((await f.answer({ questionId: question.id, revision: 1, answerText: "Another view" })).content[0]!.text)).toMatchObject({ opinion: "saved" });
+    expect(await f.counts()).toEqual(before);
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM comments").get()).toEqual(comments);
+    expect(f.sends()).toHaveLength(sends);
+    expect(f.questionOf(question.id).answeredBy).toBeNull();
+    expect((await f.answer({ questionId: question.id, revision: 1, answerText: "x" }, { threadId: "thr_other", projectId: PROJECT })).content[0]!.text).toMatch(/authorized/);
+    expect((await f.answer({ questionId: question.id, revision: 2, answerText: "x" })).content[0]!.text).toMatch(/stale/);
+    f.ownerAnswered(question.id, 0);
+    expect((await f.answer({ questionId: question.id, revision: 2, answerText: "x" })).content[0]!.text).toMatch(/already has an answer/);
+  });
+
+  it("saves an opinion on an owner check without answering it", async () => {
+    const f = setup();
+    const { question } = await f.structured.handlers.createQuestion({ taskId: f.task.id, kind: "check", askedByThread: null, prompt: "Does it work?", mode: "single", options: [] } as never);
+    const before = await f.counts();
+    const result = await f.answer({ questionId: question.id, revision: question.revision, selectedOptionIds: [question.options[0]!.id], answerText: "Looks good" });
+    expect(JSON.parse(result.content[0]!.text)).toMatchObject({ opinion: "saved" });
+    expect((await f.viewOf(question.id) as any).opinion).toMatchObject({ answerText: "Looks good", cannotDecide: false });
+    expect(await f.counts()).toEqual(before);
+    expect(f.questionOf(question.id).answeredBy).toBeNull();
+  });
+
+  it("refuses invalid opinions atomically and still allows a plain return", async () => {
     const f = setup();
     const { question } = await f.ask();
     await f.delivered(question.id);
     const before = JSON.stringify(f.questionOf(question.id));
-    for (const extra of [{ selectedOptionIds: [] }, { answerText: "" }, { selectedOptionIds: [], answerText: "x" }, { selectedOptionIds: [question.options[0]!.id] }])
+    for (const extra of [{ selectedOptionIds: [] }, { answerText: "" }, { selectedOptionIds: [], answerText: "x" }])
       expect(await f.answer({ questionId: question.id, revision: 1, cannotDecide: true, ...extra })).toMatchObject({ isError: true });
     expect(f.route(question.id)).toMatchObject({ state: "assigned", reason: null });
     expect(JSON.stringify(f.questionOf(question.id))).toBe(before);
@@ -425,14 +458,14 @@ describe("binding and mode changes", () => {
     expect(f.route(question.id)).toMatchObject({ state: "released", reason: "settings_changed" });
     expect(await f.counts()).toMatchObject({ unanswered: 1, waitingOnOwner: true });
     await f.call("updateOracleBinding", { projectId: f.project.id, bbProjectId: PROJECT, threadId: ORACLE });
-    expect(await f.answer({ questionId: question.id, revision: 1, selectedOptionIds: [question.options[0]!.id] })).toMatchObject({ isError: true });
+    expect(JSON.parse((await f.answer({ questionId: question.id, revision: 1, selectedOptionIds: [question.options[0]!.id] })).content[0]!.text)).toMatchObject({ opinion: "saved" });
     // A mode switch to test also returns a held question; switching back does not revive it.
     const second = await f.ask("Second?");
     await f.delivered(second.question.id);
     await f.call("updateOracleMode", { projectId: f.project.id, mode: "test" });
     await f.call("updateOracleMode", { projectId: f.project.id, mode: "autonomous" });
     expect(f.route(second.question.id)).toMatchObject({ state: "released" });
-    expect(await f.answer({ questionId: second.question.id, revision: 1, selectedOptionIds: [second.question.options[0]!.id] })).toMatchObject({ isError: true });
+    expect(JSON.parse((await f.answer({ questionId: second.question.id, revision: 1, selectedOptionIds: [second.question.options[0]!.id] })).content[0]!.text)).toMatchObject({ opinion: "saved" });
     // Switching to autonomous applies to future revisions only.
     expect(f.route(question.id)?.state).toBe("released");
   });

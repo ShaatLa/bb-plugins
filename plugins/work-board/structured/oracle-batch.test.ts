@@ -29,8 +29,8 @@ const single = (block: Block = {}) => ORACLE_PREFIX + blockJson(block);
 
 describe("the Oracle message codec", () => {
   it("pins the instruction bytes independently of the production constant", () => {
-    expect(ORACLE_ANSWER_INSTRUCTIONS).toBe(INSTRUCTIONS_0_222_0);
-    expect(ORACLE_ANSWER_INSTRUCTIONS).toBe(`Call ${ORACLE_ANSWER_TOOL} with cardId, questionId and revision from this message. Supply selectedOptionIds using the option IDs shown, answerText, or both for a multiple-choice question. If you cannot decide, supply cannotDecide: true instead. To revise your own answer, use the revision returned by the tool. If the tool rejects the request, stop and read its error. Do not retry an old revision.`);
+    expect(parseOracleEnvelope(single({ mode: "autonomous" }))).toHaveLength(1);
+    expect(ORACLE_ANSWER_INSTRUCTIONS).toBe(`Call ${ORACLE_ANSWER_TOOL} with cardId, questionId and revision from this message. Supply selectedOptionIds using the option IDs shown, answerText, or both for a multiple-choice question. If you cannot decide, supply cannotDecide: true to return the question to the owner; you may include selectedOptionIds and/or answerText as an opinion. With answerText alone it records the reason. To revise your own answer, use the revision returned by the tool. If the tool rejects the request, stop and read its error. Do not retry an old revision.`);
   });
 
   it("pins the single-question bytes and the multi-block layout", () => {
@@ -234,7 +234,7 @@ describe.each(["test", "autonomous"] as const)("one message per card (%s mode)",
     expect(f.threads.updates).toBe(0);
     const text = f.sentTexts()[0]!;
     expect(text.startsWith(ORACLE_PREFIX)).toBe(true);
-    expect(text.slice(ORACLE_PREFIX.length)).toBe(JSON.stringify({ cardId: f.card.id, cardKey: "ATT-1", cardTitle: "Choose a layout", questionId: question.id, revision: 1, askedByThread: null, mode, prompt: "Which layout?", steps: [], selectionMode: "single", allowOther: true, options: question.options.map(option => ({ id: option.id, label: option.label, recommended: false })), answerInstructions: mode === "autonomous" ? INSTRUCTIONS_0_222_0 : ORACLE_OPINION_INSTRUCTIONS }));
+    expect(text.slice(ORACLE_PREFIX.length)).toBe(JSON.stringify({ cardId: f.card.id, cardKey: "ATT-1", cardTitle: "Choose a layout", questionId: question.id, revision: 1, askedByThread: null, mode, prompt: "Which layout?", steps: [], selectionMode: "single", allowOther: true, options: question.options.map(option => ({ id: option.id, label: option.label, recommended: false })), answerInstructions: mode === "autonomous" ? ORACLE_ANSWER_INSTRUCTIONS : ORACLE_OPINION_INSTRUCTIONS }));
     expect(text.endsWith("\n")).toBe(false);
   });
 
@@ -782,10 +782,12 @@ describe("autonomous blocks that stay in an unsent message", () => {
     await rejected(two, [1, 2]);
   });
 
-  it("rejects an answer to a block whose route went back to the owner", async () => {
-    const { f, two, rejected } = await twoBlocks();
+  it("saves an opinion when the route went back to the owner", async () => {
+    const { f, two } = await twoBlocks();
     expect(returnToOwner(f.bb, { questionId: two.id, revision: 1, generation: 1 }, "test_return")).toBe(true);
-    await rejected(two, [1]);
+    const result = await f.answerAs(f.card.id, two.id, 1, two.options[0]!.id);
+    expect(JSON.parse(result.content[0]!.text)).toMatchObject({ opinion: "saved" });
+    expect(f.structured.listQuestions(f.card.id).find(q => q.id === two.id)?.answeredBy).toBeNull();
   });
 
   it("does not let a later edit or a longer batch authorize an old revision", async () => {
