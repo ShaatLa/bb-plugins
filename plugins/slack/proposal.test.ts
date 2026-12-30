@@ -171,3 +171,102 @@ it("normalizes whitespace in proposed titles and criteria", async () => {
   await f.harness.callAgentTool("slack_answer", { action: "offer", id: job.id, title: "Report\n totals", criteria: ["Totals\n appear"], explicit: true }, { threadId: f.state.manager, projectId: project.linkedBbProjectId });
   expect(JSON.parse(f.store.row(job.id)!.proposal!)).toMatchObject({ title: "Report totals", criteria: ["Totals appear"] });
 });
+
+it.each(["task", "ignore"])("locks a final %s choice with the exact selected criteria", async (action) => {
+  const f = await offered();
+  const post = f.call.mock.calls.find(([method, body]) => method === "chat.postMessage" && JSON.stringify(body).includes("Report totals"))![1]!;
+  const message = { thread_ts: f.root, ts: "14.000001", text: post.text, blocks: post.blocks };
+  const state = { values: { ["criteria-" + f.id]: { criteria: { selected_options: [{ value: "1" }] } } } };
+  f.click(action, { message, state });
+  f.click(action, { message, state });
+  const updates = f.call.mock.calls.filter(([method]) => method === "chat.update");
+  expect(updates).toHaveLength(1);
+  const update = updates[0][1] as any;
+  expect(update).toMatchObject({ channel: f.link.channel, ts: message.ts, text: message.text });
+  expect(update.blocks[1]).toMatchObject({ text: { type: "plain_text", text: "Готово, когда\n☐ Totals appear\n☑ Totals are correct" } });
+  expect(update.blocks[1]).not.toHaveProperty("accessory");
+  expect(update.blocks[2].elements).toEqual(expect.arrayContaining([expect.objectContaining({ disabled: true, disabled_reason: { type: "plain_text", text: action === "task" ? "Выбрано: Создать задачу" : "Выбрано: Просто обсуждаем" } })]));
+  expect(update.blocks[2].elements.every((button: any) => button.disabled)).toBe(true);
+});
+
+it("keeps controls active after an empty selection and an unsubmitted modal", async () => {
+  const f = await offered();
+  const post = f.call.mock.calls.find(([method, body]) => method === "chat.postMessage" && JSON.stringify(body).includes("Report totals"))![1]!;
+  const message = { thread_ts: f.root, ts: "14.000001", text: post.text, blocks: post.blocks };
+  f.click("result", { message });
+  expect(f.call.mock.calls.some(([method]) => method === "chat.update")).toBe(false);
+  f.click("task", { message, state: { values: { ["criteria-" + f.id]: { criteria: { selected_options: [] } } } } });
+  expect(f.call.mock.calls.some(([method]) => method === "chat.update")).toBe(false);
+  expect(f.store.row(f.id)?.state).toBe("result");
+});
+
+it("creates the task only once if Slack rejects the message update", async () => {
+  const f = await offered();
+  const post = f.call.mock.calls.find(([method, body]) => method === "chat.postMessage" && JSON.stringify(body).includes("Report totals"))![1]!;
+  const message = { thread_ts: f.root, ts: "14.000001", text: post.text, blocks: post.blocks };
+  const original = f.call.getMockImplementation()!;
+  f.call.mockImplementation(async (method, args, options) => {
+    if (method === "chat.update") throw new Error("Slack unavailable");
+    return original(method, args, options);
+  });
+  f.click("task", { message });
+  f.click("task", { message });
+  await f.drain();
+  expect(f.rpc.mock.calls.filter(([call]) => call.method === "createTask")).toHaveLength(1);
+  expect(f.call.mock.calls.filter(([method]) => method === "chat.update")).toHaveLength(1);
+});
+
+it.each([false, true])("locks the originating message after modal submission (separate message: %s)", async (separate) => {
+  const f = await offered();
+  let post = f.call.mock.calls.find(([method, body]) => method === "chat.postMessage" && JSON.stringify(body).includes("Report totals"))![1]!;
+  if (separate) {
+    f.click("task", { state: { values: { ["criteria-" + f.id]: { criteria: { selected_options: [] } } } } });
+    await f.drain();
+    post = f.call.mock.calls.find(([method, body]) => method === "chat.postMessage" && String(body?.text).includes("Что должно измениться"))![1]!;
+  }
+  const message = { thread_ts: f.root, ts: "14.000001", text: post.text, blocks: post.blocks };
+  const original = f.call.getMockImplementation()!;
+  f.call.mockImplementation(async (method, args, options) => method === "conversations.replies"
+    ? { messages: [{ ts: f.root, text: "Parent without blocks" }, message] } : original(method, args, options));
+  f.click("result", { message });
+  const opened = f.call.mock.calls.filter(([method]) => method === "views.open").at(-1)![1] as any;
+  interact(f.api, f.store, identity, { type: "view_submission", team: { id: identity.team }, user: { id: "UONE" },
+    view: { callback_id: "slack_result", private_metadata: opened.view.private_metadata, state: { values: { result: { text: { value: "Custom result" } } } } } }, f.error);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const update = f.call.mock.calls.find(([method]) => method === "chat.update")?.[1] as any;
+  expect(update.ts).toBe(message.ts);
+  const buttons = update.blocks.find((block: any) => block.type === "actions").elements;
+  expect(buttons.every((button: any) => button.disabled && button.disabled_reason.text === "Выбрано: Указать результат")).toBe(true);
+  await f.drain();
+  expect(f.rpc.mock.calls.filter(([call]) => call.method === "createTask")).toHaveLength(1);
+});
+
+it.each(["result", "task", "ignore"])("finishes both offer and separate prompt after final %s", async (action) => {
+  const f = await offered();
+  const offer = f.call.mock.calls.find(([method, body]) => method === "chat.postMessage" && JSON.stringify(body).includes("Report totals"))![1]!;
+  const offerMessage = { thread_ts: f.root, ts: "14.000001", text: offer.text, blocks: offer.blocks };
+  f.click("task", { message: offerMessage, state: { values: { ["criteria-" + f.id]: { criteria: { selected_options: [] } } } } });
+  await f.drain();
+  const prompt = f.call.mock.calls.find(([method, body]) => method === "chat.postMessage" && String(body?.text).includes("Что должно измениться"))![1]!;
+  const promptMessage = { thread_ts: f.root, ts: "15.000001", text: prompt.text, blocks: prompt.blocks };
+  const unrelated = { ts: "16.000001", text: "Other offer", blocks: [{ type: "actions", elements: [{ type: "button", action_id: "task", value: "another-row", text: { type: "plain_text", text: "Other" } }] }] };
+  const original = f.call.getMockImplementation()!;
+  f.call.mockImplementation(async (method, args, options) => method === "conversations.replies"
+    ? { messages: [{ ts: f.root, text: "Plain parent" }, offerMessage, promptMessage, unrelated] } : original(method, args, options));
+  if (action === "result") {
+    f.click("result", { message: promptMessage });
+    const opened = f.call.mock.calls.filter(([method]) => method === "views.open").at(-1)![1] as any;
+    interact(f.api, f.store, identity, { type: "view_submission", team: { id: identity.team }, user: { id: "UONE" },
+      view: { callback_id: "slack_result", private_metadata: opened.view.private_metadata, state: { values: { result: { text: { value: "Custom result" } } } } } }, f.error);
+  } else {
+    f.click("criteria", { actions: [{ action_id: "criteria", block_id: "criteria-" + f.id, selected_options: [{ value: "0" }] }] });
+    f.click(action, { message: offerMessage });
+  }
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const updates = f.call.mock.calls.filter(([method]) => method === "chat.update").map(([, body]) => body as any);
+  expect(updates.map((update) => update.ts).sort()).toEqual([offerMessage.ts, promptMessage.ts]);
+  const expected = action === "result" ? "Указать результат" : action === "task" ? "Создать задачу" : "Просто обсуждаем";
+  expect(updates.every((update) => update.blocks.find((block: any) => block.type === "actions").elements.every((button: any) => button.disabled && button.disabled_reason.text === "Выбрано: " + expected))).toBe(true);
+  const criteria = updates.find((update) => update.ts === offerMessage.ts).blocks[1].text.text;
+  expect(criteria).toBe(action === "result" ? "Готово, когда\n☐ Totals appear\n☐ Totals are correct" : "Готово, когда\n☑ Totals appear\n☐ Totals are correct");
+});

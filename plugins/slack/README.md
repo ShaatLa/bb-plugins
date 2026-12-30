@@ -20,20 +20,22 @@ The plugin posts these messages in the thread, the same way in Discussion and Al
 
 | When | Message |
 | --- | --- |
-| The task is created | `Задача EXA-1 создана. Она ждёт разбора. <emoji>` The same message shows its queue position while queued, refreshed every minute, keeping the chosen emoji at the end. |
+| The task is created | `Задача EXA-1 создана. Она ждёт разбора <emoji>` The same message shows its queue position while queued, refreshed every minute, keeping the chosen emoji at the end. |
 | The task could not be created | `Не удалось создать задачу. Проверьте текст заявки.` |
 | The project requires an expected result before creating the task | `Что должно измениться, чтобы задачу можно было закрыть?` with a button |
-| The task is taken: it reaches the Planning or In progress role | `Задача EXA-1 взята в работу. <emoji>` |
-| The task reaches the Done role | `Задача EXA-1 выполнена. <emoji>` |
-| The task reaches the Canceled role, also before anyone took it | `Задача EXA-1 отменена. <emoji>` |
+| The task is taken: it reaches the Planning or In progress role | `Задача EXA-1 взята в работу <emoji>` |
+| The task reaches the Done role | `Задача EXA-1 выполнена <emoji>` |
+| The task reaches the Canceled role, also before anyone took it | `Задача EXA-1 отменена <emoji>` |
 
 Creation, taken, done and canceled messages pick one random emoji from their state set once when created, so retries and queue updates keep the same emoji. All other bot messages stay without emojis.
 
 A state message goes out when the state differs from the last one the thread was told. A return from review to In progress or from In progress to Planning sends nothing. A done or canceled task that is taken again is reported again, and so is its new outcome. The states come from the project's workflow roles, not from status names. The reason for a cancellation is never posted: a channel may have outside participants. After updating to 0.7.0, the first successful check records where each linked task stands and sends nothing about it, except a completion that was not yet reported. So a task taken or canceled between the update and that check is not reported. A task reported done before the update stays done for its thread while it is in Review: its next completion is reported only after it has been in Planning or In progress again.
 
-The answerer's posts are its answers and task offers (`Оформить задачу по этому сообщению?` in a discussion, its assessment for an alert). When it cannot answer a question that was due a reply, the thread gets `Сейчас не могу ответить. Попробуй ещё раз чуть позже.`, or for a cancelled request `Не успел ответить до отмены запроса. Если вопрос ещё актуален, задай его снова.` After a clarification promise, a failure or skip is reported even without a bot mention. Alerts threads get no failure message.
+After a final choice, the offer buttons become inactive and the criteria remain visible as a marked list. If Slack cannot update the message, the choice is still recorded.
 
-Every minute the bot checks linked tasks. At the same time as the state message it marks the first message of the thread with `:workingonit:` while the task is in Planning or In progress, and with `:white_check_mark:` when it is done. Other states, including review and cancellation, clear the bot's marks. Replies and task offers alone leave the thread unmarked. When a separate session asks the manager or hands over a discussion message, the bot marks that message with `:loading:` (or `:hourglass_flowing_sand:` if the workspace emoji is unavailable) until it is resolved. This mark is independent of task reactions. A state that comes and goes between two checks is not reported.
+The answerer's posts are its answers and task offers (`Оформить задачу по этому сообщению?` in a discussion, its assessment for an alert). When it cannot process a discussion message, even without a bot mention, the thread gets `Сейчас не могу ответить. Попробуй ещё раз чуть позже.`, or for a cancelled request `Не успел ответить до отмены запроса. Если вопрос ещё актуален, задай его снова.` A skipped message is silent unless the bot promised clarification. Alerts threads get no failure message.
+
+Every minute the bot checks linked tasks. At the same time as the state message it marks the first message of the thread with `:workingonit:` while the task is in Planning or In progress, and with `:white_check_mark:` when it is done. Other states, including review and cancellation, clear the bot's marks. Replies and task offers alone leave the thread unmarked. The bot marks each discussion message while it is being processed with `:loading:` (or `:hourglass_flowing_sand:` if the workspace emoji is unavailable) until processing finishes. This mark is independent of task reactions. A state that comes and goes between two checks is not reported.
 
 Unlinking a channel, deleting a task or moving it to another project stops updates and leaves existing reactions in place.
 

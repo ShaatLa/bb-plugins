@@ -417,7 +417,7 @@ it("adds one random state emoji once per message and preserves it across deliver
   const createdAttempt = String(f.call.mock.calls.find(([m]) => m === "chat.postMessage")?.[1]?.text);
   const createdEmoji = createdAttempt.split(" ").at(-1)!;
   expect(statusEmojis.waiting).toContain(createdEmoji);
-  expect(createdAttempt).toBe(`Задача EXA-1 создана. Она ждёт разбора. ${createdEmoji}`);
+  expect(createdAttempt).toBe(`Задача EXA-1 создана. Она ждёт разбора ${createdEmoji}`);
 
   f.call.mockClear().mockImplementation(async (method) => {
     if (method === "chat.postMessage") return { ok: true, ts: "12.000001" };
@@ -434,7 +434,7 @@ it("adds one random state emoji once per message and preserves it across deliver
   const workingAttempt = String(f.call.mock.calls[0]?.[1]?.text);
   const workingEmoji = workingAttempt.split(" ").at(-1)!;
   expect(statusEmojis.working).toContain(workingEmoji);
-  expect(workingAttempt).toBe(`Задача EXA-1 взята в работу. ${workingEmoji}`);
+  expect(workingAttempt).toBe(`Задача EXA-1 взята в работу ${workingEmoji}`);
   await f.drain();
   expect(String(f.call.mock.calls[1]?.[1]?.text)).toBe(workingAttempt);
 
@@ -445,7 +445,7 @@ it("adds one random state emoji once per message and preserves it across deliver
   const doneAttempt = String(f.call.mock.calls[0]?.[1]?.text);
   const doneEmoji = doneAttempt.split(" ").at(-1)!;
   expect(statusEmojis.done).toContain(doneEmoji);
-  expect(doneAttempt).toBe(`Задача EXA-1 выполнена. ${doneEmoji}`);
+  expect(doneAttempt).toBe(`Задача EXA-1 выполнена ${doneEmoji}`);
   await f.drain();
   expect(String(f.call.mock.calls[1]?.[1]?.text)).toBe(doneAttempt);
 
@@ -456,7 +456,7 @@ it("adds one random state emoji once per message and preserves it across deliver
   const canceledAttempt = String(f.call.mock.calls[0]?.[1]?.text);
   const canceledEmoji = canceledAttempt.split(" ").at(-1)!;
   expect(statusEmojis.canceled).toContain(canceledEmoji);
-  expect(canceledAttempt).toBe(`Задача EXA-1 отменена. ${canceledEmoji}`);
+  expect(canceledAttempt).toBe(`Задача EXA-1 отменена ${canceledEmoji}`);
   await f.drain();
   expect(String(f.call.mock.calls[1]?.[1]?.text)).toBe(canceledAttempt);
 });

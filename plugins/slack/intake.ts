@@ -205,8 +205,8 @@ export class Intake {
           "created",
           "Задача " +
             task.key +
-            " создана. Она ждёт разбора." +
-            (failures.length ? " Не удалось приложить: " + failures.join("; ") : "") +
+            " создана. Она ждёт разбора" +
+            (failures.length ? ". Не удалось приложить: " + failures.join("; ") : "") +
             " " +
             pickEmoji("waiting"),
         );
@@ -306,7 +306,7 @@ export class Intake {
         s.db.transaction(() => {
           // A thread hears of a state once in a row, and again when the task returns to it from another one.
           if (state && state !== known)
-            s.post(card, state + "-" + randomUUID(), "Задача " + task.key + " " + notices[state] + ". " + pickEmoji(state));
+            s.post(card, state + "-" + randomUUID(), "Задача " + task.key + " " + notices[state] + " " + pickEmoji(state));
           s.run("UPDATE cards SET state=? WHERE id=?", next, card.id);
         })();
       }
@@ -335,7 +335,8 @@ export class Intake {
         const position = places.get(card.id) ?? null;
         if (position === card.queue_position) continue;
         const body = JSON.parse(card.created_body) as { text: string };
-        const text = position === null ? body.text : body.text.replace("Она ждёт разбора.", `В очереди ${position}-я.`);
+        const waiting = body.text.replace(/Она ждёт разбора\.(?= [^ ]+$)/, "Она ждёт разбора");
+        const text = position === null ? waiting : waiting.replace("Она ждёт разбора", `В очереди ${position}-я`);
         try {
           await this.api.call("chat.update", { channel: link.channel, ts: card.created_ts, text, mrkdwn: false, parse: "none" });
           if (this.valid(link)) s.run("UPDATE cards SET queue_position=? WHERE id=? AND created_ts=?", position, card.id, card.created_ts);

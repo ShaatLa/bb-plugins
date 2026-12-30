@@ -479,9 +479,9 @@ it("lets any person confirm an alert's offer, once per thread, and never the bot
   const matchEmoji = (base: string, emojis: readonly string[]) =>
     expect.stringMatching(new RegExp(`^${escape(base)} (${emojis.map(escape).join("|")})$`));
   expect(statePosts).toMatchObject([
-    { thread_ts: "11.0", text: matchEmoji("Задача EXA-1 взята в работу.", statusEmojis.working) },
-    { thread_ts: "11.0", text: matchEmoji("Задача EXA-1 выполнена.", statusEmojis.done) },
-    { thread_ts: "11.0", text: matchEmoji("Задача EXA-1 отменена.", statusEmojis.canceled) },
+    { thread_ts: "11.0", text: matchEmoji("Задача EXA-1 взята в работу", statusEmojis.working) },
+    { thread_ts: "11.0", text: matchEmoji("Задача EXA-1 выполнена", statusEmojis.done) },
+    { thread_ts: "11.0", text: matchEmoji("Задача EXA-1 отменена", statusEmojis.canceled) },
   ]);
   expect(f.of("reactions.add")).toEqual([
     { channel: "CONE", timestamp: "11.0", name: "workingonit" },
@@ -601,4 +601,28 @@ it("keeps discussion available on an alert even if explicit is set", async () =>
   expect(JSON.stringify(f.posts())).toContain("Просто обсуждаем");
   f.press(job.id, "UOTHER", "11.1", "ignore");
   expect(f.rows()[0].state).toBe("ignore");
+});
+
+it("disables a final alert offer and keeps the assessment and selected criteria", async () => {
+  const f = setup();
+  f.state.dod = "on";
+  f.ingest(alert("11.0"));
+  const { id } = await f.next();
+  await f.fetch(id);
+  await f.act("offer", id, { text: "Service needs attention", title: "Restore service", criteria: ["Checks pass", "Errors stop"], explicit: false });
+  await f.drain();
+  const post = f.posts()[0]!;
+  interact(f.api, f.store, identity, {
+    type: "block_actions", team: { id: identity.team }, user: { id: "UOTHER" }, channel: { id: "CONE" }, trigger_id: "example",
+    message: { thread_ts: "11.0", ts: "12.0", text: post.text, blocks: post.blocks },
+    state: { values: { ["criteria-" + id]: { criteria: { selected_options: [{ value: "0" }] } } } },
+    actions: [{ action_id: "task", value: id }],
+  }, f.error);
+  const update = f.of("chat.update")[0] as any;
+  expect(update.text).toBe("Service needs attention");
+  expect(update.blocks[0]).toEqual((post.blocks as any[])[0]);
+  expect(update.blocks[2].text.text).toBe("Готово, когда\n☑ Checks pass\n☐ Errors stop");
+  expect(update.blocks[3].elements.every((button: any) => button.disabled && button.disabled_reason.text === "Выбрано: Создать задачу")).toBe(true);
+  await f.drain();
+  expect(f.rpc.mock.calls.filter(([r]) => r.method === "createTask")).toHaveLength(1);
 });

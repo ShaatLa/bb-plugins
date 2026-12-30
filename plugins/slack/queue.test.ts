@@ -133,3 +133,15 @@ it("stops updating the rest of a channel when the link is removed mid-pass", asy
   await f.intake.syncQueue();
   expect(f.call.mock.calls.filter(([method]) => method === "chat.update")).toHaveLength(1);
 });
+
+it.each(["Она ждёт разбора", "Она ждёт разбора."])("updates a stored creation message with %s", async (waiting) => {
+  const f = await created();
+  const text = `Задача EXA-1 создана. ${waiting} :hourglass:`;
+  f.store.run("UPDATE cards SET created_body=? WHERE id=?", JSON.stringify({ text }), f.task.id);
+  const queue = vi.spyOn(f.board, "queue").mockResolvedValue([{ taskId: f.task.id, position: 2, threadId: null }]);
+  await f.intake.syncQueue();
+  expect(f.call).toHaveBeenLastCalledWith("chat.update", expect.objectContaining({ text: "Задача EXA-1 создана. В очереди 1-я :hourglass:" }));
+  queue.mockResolvedValue([]);
+  await f.intake.syncQueue();
+  expect(f.call).toHaveBeenLastCalledWith("chat.update", expect.objectContaining({ text: "Задача EXA-1 создана. Она ждёт разбора :hourglass:" }));
+});
