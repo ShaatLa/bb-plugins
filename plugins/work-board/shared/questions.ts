@@ -52,6 +52,41 @@ export function checkGuidance(taskKey: string, existing: TaskQuestion, asked: { 
     : `A link or step changed, so this is a new state: replace it with \`${supersedeCommand(taskKey, existing)}\`.`;
 }
 
+/** One shell word on one line: the CLI prints every line of a warning on its own, so a line break is written as \n. */
+const shellWord = (value: string) => /[\r\n]/.test(value)
+  ? `$'${value.replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/\r/g, "\\r").replace(/\n/g, "\\n")}'`
+  : `'${value.replace(/'/g, "'\\''")}'`;
+
+/**
+ * A check just added is on hold behind a rejected one, so the owner does not see it. The command removes it and asks it
+ * again in the rejected check's place; it repeats everything the check was asked with.
+ */
+export function heldCheckWarning(
+  taskKey: string,
+  asked: TaskQuestion,
+  holder: Pick<TaskQuestion, "id" | "revision">,
+  number: number,
+  input: { ui?: boolean; mockup?: string; smoke?: string },
+): string {
+  const labels = asked.options.map((option) => option.label);
+  const recommended = asked.options.flatMap((option, index) => (option.recommended ? [index + 1] : []));
+  const reason = asked.options.find((option) => option.recommendationReason)?.recommendationReason;
+  const flags = [
+    `--prompt ${shellWord(asked.prompt)}`,
+    ...(asked.steps ?? []).map((step) => `--step ${shellWord(step)}`),
+    ...(labels.join("\n") === "Approve\nReject" ? [] : labels.map((label) => `--option ${shellWord(label)}`)),
+    ...(asked.mode === "multiple" ? ["--multiple"] : []),
+    ...recommended.map((index) => `--recommend ${index}`),
+    ...(reason ? [`--recommendation-reason ${shellWord(reason)}`] : []),
+    ...(input.ui ? ["--ui"] : []),
+    ...(input.mockup !== undefined ? [`--mockup ${shellWord(input.mockup)}`] : []),
+    ...(input.smoke !== undefined ? [`--smoke ${shellWord(input.smoke)}`] : []),
+  ];
+  return `This check is on hold and the owner does not see it: check ${number} (${holder.id}, revision ${holder.revision}) on ${taskKey} was rejected and holds it. If you asked it instead of that rejected check, run this command:
+bb work-board question delete ${taskKey} --question ${asked.id} --revision ${asked.revision} && bb work-board question add ${taskKey} --kind check --supersedes ${holder.id} --supersedes-revision ${holder.revision} ${flags.join(" ")}
+If it checks something else, keep it: it shows once the rejected check is replaced or reopened.`;
+}
+
 /**
  * Supersession links must be reciprocal, between checks and acyclic. Pass every question of the scope the links may span:
  * one card, or a whole tracker. A link to a question on another card is refused unless `crossCard` allows it for that

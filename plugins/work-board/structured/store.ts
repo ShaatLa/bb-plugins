@@ -3,7 +3,7 @@ import { answerIterationQuestion, drainIterationNotices, iterationQuestion } fro
 import { configuredManager } from "../attention/modes";
 import { delegatedAnswerThread } from "../shared/thread-ref";
 import { firstWords } from "../shared/first-words";
-import { assertNotPlanApproval, assertQuestionShape, assertReopenKeepsScope, assertStepsAtomic, assertStepsSingleAction, checkGuidance, isQuestionOpen, isWaitingOnOwner, normalizedPrompt, questionSnapshot, supersededRefusal } from "../shared/questions";
+import { assertNotPlanApproval, assertQuestionShape, assertReopenKeepsScope, assertStepsAtomic, assertStepsSingleAction, checkGuidance, heldCheckWarning, isQuestionOpen, isWaitingOnOwner, normalizedPrompt, questionSnapshot, supersededRefusal } from "../shared/questions";
 import { OWNER_QUESTION, UNANSWERED_QUESTION, WAITING_ON_OWNER, NEWEST_UNANSWERED } from "../db/waiting-on-owner";
 import { refreshCheckFlow } from "../db/check-flow";
 import { VISIBLE_ITERATION_QUESTION } from "../db/iteration-questions";
@@ -798,6 +798,11 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         ).run(question.id, question.taskId, JSON.stringify(question));
         recordReadiness(question, input);
         if (input.ui) saveUiMark(db, question.id, question.revision, input.mockup ?? null);
+        if (question.kind === "check" && !input.supersedes) {
+          const all = listQuestions(question.taskId);
+          const heldBy = checkFlow(all).chainOf.get(question.id)!.heldBy;
+          if (heldBy) warnings.push(heldCheckWarning(key, question, all.find((other) => other.id === heldBy.id)!, heldBy.number, input));
+        }
         // Routed in the same write as the question, so no reader sees it as the owner's before it is Oracle's.
         oracleSnapshot = captureOracle(db, question);
         syncDecisionLabel(question.taskId);

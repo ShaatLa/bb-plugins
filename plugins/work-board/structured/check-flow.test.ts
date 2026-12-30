@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { afterEach, describe, expect, it } from "vitest";
 import { createFakePluginHost, makeThreadResponse, type FakePluginHarness } from "@get-bb/plugin-sdk/testing";
 import { createStore, registerTasksApi } from "../api";
@@ -154,6 +155,69 @@ describe("holds after a failed check", () => {
     refreshCheckFlow(db, task.id);
     expect(held()).toEqual(expected);
     expect(structured.listQuestions(task.id)).toHaveLength(2);
+  });
+});
+
+describe("a new check that is held at once", () => {
+  /** The argument lists of every `bb` call in the command, as a shell reads it. */
+  const shellArgs = (command: string) => execFileSync("bash", ["-c", `bb() { printf '%s\\0' "$@" '<end>'; }\n${command}`], { encoding: "utf8" })
+    .split("<end>\0").filter(Boolean).map((call) => call.split("\0").slice(1, -1));
+  const add = async (harness: ReturnType<typeof setup>["harness"], args: string[]) => {
+    const result = await harness.runCli([...args, "--json"]);
+    expect(result.exitCode, result.stderr).toBe(0);
+    return JSON.parse(result.stdout) as { question: { id: string }; warnings: string[] };
+  };
+  const holdWarnings = (warnings: readonly string[] = []) => warnings.filter((warning) => warning.startsWith("This check is on hold"));
+
+  it("names the rejected check, and its command leaves one open check in the rejected one's place", async () => {
+    const { harness, task, ask, answer, structured, held } = setup();
+    const rejected = await ask("Does the list load?", 1);
+    await answer(rejected, [1]);
+    const prompt = `Does the owner's list load "now"\nwith $HOME, a \\ and \`ticks\`?`;
+    const result = await add(harness, ["question", "add", task.key, "--kind", "check", "--prompt", prompt, "--step", "Open the owner's list", "--option", "Yes", "--option", "No", "--multiple", "--recommend", "2", "--recommendation-reason", "It's ready", "--smoke", "Opened the list and saw all three rows."]);
+    const [warning] = holdWarnings(result.warnings);
+    expect(warning).toContain(`check 1 (${rejected.id}, revision 2) on ${task.key}`);
+    const asked = structured.listQuestions(task.id).find((question) => question.id === result.question.id)!;
+
+    const [remove, replace] = shellArgs(warning!.split("\n")[1]!);
+    expect((await harness.runCli(remove!)).exitCode).toBe(0);
+    const replaced = await add(harness, replace!);
+    expect(holdWarnings(replaced.warnings)).toEqual([]);
+    const questions = structured.listQuestions(task.id);
+    const successor = questions.find((question) => question.id === replaced.question.id)!;
+    expect(questions.map((question) => question.id).sort()).toEqual([rejected.id, successor.id].sort());
+    expect(successor).toMatchObject({ supersedes: rejected.id, prompt: asked.prompt, steps: asked.steps, mode: "multiple" });
+    const content = (question: typeof asked) => question.options.map(({ id: _id, ...option }) => option);
+    expect(content(successor)).toEqual(content(asked));
+    expect(checkFlow(questions).chainOf.get(successor.id)).toMatchObject({ number: 1, state: "open" });
+    expect(held()).toEqual([]);
+  });
+
+  it("is returned by the RPC and printed by the text output", async () => {
+    const { harness, task, ask, answer, structured } = setup();
+    const rejected = await ask("Does the list load?", 1);
+    await answer(rejected, [1]);
+    const rpc = await structured.handlers.createQuestion({ taskId: task.id, kind: "check", askedByThread: null, prompt: "Does the form save?", mode: "single", options: [] });
+    expect(holdWarnings(rpc.warnings)).toHaveLength(1);
+    expect(holdWarnings(rpc.warnings)[0]).not.toContain("--option");
+    const text = await harness.runCli(["question", "add", task.key, "--kind", "check", "--prompt", "Does the list sort?"]);
+    expect(text.stdout).toContain(`Warning: This check is on hold and the owner does not see it: check 1 (${rejected.id}, revision 2)`);
+    expect(text.stdout).toContain(`Warning: bb work-board question delete ${task.key} --question `);
+  });
+
+  it("says nothing for a first check, a replacement or a decision", async () => {
+    const { harness, task, ask, answer } = setup();
+    const first = await add(harness, ["question", "add", task.key, "--kind", "check", "--prompt", "Does the list load?"]);
+    expect(holdWarnings(first.warnings)).toEqual([]);
+    const second = await ask("Does the form save?", 2);
+    await answer(second, [1]);
+    const later = await ask("Does the list sort?", 3);
+    await answer(later, [1]);
+    const decision = await add(harness, ["question", "add", task.key, "--prompt", "Which size?", "--option", "Small", "--option", "Large"]);
+    expect(holdWarnings(decision.warnings)).toEqual([]);
+    // The later rejected check is replaced while the earlier one still holds the round.
+    const replacement = await add(harness, ["question", "add", task.key, "--kind", "check", "--prompt", "Does the list sort by date?", "--supersedes", later.id, "--supersedes-revision", "2"]);
+    expect(holdWarnings(replacement.warnings)).toEqual([]);
   });
 });
 
