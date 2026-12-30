@@ -145,6 +145,11 @@ export class Store {
       `ALTER TABLE cards ADD COLUMN created_ts TEXT;
        ALTER TABLE cards ADD COLUMN created_body TEXT;
        ALTER TABLE cards ADD COLUMN queue_position INTEGER;`,
+      `ALTER TABLE answerers ADD COLUMN cardRole TEXT NOT NULL DEFAULT '';
+       ALTER TABLE answerers ADD COLUMN cardTier TEXT NOT NULL DEFAULT '';
+       ALTER TABLE answerers ADD COLUMN cardEffort TEXT NOT NULL DEFAULT '';
+       ALTER TABLE task_notices ADD COLUMN text TEXT;
+       CREATE TABLE fills(task TEXT PRIMARY KEY,project TEXT NOT NULL,key TEXT NOT NULL,linked TEXT,thread TEXT,attempted INTEGER,attached INTEGER NOT NULL DEFAULT 0,idleSince INTEGER);`,
     ]);
     // A posting job without a delivery was being published by a tool call that a reload cut off.
     this.db

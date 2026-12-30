@@ -131,3 +131,9 @@ The answerer receives Slack file metadata and can read text and PDF text and see
 Text types include `text/*` and any `application/*` file that is valid UTF-8, such as YAML and scripts.
 
 When a message becomes a task, available files are attached to the Work Board card. If readable text or PDF text contains credential-like material, the card receives redacted text instead of the original file. Unreadable PDFs remain original attachments.
+
+### Filling new cards
+
+In **Who answers**, choose a role under **New cards filled by** to start a separate session for each new Slack card. It is off by default. Choose a Spawn Gate model tier and optional effort. The project template must supply the role file, allow `roles.<role>.cardlessPlugins: ["slack"]`, and allow the selected tier and effort. A tier may list multiple models in fallback order. The session fills the card and sets its priority; the manager chooses its queue position.
+
+The same settings are available individually through `bb slack config get cardRole --project EXA` and `bb slack config set cardRole ROLE --project EXA`; `cardTier` and `cardEffort` use the same commands. An empty role turns filling off; effort may be empty, `low`, `medium`, `high`, or `xhigh`.

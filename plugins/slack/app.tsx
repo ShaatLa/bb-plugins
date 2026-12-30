@@ -215,6 +215,19 @@ function Answerer({
           <Status project={project} loading={loading} />
         </div>
       )}
+      <div className="mt-2 border-t border-border pt-1">
+        <Setting title="New cards filled by" text={project.cardRole ? "A session fills each new card. The manager hears of it once it is filled." : "Off: the project manager hears of each new card and fills it."}>
+          <Picker name={"New cards filled by for " + project.name} options={[{ id: "off", name: "Off" }, ...names(project.roles, project.cardRole)]} value={project.cardRole || "off"} disabled={disabled} change={(v) => change("cardRole", v === "off" ? "" : v)} />
+        </Setting>
+        {project.cardRole && <div className={nested}>
+          <Setting title="Model" text={"A model tier from " + project.name + "'s Spawn Gate settings."}>
+            <Picker name={"Card model for " + project.name} options={names(project.tiers, project.cardTier)} value={project.cardTier} disabled={disabled} change={(v) => change("cardTier", v)} />
+          </Setting>
+          <Setting title="Effort" text="Default leaves it to the provider.">
+            <Picker name={"Card effort for " + project.name} options={[{id:"default",name:"Default"},{id:"low",name:"Low"},{id:"medium",name:"Medium"},{id:"high",name:"High"},{id:"xhigh",name:"Extra high"}]} value={project.cardEffort || "default"} disabled={disabled} change={(v) => change("cardEffort", v === "default" ? "" : v)} />
+          </Setting>
+        </div>}
+      </div>
     </div>
   );
 }
@@ -583,7 +596,7 @@ function Settings() {
     );
   if (!page) return <p>Loading Slack…</p>;
   const save: Save = async (input) => {
-    const isAnswerer = input.key === "answerer" || input.key === "sessionRole" || input.key === "sessionTier";
+    const isAnswerer = input.key === "answerer" || input.key === "sessionRole" || input.key === "sessionTier" || input.key === "cardRole" || input.key === "cardTier" || input.key === "cardEffort";
     const link = page.links.find((l) => l.channel === input.key);
     // Linking and unlinking a channel wait for the server; a change of a shown setting does not.
     if (!isAnswerer && !(link && input.value === true)) return rpc.call("config.set", input);
@@ -613,7 +626,7 @@ function Settings() {
       return await rpc.call("config.set", input);
     } catch (error) {
       if (link) show(link);
-      else if (previous) show({ [input.key]: previous[input.key as "answerer" | "sessionRole" | "sessionTier"] });
+      else if (previous) show({ [input.key]: previous[input.key as "answerer" | "sessionRole" | "sessionTier" | "cardRole" | "cardTier" | "cardEffort"] });
       if (startsSession) setLoadingRoles((ids) => ids.filter((id) => id !== input.projectId));
       throw error;
     } finally {

@@ -3,6 +3,7 @@ import { z } from "zod";
 import { Board } from "./board";
 import { capture, costs } from "./costs";
 import { Intake } from "./intake";
+import { Fills } from "./fill";
 import { messages, messagesInput, messagesOutput } from "./messages";
 import { registerManager } from "./manager";
 import { settingValues, type Setting } from "./session";
@@ -10,7 +11,7 @@ import { channelId } from "./routing";
 import { connect, type Session } from "./socket";
 import { Store, type Use } from "./store";
 
-const setting = z.enum(["answerer", "sessionRole", "sessionTier"]);
+const setting = z.enum(["answerer", "sessionRole", "sessionTier", "cardRole", "cardTier", "cardEffort"]);
 const target = z.object({ projectId: z.string().min(1), key: z.union([setting, channelId]) });
 const use = { purpose: z.enum(["discussion", "alerts"]), delay: z.union([z.literal(0), z.literal(5)]) };
 const readAfters = { "0": 0, "5": 5 } as const;
@@ -36,6 +37,7 @@ const page = z.object({
       answerer: z.enum(["manager", "session"]),
       sessionRole: z.string(),
       sessionTier: z.string(),
+      cardRole: z.string(), cardTier: z.string(), cardEffort: z.string(),
       session: z.string(),
       problem: z.string(),
       roles: z.array(z.string()),
@@ -110,6 +112,7 @@ export default function plugin(bb: BbPluginApi) {
           const session: Session = current;
           const intake = new Intake(store, board, session.api, session.identity);
           if (await intake.drain(failed)) dirty = true;
+          void fills.pass();
           if (current === session && !stopped) await dispatch();
         }
       } catch {
@@ -120,6 +123,7 @@ export default function plugin(bb: BbPluginApi) {
     })();
   }
   const { dispatch, sessions } = registerManager(bb, store, board, wake, () => current?.api);
+  const fills = new Fills(bb, store, board, sessions, wake);
   store.onDiscussion = (link, id) => {
     const session = current;
     if (session) void new Intake(store, board, session.api, session.identity).reactWaitingRow(link, id);
@@ -169,6 +173,7 @@ export default function plugin(bb: BbPluginApi) {
   });
   bb.background.schedule("reconcile", "* * * * *", async () => {
     await sessions.reconcile();
+    void fills.pass();
     if (!current) return;
     const session = current;
     wake();
@@ -206,7 +211,7 @@ export default function plugin(bb: BbPluginApi) {
         changed();
       }
       const row = sessions.get(projectId);
-      return { projectId, key, value: { answerer: row.mode, sessionRole: row.role, sessionTier: row.tier }[key] };
+      return { projectId, key, value: { answerer: row.mode, sessionRole: row.role, sessionTier: row.tier, cardRole: row.cardRole, cardTier: row.cardTier, cardEffort: row.cardEffort }[key] };
     }
     const s = session(),
       team = s.identity.team;
@@ -245,7 +250,7 @@ export default function plugin(bb: BbPluginApi) {
             const row = sessions.get(p.id);
             // Only a linked project that uses a session needs Spawn Gate's lists.
             const options =
-              row.mode === "session" && links.some((l) => l.project === p.id)
+              links.some((l) => l.project === p.id)
                 ? await sessions.options(p.linkedBbProjectId)
                 : { roles: [], tiers: [], rolesProblem: "" };
             return {
@@ -256,6 +261,7 @@ export default function plugin(bb: BbPluginApi) {
               answerer: row.mode,
               sessionRole: row.role,
               sessionTier: row.tier,
+              cardRole: row.cardRole, cardTier: row.cardTier, cardEffort: row.cardEffort,
               session: row.thread ?? "",
               problem: row.problem,
               ...options,
@@ -297,7 +303,7 @@ export default function plugin(bb: BbPluginApi) {
           },
           positionals: [
             { name: "action", description: "get or set", required: true },
-            { name: "key", description: "Channel ID, answerer, sessionRole or sessionTier", required: true },
+            { name: "key", description: "Channel ID, answerer, sessionRole, sessionTier, cardRole, cardTier or cardEffort", required: true },
             { name: "value", description: "on or off; manager or session; a role or tier name, or empty" },
           ],
           async run({ options, positionals: { action, key, value } }) {

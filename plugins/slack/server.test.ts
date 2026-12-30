@@ -109,6 +109,9 @@ it("binds only member channels in the authenticated workspace and disposes the s
   for (const [key, value] of [
     ["sessionRole", "slack-responder"],
     ["sessionTier", "light"],
+    ["cardRole", "filler"],
+    ["cardTier", "strong"],
+    ["cardEffort", "high"],
   ]) {
     const set = await h.runCli(["config", "set", key, value, "--project", "EXA"]);
     expect(JSON.parse(set.stdout!)).toMatchObject({ key, value });

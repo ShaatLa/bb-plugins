@@ -198,7 +198,9 @@ export class Intake {
         );
         if (inserted) {
           s.reactions.set(task.id, "");
-          s.run("INSERT OR IGNORE INTO task_notices(task,project,key) VALUES(?,?,?)", task.id, link.project, task.key);
+          if (s.one<{cardRole: string}>("SELECT cardRole FROM answerers WHERE project=?", link.project)?.cardRole)
+            s.run("INSERT OR IGNORE INTO fills(task,project,key) VALUES(?,?,?)", task.id, link.project, task.key);
+          else s.run("INSERT OR IGNORE INTO task_notices(task,project,key) VALUES(?,?,?)", task.id, link.project, task.key);
         }
         s.post(
           row,
@@ -467,7 +469,7 @@ export class Intake {
         }
       }
     }
-    for (const notice of s.all<{ task: string; project: string; key: string }>("SELECT * FROM task_notices ORDER BY rowid")) {
+    for (const notice of s.all<{ task: string; project: string; key: string; text: string | null }>("SELECT * FROM task_notices ORDER BY rowid")) {
       try {
         const manager = await this.board.manager(notice.project);
         if (!manager || this.api.signal.aborted) continue;
@@ -475,7 +477,7 @@ export class Intake {
           threadId: manager.id,
           originPluginId: this.board.bb.pluginId,
           mode: "queue-if-active",
-          input: [{ type: "text", text: "Slack: создана задача " + notice.key + ".", mentions: [] }],
+          input: [{ type: "text", text: notice.text ?? "Slack: создана задача " + notice.key + ".", mentions: [] }],
         });
         s.run("DELETE FROM task_notices WHERE task=?", notice.task);
       } catch {

@@ -14,6 +14,7 @@ const manager = {
   answerer: "manager" as const,
   sessionRole: "",
   sessionTier: "",
+  cardRole: "", cardTier: "", cardEffort: "",
   session: "",
   problem: "",
   roles: [],

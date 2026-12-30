@@ -12,11 +12,14 @@ const name = z.union([
   z.literal(""),
   z.string().regex(/^[a-z][a-z0-9-]{0,31}$/, "Use lowercase letters, digits and hyphens"),
 ]);
-export const settingValues = { answerer: z.enum(["manager", "session"]), sessionRole: name, sessionTier: name };
+export const settingValues = { answerer: z.enum(["manager", "session"]), sessionRole: name, sessionTier: name, cardRole: name, cardTier: name, cardEffort: z.enum(["", "low", "medium", "high", "xhigh"]) };
 export type Setting = keyof typeof settingValues;
-const columns = { answerer: "mode", sessionRole: "role", sessionTier: "tier" } as const;
+const columns = { answerer: "mode", sessionRole: "role", sessionTier: "tier", cardRole: "cardRole", cardTier: "cardTier", cardEffort: "cardEffort" } as const;
 export type Answerer = {
   project: string;
+  cardRole: string;
+  cardTier: string;
+  cardEffort: string;
   mode: "manager" | "session";
   role: string;
   tier: string;
@@ -60,6 +63,7 @@ export class Sessions {
     return (
       this.store.one<Answerer>("SELECT * FROM answerers WHERE project=?", project) ?? {
         project,
+        cardRole: "", cardTier: "", cardEffort: "",
         mode: "manager",
         role: "",
         tier: "",
@@ -96,7 +100,7 @@ export class Sessions {
     if (before[column] === value) return;
     // An unconfirmed launch and its reason outlive a settings change.
     this.update(project, { [column]: value, ...(before.attemptJob ? {} : { problem: "" }) });
-    void this.end(project, "reconfigured");
+    if (!key.startsWith("card")) void this.end(project, "reconfigured");
     this.wake();
   }
   revoke(job: Job, reroute: boolean, session?: number | null) {
@@ -314,33 +318,12 @@ export class Sessions {
   }
   // Only the message marker identifies the thread of a launch that never returned.
   private async findLost({ project, attemptProject, attemptJob, attemptAt }: Answerer) {
-    for (const archived of [false, true]) {
-      for (let offset = 0; ; offset += 200) {
-        const page = await this.bb.sdk.threads.list({
-          projectId: attemptProject!,
-          originPluginId: "spawn-gate",
-          archived,
-          includeHidden: true,
-          limit: 200,
-          offset,
-        });
-        for (const thread of page) {
-          if (thread.createdAt < attemptAt!) continue;
-          const [first] = await this.bb.sdk.threads.events.list({
-            threadId: thread.id,
-            types: ["client/turn/requested"],
-            order: "asc",
-            limit: "1",
-          });
-          if (!first || !requestText(first.data).includes(marker(attemptJob!))) continue;
-          if (!thread.archivedAt) await this.bb.sdk.threads.archive({ threadId: thread.id });
-          this.spent(attemptJob!, thread.id);
-          this.closeAttempt(project, attemptJob!);
-          return this.wake();
-        }
-        if (page.length < 200) break;
-      }
-    }
+    const thread = await findStartedThread(this.bb, attemptProject!, attemptJob!, attemptAt!);
+    if (!thread) return;
+    if (!thread.archivedAt) await this.bb.sdk.threads.archive({ threadId: thread.id });
+    this.spent(attemptJob!, thread.id);
+    this.closeAttempt(project, attemptJob!);
+    this.wake();
   }
   /** The minute pass: find lost launches and close idle sessions. */
   async reconcile() {
@@ -360,4 +343,20 @@ export class Sessions {
       }
     }
   }
+}
+
+// The first request marker identifies a start whose RPC reply was lost.
+export async function findStartedThread(bb: BbPluginApi, projectId: string, id: string, attempted: number) {
+  for (const archived of [false, true]) {
+    for (let offset = 0; ; offset += 200) {
+      const page = await bb.sdk.threads.list({ projectId, originPluginId: "spawn-gate", archived, includeHidden: true, limit: 200, offset });
+      for (const thread of page) {
+        if (thread.createdAt < attempted) continue;
+        const [first] = await bb.sdk.threads.events.list({ threadId: thread.id, types: ["client/turn/requested"], order: "asc", limit: "1" });
+        if (first && requestText(first.data).includes(marker(id))) return thread;
+      }
+      if (page.length < 200) break;
+    }
+  }
+  return null;
 }

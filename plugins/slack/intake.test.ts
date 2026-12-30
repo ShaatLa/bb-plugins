@@ -460,3 +460,15 @@ it("adds one random state emoji once per message and preserves it across deliver
   await f.drain();
   expect(String(f.call.mock.calls[1]?.[1]?.text)).toBe(canceledAttempt);
 });
+
+it("stores a fill instead of notifying the manager when card filling is enabled", async () => {
+  const f = fixture();
+  f.sessions.set(project.id, "cardRole", "filler");
+  f.store.ingest(f.link, message("Create a card"), identity);
+  await f.selectTask();
+  f.send.mockClear();
+  await f.drain();
+  expect(f.store.one("SELECT * FROM fills WHERE task=?", f.task.id)).toMatchObject({ task: f.task.id, attempted: null });
+  expect(f.store.one("SELECT * FROM task_notices WHERE task=?", f.task.id)).toBeUndefined();
+  expect(f.send).not.toHaveBeenCalled();
+});
