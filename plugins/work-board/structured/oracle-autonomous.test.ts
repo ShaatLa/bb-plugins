@@ -92,7 +92,7 @@ describe("autonomous Oracle routing", () => {
     const f = setup("test");
     const { question } = await f.ask();
     await vi.waitFor(() => expect(f.sends()).toHaveLength(1));
-    expect(JSON.parse(f.sends()[0]!.input[0]!.text.split("\n").at(-1)!)).toMatchObject({ mode: "test", answerInstructions: null });
+    expect(JSON.parse(f.sends()[0]!.input[0]!.text.split("\n").at(-1)!)).toMatchObject({ mode: "test", answerInstructions: expect.stringContaining("Your opinion is shown") });
     expect(f.route(question.id)).toBeUndefined();
     expect(await f.counts()).toMatchObject({ unanswered: 1, waitingOnOwner: true });
   });
@@ -160,10 +160,10 @@ describe("the Oracle answer tool", () => {
     expect(f.route(question.id)).toMatchObject({ state: "assigned" });
   });
 
-  it("refuses test mode and strict-shape violations; no actor can be named", async () => {
+  it("saves test opinions and refuses strict-shape violations; no actor can be named", async () => {
     const f = setup("test");
     const { question } = await f.ask();
-    expect(await f.answer({ questionId: question.id, revision: 1, selectedOptionIds: [question.options[0]!.id] })).toMatchObject({ isError: true });
+    expect(await f.answer({ questionId: question.id, revision: 1, selectedOptionIds: [question.options[0]!.id] })).not.toHaveProperty("isError", true);
     const auto = setup();
     const asked = await auto.ask();
     await auto.delivered(asked.question.id);

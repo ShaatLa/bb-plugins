@@ -66,6 +66,28 @@ function setup() {
   };
 }
 
+it("reveals a live Oracle opinion inside the question only when opened", async () => {
+  const { task, project, rpc, structured, bb } = setup();
+  const { question } = await structured.handlers.createQuestion({ kind: "check", askedByThread: null, taskId: task.id, prompt: "Check the design?", mode: "single", options: ["Approve", "Reject"] });
+  const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${task.key}` }, { rpc });
+  const group = await slot.findByRole("group", { name: "Check the design?" });
+  expect(within(group).queryByText("UI Oracle opinion")).toBeNull();
+  const save = (opinion: object) => bb.storage.database().prepare("INSERT OR REPLACE INTO oracle_opinions(question_id, revision, payload) VALUES (?, ?, ?)").run(question.id, question.revision, JSON.stringify(opinion));
+  save({ audience: "ui", selectedOptionIds: [question.options[1]!.id], answerText: "The action is unclear", cannotDecide: false });
+  await slot.behavior.emitRealtime("tasks:changed", { taskId: task.id, projectId: project.id });
+  const disclosure = (await within(group).findByText("UI Oracle opinion")).closest("details")!;
+  expect(disclosure.open).toBe(false);
+  expect(disclosure.closest("fieldset")).toBe(group);
+  fireEvent.click(within(disclosure).getByText("UI Oracle opinion"));
+  expect(disclosure.open).toBe(true);
+  expect(within(disclosure).getByText("The action is unclear")).toBeTruthy();
+  save({ audience: "ui", selectedOptionIds: [], answerText: "The mockup did not open", cannotDecide: true });
+  await slot.behavior.emitRealtime("tasks:changed", { taskId: task.id, projectId: project.id });
+  const unavailable = (await within(group).findByText("UI Oracle opinion unavailable")).closest("details")!;
+  fireEvent.click(within(unavailable).getByText("UI Oracle opinion unavailable"));
+  expect(within(unavailable).getByText("The mockup did not open")).toBeTruthy();
+});
+
 it("does not restore answer files after the question view unmounts", async () => {
   const { task, rpc, structured } = setup();
   await structured.handlers.createQuestion({ kind: "decision", askedByThread: null, taskId: task.id, prompt: "Draft files?", mode: "single", options: ["Yes"] });

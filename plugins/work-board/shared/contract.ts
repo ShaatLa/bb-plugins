@@ -305,6 +305,7 @@ export const questionSchema = questionStateSchema
     }
   });
 export type TaskQuestion = z.infer<typeof questionSchema> & {
+  opinion?: { audience: "decision" | "ui"; selectedOptionIds: string[]; answerText: string | null; cannotDecide: boolean };
   answerCommentId?: string | null;
   answerAttachments?: { id: string; fileName: string; mime: string; sizeBytes: number }[];
   /** Oracle's part in this revision, read side only: the session holding the question, or the one whose answer is saved; `audience` marks the UI Oracle. */
@@ -1360,6 +1361,7 @@ export const tasksRpcContract = {
       answerAttachments: z.array(z.object({ id: idSchema, fileName: z.string(), mime: z.string(), sizeBytes: z.number().int().nonnegative() }).strict()).optional(),
       /** Oracle's part in this revision (read side only, never stored or exported): holding the question, or the author of its saved answer. */
       oracle: z.object({ state: z.enum(["pending", "assigned", "answered"]), threadId: z.string(), audience: z.literal("ui").optional() }).strict().optional(),
+      opinion: z.object({ audience: z.enum(["decision", "ui"]), selectedOptionIds: z.array(idSchema), answerText: z.string().nullable(), cannotDecide: z.boolean() }).strict().optional(),
       /** The mockup link of this revision (read side only); an attachment mockup is already on the card. */
       mockupUrl: z.string().optional(),
     })), /** The card's own Oracle session, when the per-card type has one: its chat is opened from the card. */

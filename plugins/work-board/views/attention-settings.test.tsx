@@ -241,7 +241,7 @@ it("explains the Oracle mode in its hint, saves Autonomous and reads it back", a
     const mode = await settings.findByRole("combobox", { name: "Oracle mode" });
     await waitFor(() => expect(mode).toHaveProperty("disabled", false));
     expect(mode.textContent).toBe("Test");
-    expect(settings.getByText("The Oracle gets a copy of each decision question. You answer on the card.")).toBeTruthy();
+    expect(settings.getByText("The Oracle adds an opinion to the question. You answer on the card.")).toBeTruthy();
     fireEvent.click(mode); fireEvent.click(await settings.findByRole("option", { name: "Autonomous" }));
     await waitFor(async () => expect(await harness.callRpc("getOracleSettings", { projectId: project.id })).toMatchObject({ mode: "autonomous" }));
     await waitFor(() => expect(mode.textContent).toBe("Autonomous"));

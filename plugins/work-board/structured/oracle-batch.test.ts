@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { createFakeThreads, setup } from "../attention/fixtures";
 import { ORACLE_ANSWER_INSTRUCTIONS, ORACLE_ANSWER_TOOL, ORACLE_PREFIX, dispatchOracle, rebuildSnapshot, returnToOwner } from "./oracle";
-import { ORACLE_BLOCK_SEPARATOR, ORACLE_HEADER, ORACLE_MARKER_LINE, mergeOracleBlock, parseOracleEnvelope, serializeOracleEnvelope } from "./oracle-batch";
+import { ORACLE_BLOCK_SEPARATOR, ORACLE_HEADER, ORACLE_MARKER_LINE, ORACLE_OPINION_INSTRUCTIONS, mergeOracleBlock, parseOracleEnvelope, serializeOracleEnvelope } from "./oracle-batch";
 import { registerOracleAnswerTool } from "./oracle-tool";
 
 const ORACLE = "thr_oracle";
@@ -171,6 +171,58 @@ function fixture(mode: Mode, options: { oracleProject?: string } = {}) {
   return { ...f, makeCard: f.card, threads, structured, tool, card, ask, revise, rows, blocks, route, call, answerAs, binding, accepted, sentTexts, oracleProject };
 }
 
+describe("test-mode opinions", () => {
+  it("keeps the question open and retains the opinion after the owner answers", async () => {
+    const f = fixture("test");
+    const q = await f.ask();
+    const result = await f.answerAs(f.card.id, q.id, q.revision, q.options[0]!.id);
+    expect(result.isError).not.toBe(true);
+    const listed = async () => (await f.structured.handlers.listQuestions({ taskId: f.card.id })).questions[0]!;
+    expect((await listed()).selectedOptionIds).toEqual([]);
+    expect((await listed()).opinion?.selectedOptionIds).toEqual([q.options[0]!.id]);
+    await f.structured.handlers.answerQuestion({ questionId: q.id, revision: q.revision, selectedOptionIds: [q.options[1]!.id], authorName: "Owner" });
+    expect((await listed()).opinion?.selectedOptionIds).toEqual([q.options[0]!.id]);
+    expect((await listed()).selectedOptionIds).toEqual([q.options[1]!.id]);
+  });
+
+  it("keeps the opinion when the owner withdraws an answer and answers again", async () => {
+    const f = fixture("test");
+    const q = await f.ask();
+    expect((await f.answerAs(f.card.id, q.id, q.revision, q.options[0]!.id)).isError).not.toBe(true);
+    const answer = await f.structured.handlers.answerQuestion({ questionId: q.id, revision: q.revision, selectedOptionIds: [q.options[1]!.id], authorName: "Owner" });
+    const withdrawn = await f.structured.handlers.answerQuestion({ questionId: q.id, revision: answer.question.revision, selectedOptionIds: [], authorName: "Owner" });
+    const listed = async () => (await f.structured.handlers.listQuestions({ taskId: f.card.id })).questions[0]!;
+    expect((await listed()).opinion?.selectedOptionIds).toEqual([q.options[0]!.id]);
+    await f.structured.handlers.answerQuestion({ questionId: q.id, revision: withdrawn.question.revision, selectedOptionIds: [q.options[1]!.id], authorName: "Owner" });
+    expect((await listed()).opinion?.selectedOptionIds).toEqual([q.options[0]!.id]);
+  });
+
+  it("accepts a choice with an explanation and rejects an unknown choice", async () => {
+    const f = fixture("test");
+    const q = await f.ask();
+    const caller = { threadId: ORACLE, projectId: f.oracleProject, signal: new AbortController().signal };
+    const invoke = (ids: string[]) => f.tool.execute({ cardId: f.card.id, questionId: q.id, revision: q.revision, selectedOptionIds: ids, answerText: "The layout is clearer." } as never, caller as never) as Promise<{ isError?: boolean }>;
+    expect((await invoke([q.options[0]!.id])).isError).not.toBe(true);
+    expect((await invoke(["unknown"])).isError).toBe(true);
+    const result = await f.structured.handlers.listQuestions({ taskId: f.card.id });
+    expect(result.questions[0]!.opinion).toMatchObject({ selectedOptionIds: [q.options[0]!.id], answerText: "The layout is clearer." });
+  });
+
+  it("does not accept an unrelated caller or a stale revision", async () => {
+    const f = fixture("test");
+    const q = await f.ask();
+    const caller = { threadId: "thr_other", projectId: f.oracleProject, signal: new AbortController().signal };
+    const denied = await f.tool.execute({ cardId: f.card.id, questionId: q.id, revision: q.revision, selectedOptionIds: [q.options[0]!.id] } as never, caller as never) as { isError?: boolean };
+    expect(denied.isError).toBe(true);
+    const edited = await f.structured.handlers.updateQuestion({ questionId: q.id, revision: q.revision, prompt: "Which design?", steps: [], mode: "single", options: q.options, authorName: "Owner" });
+    expect((await f.answerAs(f.card.id, q.id, q.revision, q.options[0]!.id)).isError).toBe(true);
+    expect((await f.structured.handlers.listQuestions({ taskId: f.card.id })).questions[0]!.opinion).toBeUndefined();
+    expect(edited.question.revision).toBeGreaterThan(q.revision);
+  });
+
+
+});
+
 /** Every revision of a question, as autonomous routes would hold it: routes accept, test copies are checked on the queue. */
 describe.each(["test", "autonomous"] as const)("one message per card (%s mode)", mode => {
   const waitRows = async (f: ReturnType<typeof fixture>, count: number) => { await waitFor(() => expect(f.rows()).toHaveLength(count)); };
@@ -182,7 +234,7 @@ describe.each(["test", "autonomous"] as const)("one message per card (%s mode)",
     expect(f.threads.updates).toBe(0);
     const text = f.sentTexts()[0]!;
     expect(text.startsWith(ORACLE_PREFIX)).toBe(true);
-    expect(text.slice(ORACLE_PREFIX.length)).toBe(JSON.stringify({ cardId: f.card.id, cardKey: "ATT-1", cardTitle: "Choose a layout", questionId: question.id, revision: 1, askedByThread: null, mode, prompt: "Which layout?", steps: [], selectionMode: "single", allowOther: true, options: question.options.map(option => ({ id: option.id, label: option.label, recommended: false })), answerInstructions: mode === "autonomous" ? INSTRUCTIONS_0_222_0 : null }));
+    expect(text.slice(ORACLE_PREFIX.length)).toBe(JSON.stringify({ cardId: f.card.id, cardKey: "ATT-1", cardTitle: "Choose a layout", questionId: question.id, revision: 1, askedByThread: null, mode, prompt: "Which layout?", steps: [], selectionMode: "single", allowOther: true, options: question.options.map(option => ({ id: option.id, label: option.label, recommended: false })), answerInstructions: mode === "autonomous" ? INSTRUCTIONS_0_222_0 : ORACLE_OPINION_INSTRUCTIONS }));
     expect(text.endsWith("\n")).toBe(false);
   });
 

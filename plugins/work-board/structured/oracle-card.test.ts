@@ -311,14 +311,14 @@ describe("the per-card Oracle's listing, cost and time", () => {
 });
 
 describe("the per-card Oracle's modes and archive", () => {
-  it.each(["done", "canceled"] as const)("only copies in test mode: the tool refuses, closing as %s archives the session, and reopening starts a new one", async (status) => {
+  it.each(["done", "canceled"] as const)("saves a test opinion, closing as %s archives the session, and reopening starts a new one", async (status) => {
     const f = await setup({ mode: "test" });
     const card = f.card();
     const question = await f.ask(card);
     await f.briefed(1, question.id);
     expect(f.sent("thr_oracle_1")).toEqual([]);
     expect(f.route(question.id)).toBeUndefined();
-    expect(await f.answer("thr_oracle_1", card, question)).toMatchObject({ isError: true });
+    expect(await f.answer("thr_oracle_1", card, question)).not.toHaveProperty("isError", true);
     expect(f.answeredBy(card, question.id)).toBeNull();
     await f.close(card, undefined, status);
     await f.archived("thr_oracle_1");

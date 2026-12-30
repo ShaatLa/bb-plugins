@@ -10,6 +10,7 @@ export const UI_ORACLE_PREFIX = `${ORACLE_HEADER}[work-board:ui-oracle-question:
 const answerInstructions = (open: string) => `${open} Then call ${ORACLE_ANSWER_TOOL} with cardId, questionId and revision from this message. For a check, give exactly one option ID in selectedOptionIds; a Reject needs your remarks in answerText. For a decision, supply selectedOptionIds using the option IDs shown, answerText, or both for a multiple-choice question. If you cannot open the mockup or data is missing, supply cannotDecide: true instead; that is not a rejection. To revise your own answer, use the revision returned by the tool. If the tool rejects the request, stop and read its error. Do not retry an old revision.`;
 export const UI_ORACLE_ANSWER_INSTRUCTIONS = answerInstructions("Open the mockup with `bb work-board attachment get <mockup.attachmentId> --out <path>`.");
 export const UI_ORACLE_LINK_ANSWER_INSTRUCTIONS = answerInstructions("Open the mockup at mockup.url yourself; a server that is off or a page that asks to sign in means you cannot open it.");
+const opinionInstructions = (open: string) => `${open} Then call ${ORACLE_ANSWER_TOOL} with cardId, questionId and revision from this message. Give the chosen option ID or IDs in selectedOptionIds and explain your opinion in answerText; a check takes exactly one option. If you cannot decide, supply cannotDecide: true and explain why in answerText. Your opinion is shown to the owner and does not answer the question. If the tool rejects the request, stop and read its error. Do not retry an old revision.`;
 
 type Database = Parameters<typeof uiMark>[0];
 type Card = { id: string; key: string; title: string };
@@ -42,6 +43,6 @@ export function uiOracleText(db: Database, card: Card, question: TaskQuestion, m
     options: question.options.map(o => ({ id: o.id, label: o.label, recommended: o.recommended ?? false })),
     mockup,
     previous: previousRound(db, question),
-    answerInstructions: mode !== "autonomous" ? null : mockup && "url" in mockup ? UI_ORACLE_LINK_ANSWER_INSTRUCTIONS : UI_ORACLE_ANSWER_INSTRUCTIONS,
+    answerInstructions: mode === "autonomous" ? (mockup && "url" in mockup ? UI_ORACLE_LINK_ANSWER_INSTRUCTIONS : UI_ORACLE_ANSWER_INSTRUCTIONS) : opinionInstructions(mockup && "url" in mockup ? "Open the mockup at mockup.url yourself; a server that is off or a page that asks to sign in means you cannot open it." : "Open the mockup with `bb work-board attachment get <mockup.attachmentId> --out <path>`."),
   });
 }

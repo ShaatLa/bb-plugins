@@ -8,7 +8,7 @@ import { callTierStart, reasonCodeOf } from "../schedule/policy";
 import { deliveredTexts } from "../shared/delivered-texts";
 import { errorMessage } from "../shared/errors";
 import { ORACLE_NAMES, type OracleAudience, type OracleSessionType } from "../shared/oracle";
-import { ORACLE_ANSWER_INSTRUCTIONS, ORACLE_ANSWER_TOOL, ORACLE_PREFIX } from "./oracle-batch";
+import { ORACLE_ANSWER_INSTRUCTIONS, ORACLE_OPINION_INSTRUCTIONS, ORACLE_ANSWER_TOOL, ORACLE_PREFIX } from "./oracle-batch";
 import { packageOracleCopy } from "./oracle-queue";
 import { uiOracleText } from "./oracle-ui-message";
 
@@ -54,7 +54,7 @@ function textOf(db: Database, audience: OracleAudience, card: { id: string; titl
 
 /** The decision Oracle's message of one decision. */
 function wireText(card: { id: string; title: string; key: string }, question: TaskQuestion, mode: OracleMode): string {
-  return ORACLE_PREFIX + JSON.stringify({ cardId: card.id, cardKey: card.key, cardTitle: card.title, questionId: question.id, revision: question.revision, askedByThread: question.askedByThread ?? null, mode, prompt: question.prompt, steps: question.steps, selectionMode: question.mode, allowOther: question.allowOther, options: question.options.map(o => ({ id: o.id, label: o.label, recommended: o.recommended ?? false })), answerInstructions: mode === "autonomous" ? ORACLE_ANSWER_INSTRUCTIONS : null });
+  return ORACLE_PREFIX + JSON.stringify({ cardId: card.id, cardKey: card.key, cardTitle: card.title, questionId: question.id, revision: question.revision, askedByThread: question.askedByThread ?? null, mode, prompt: question.prompt, steps: question.steps, selectionMode: question.mode, allowOther: question.allowOther, options: question.options.map(o => ({ id: o.id, label: o.label, recommended: o.recommended ?? false })), answerInstructions: mode === "autonomous" ? ORACLE_ANSWER_INSTRUCTIONS : ORACLE_OPINION_INSTRUCTIONS });
 }
 
 /**

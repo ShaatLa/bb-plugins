@@ -158,21 +158,21 @@ const ORACLE_REASONING = [["medium", "Medium"], ["high", "High"], ["xhigh", "Ext
 const ORACLE_MODE_HINTS = {
   decision: {
     permanent: {
-      test: "The Oracle gets a copy of each decision question. You answer on the card.",
+      test: "The Oracle adds an opinion to the question. You answer on the card.",
       autonomous: "The Oracle answers decision questions on the card. Checks, permissions and approvals stay with you.",
     },
     card: {
-      test: "You answer on the card. The Oracle replies in its own chat, which is archived when the card moves to Done or Canceled.",
+      test: "The Oracle adds an opinion to the question. You answer on the card; its chat is archived when the card closes.",
       autonomous: "The Oracle answers decision questions on the card. Its chat is archived when the card moves to Done or Canceled.",
     },
   },
   ui: {
     permanent: {
-      test: "The UI Oracle gets a copy of each mockup check and interface decision. You answer on the card.",
+      test: "The UI Oracle adds an opinion to each mockup question. You answer on the card.",
       autonomous: "The UI Oracle answers mockup checks and interface decisions on the card. Acceptance of the installed product, permissions and approvals stay with you.",
     },
     card: {
-      test: "You answer on the card. The UI Oracle replies in its own chat, which is archived when the card moves to Done or Canceled.",
+      test: "The UI Oracle adds an opinion to the question. You answer on the card; its chat is archived when the card closes.",
       autonomous: "The UI Oracle answers mockup checks and interface decisions on the card. Its chat is archived when the card moves to Done or Canceled.",
     },
   },

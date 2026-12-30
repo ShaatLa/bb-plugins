@@ -329,13 +329,36 @@ describe("a mockup check by link", () => {
   it("copies the link to the UI Oracle in test mode, and refuses other values", async () => {
     const f = await setup({ ui: "test" });
     const question = await f.check({ ui: true, mockup: FIRST });
-    await vi.waitFor(() => expect(f.uiBlocks()).toEqual([expect.objectContaining({ questionId: question.id, mockup: { url: FIRST }, answerInstructions: null })]));
+    await vi.waitFor(() => expect(f.uiBlocks()).toEqual([expect.objectContaining({ questionId: question.id, mockup: { url: FIRST }, answerInstructions: expect.stringContaining("Your opinion is shown to the owner") })]));
     expect(f.route(question.id)).toBeUndefined();
     // Through the RPC contract, which the CLI uses: the raw handler would refuse these as missing attachments.
     const call = (mockup: string) => f.harness.callRpc("createQuestion", { taskId: f.card.id, kind: "check", askedByThread: ASKER, prompt: "Is it right?", mode: "single", options: [], ui: true, mockup });
     for (const mockup of ["file:///tmp/mockup.html", "localhost:3000/settings", "mockup.html"])
       await expect(call(mockup)).rejects.toThrow("rpc input validation failed");
     await expect(call(NEXT)).resolves.toMatchObject({ question: { kind: "check" } });
+  });
+
+  it("saves an unavailable opinion without answering the check, even after the owner answered", async () => {
+    const f = await setup({ ui: "test" });
+    const q = await f.check({ ui: true, mockup: FIRST });
+    await f.ownerAnswer(q.id, 0);
+    expect((await f.answer(UI, q, null, { cannotDecide: true, answerText: "The page did not open" })).isError).toBeUndefined();
+    const { questions } = (await f.harness.callRpc("listQuestions", { taskId: f.card.id })) as { questions: Array<{ opinion: unknown }> };
+    expect(questions[0]!.opinion).toMatchObject({ audience: "ui", cannotDecide: true, answerText: "The page did not open" });
+    expect(f.saved(q.id).answeredBy).toBe("You");
+  });
+
+  it("rejects missing reasons and keeps an edited question free of the earlier opinion", async () => {
+    const f = await setup({ ui: "test" });
+    const q = await f.check({ ui: true, mockup: FIRST });
+    expect((await f.answer(UI, q, null, { cannotDecide: true })).isError).toBe(true);
+    expect((await f.answer(ORACLE, q, 0)).isError).toBe(true);
+    expect((await f.answer(UI, q, 0)).isError).toBeUndefined();
+    const edited = (await f.update(q, { reopen: false, prompt: "Is the updated mockup right?" })).question;
+    const { questions } = (await f.harness.callRpc("listQuestions", { taskId: f.card.id })) as { questions: Array<{ opinion?: unknown }> };
+    expect(questions[0]!.opinion).toBeUndefined();
+    expect((await f.answer(UI, q, 0)).isError).toBe(true);
+    expect((await f.answer(UI, edited, 0)).isError).toBeUndefined();
   });
 });
 

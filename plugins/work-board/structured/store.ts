@@ -43,6 +43,13 @@ import {
 
 type AnswerHandler = PluginRpcHandlers<typeof tasksRpcContract>["answerQuestion"];
 type AnswerInput = Parameters<AnswerHandler>[0];
+/** An answer increments revision, but an edit or reopen starts a new content revision. */
+function contentRevision(question: TaskQuestion): number {
+  const states = [...question.history, question];
+  let at = states.length - 1;
+  while (at > 0 && (states[at]!.selectedOptionIds.length > 0 || states[at]!.answerText)) at--;
+  return states[at]!.revision;
+}
 /** What happens after an Oracle answer is committed, reported apart from the saved revision: the asker's notice (transport) and the card's own bookkeeping. */
 export type OracleEffects = { transport: "none" | "sent" | "suppressed" | "failed"; bookkeeping: "ok" | "failed" };
 
@@ -527,6 +534,10 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       db.prepare<[string, string]>(
         "UPDATE task_questions SET payload = ? WHERE id = ?",
       ).run(JSON.stringify(next), next.id);
+      // Withdrawing an answer changes its revision, not the question content.
+      if (clearing) db.prepare(`INSERT INTO oracle_opinions(question_id, revision, payload)
+        SELECT question_id, ?, payload FROM oracle_opinions WHERE question_id=? AND revision=?`)
+        .run(next.revision, current.id, contentRevision(current));
       if (oracle && granted) markOracleAnswered(next, current.revision, granted.generation);
       else releaseQuestionRoutes(db, next.id, "owner_answer");
       syncDecisionLabel(next.taskId);
@@ -694,7 +705,9 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       const supersededByTask = linkedTask(question, question.supersededBy);
       const oracle = oracleView(db, question);
       const mockup = uiMark(db, question.id, question.revision)?.mockup;
-      return { ...question, ...(mockup && isMockupLink(mockup) ? { mockupUrl: mockup } : {}), ...(supersedesTask ? { supersedesTask } : {}), ...(supersededByTask ? { supersededByTask } : {}), ...(oracle ? { oracle } : {}), answerCommentId: commentId,
+      const opinionRow = db.prepare<[string, number], { payload: string }>("SELECT payload FROM oracle_opinions WHERE question_id=? AND revision=?").get(question.id, contentRevision(question));
+      const opinion = opinionRow ? JSON.parse(opinionRow.payload) : undefined;
+      return { ...question, ...(opinion ? { opinion } : {}), ...(mockup && isMockupLink(mockup) ? { mockupUrl: mockup } : {}), ...(supersedesTask ? { supersedesTask } : {}), ...(supersededByTask ? { supersededByTask } : {}), ...(oracle ? { oracle } : {}), answerCommentId: commentId,
         answerAttachments: commentId ? store.tasks.listAttachmentsForComment(commentId).map(({ id, fileName, mime, sizeBytes }) => ({ id, fileName, mime, sizeBytes })) : [] };
     }) }; },
     questionCounts: ({ taskIds }) => ({
@@ -1060,6 +1073,39 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
     },
   };
   /** The agent tool's entry: the caller is the host-attested thread and project, never a field of the input. */
+  const saveOpinion = (input: { questionId: string; revision: number; selectedOptionIds?: string[]; answerText?: string; cannotDecide?: true }, caller: OracleCaller) => {
+    const saved = store.transaction(() => {
+      const current = getQuestion(input.questionId);
+      const task = store.tasks.getTask(current.taskId);
+      if (!task || task.id !== caller.cardId) throw new OracleRefusal("This question is not on that card.");
+      const audience: OracleAudience = uiMark(db, current.id, contentRevision(current))?.mockup && db.prepare<[string], { audience: string }>(`SELECT audience FROM ${ORACLE_BINDINGS} WHERE task_id=? AND audience='ui'`).get(task.id) ? "ui" : "decision";
+      const binding = db.prepare<[string, string], { mode: string; thread_id: string; bb_project_id: string | null; session_type: string; generation: number }>(`SELECT mode, thread_id, bb_project_id, session_type, generation FROM ${ORACLE_BINDINGS} WHERE task_id=? AND audience=?`).get(task.id, audience);
+      if (binding?.mode !== "test") return undefined;
+      if (binding.session_type === "card" && !binding.thread_id && binding.bb_project_id === caller.projectId)
+        throw new OracleRefusal("Work Board has not registered this session yet. Nothing changed: make the same call again in a few seconds.");
+      if (binding.thread_id !== caller.threadId || binding.bb_project_id !== caller.projectId || (audience !== "ui" && current.kind !== "decision") || current.spec)
+        throw new OracleRefusal("This session is not authorized to answer this question.");
+      if (current.withdrawnAt || current.supersededBy || input.revision !== contentRevision(current))
+        throw new OracleRefusal("The revision is stale. Read the current question from the latest message and do not retry an old revision.");
+      const ids = input.selectedOptionIds ?? [];
+      const answerText = input.answerText?.trim() || null;
+      if (input.cannotDecide ? input.selectedOptionIds !== undefined || !answerText : !ids.length && !answerText)
+        throw new OracleRefusal("Provide an opinion, or cannotDecide: true with a reason in answerText.");
+      if (!input.cannotDecide) {
+        if (current.kind === "check" && (ids.length !== 1 || (!answerText && verdictOf({ options: current.options, selectedOptionIds: ids, answerText: null }) === "problem")))
+          throw new OracleRefusal("A check takes exactly one listed option; a Reject needs your remarks in answerText.");
+        if (new Set(ids).size !== ids.length || ids.some(id => !current.options.some(option => option.id === id)) || (current.mode === "single" && ids.length > 1))
+          throw new OracleRefusal("That opinion does not fit this question: choose listed option IDs, at most one for a single-choice question.");
+      }
+      const opinion = { audience, selectedOptionIds: ids, answerText, cannotDecide: !!input.cannotDecide };
+      try { assertNoSecretsInValue(opinion, "opinion"); } catch { throw new OracleRefusal("The opinion looks like it contains a secret, so it was not saved."); }
+      db.prepare("INSERT INTO oracle_opinions(question_id, revision, payload) VALUES (?, ?, ?) ON CONFLICT(question_id, revision) DO UPDATE SET payload=excluded.payload")
+        .run(current.id, input.revision, JSON.stringify(opinion));
+      return { questionId: current.id, revision: input.revision, taskId: current.taskId };
+    });
+    if (saved) changed(saved.taskId);
+    return saved;
+  };
   const answerAsOracle = (input: AnswerInput, caller: OracleCaller) => answerQuestion(input, undefined, false, caller);
   /** Oracle says it cannot decide: the same open revision goes back to the owner, if and only if this session still holds it. */
   const declineAsOracle = (input: { questionId: string; revision: number }, caller: OracleCaller) => {
@@ -1100,5 +1146,5 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
   });
   /** Once per activation: submits what was never sent and reads the assigned thread of every still-open route. */
   const recoverOracleRoutes = () => recoverOracle(bb, (questionId) => { const question = findQuestion(questionId); return question ? rebuildSnapshot(db, question) : undefined; });
-  return { handlers, answerAsOracle, declineAsOracle, recoverOracleRoutes, answerQuestionFromSession, listQuestions, listQuestionsForProject, listTemplates, applyTemplate, reconcileRetirements };
+  return { handlers, saveOpinion, answerAsOracle, declineAsOracle, recoverOracleRoutes, answerQuestionFromSession, listQuestions, listQuestionsForProject, listTemplates, applyTemplate, reconcileRetirements };
 }

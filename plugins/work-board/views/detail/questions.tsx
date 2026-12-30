@@ -254,6 +254,7 @@ function SupersededQuestion({ question, successor, targetId, replacement }: {
           : "No answer before it was superseded"}
       </p>
       {question.answerCommentId ? <AnswerAttachments commentId={question.answerCommentId} /> : null}
+      <OracleOpinion question={question} />
       <QuestionHistory question={question} />
     </div>
   );
@@ -268,6 +269,20 @@ const oracleNameOf = (oracle: { audience?: "ui" }) => ORACLE_NAMES[oracle.audien
 function AnswerAuthor({ name }: { name: string }) {
   const threadId = delegatedAnswerThread(name);
   return threadId ? <><ActorLabel name={name} threadId={threadId} /> for the owner</> : <ActorLabel name={name} />;
+}
+
+function OracleOpinion({ question }: { question: TaskQuestion }) {
+  const opinion = question.opinion;
+  if (!opinion) return null;
+  const name = opinion.audience === "ui" ? "UI Oracle" : "Oracle";
+  const labels = question.options.filter(option => opinion.selectedOptionIds.includes(option.id)).map(option => option.label);
+  return <details className="border-t border-border pt-2 text-sm">
+    <DisclosureSummary className="text-xs text-muted-foreground">{name} opinion{opinion.cannotDecide ? " unavailable" : ""}</DisclosureSummary>
+    <div className="mt-2 space-y-1 pl-4 whitespace-pre-wrap break-words">
+      {labels.length ? <p className="font-semibold">{labels.join("; ")}</p> : null}
+      {opinion.answerText ? <p><LinkedText text={opinion.answerText} /></p> : null}
+    </div>
+  </details>;
 }
 
 function CompactCheck({ question, heading, tone, form, changeable }: {
@@ -287,6 +302,7 @@ function CompactCheck({ question, heading, tone, form, changeable }: {
         {question.answerText ? <div className="whitespace-pre-wrap break-words text-xs"><LinkedText text={question.answerText} /></div> : null}
         {question.answeredBy && (delegatedAnswerThread(question.answeredBy) || isOracleName(question.answeredBy)) ? <p className="text-xs text-muted-foreground">Answered by <AnswerAuthor name={question.answeredBy} /></p> : null}
         {question.answerCommentId ? <AnswerAttachments commentId={question.answerCommentId} /> : null}
+        {!changing ? <OracleOpinion question={question} /> : null}
         {changeable ? <Button size="sm" variant="ghost" className="h-6 px-1 text-xs" onClick={() => setChanging(!changing)}>{changing ? "Keep answer" : "Change answer"}</Button> : null}
       </div>
       {changing ? form : null}
@@ -508,6 +524,7 @@ function QuestionAnswer({
       <Button size="sm" variant="ghost" onClick={onEdit}>
         Edit question
       </Button>
+      <OracleOpinion question={question} />
       <QuestionHistory question={question} />
     </fieldset>
     </div>
@@ -554,6 +571,7 @@ function IterationAnswer({ question, decision, onSave, onError }: {
           {byOracle && selected === question.selectedOptionIds[0] ? "Take over answer" : "Save answer"}
         </Button>
       </>}
+      <OracleOpinion question={question} />
       <QuestionHistory question={question} />
     </fieldset>
   );

@@ -460,6 +460,15 @@ export const MIGRATIONS: readonly Migration[] = [
     ) WHERE position = 1;`,
   // A dismissed rotation failure stays hidden across windows and reloads until a newer rotation fails.
   "ALTER TABLE manager_rotations ADD COLUMN dismissed_at TEXT;",
+  `CREATE TABLE oracle_opinions (
+    question_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY (question_id, revision)
+  );
+  CREATE TRIGGER oracle_opinions_question_deleted AFTER DELETE ON task_questions BEGIN
+    DELETE FROM oracle_opinions WHERE question_id=OLD.id;
+  END;`,
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */
