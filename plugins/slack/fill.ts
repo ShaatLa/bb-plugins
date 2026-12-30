@@ -24,7 +24,7 @@ export class Fills {
     this.wake();
   }
   private fail(row: Fill, reason: string) {
-    this.finish(row, `Slack: создана задача ${row.key}. Сессия не заполнила карточку: ${reason}.`);
+    this.finish(row, `Slack: создана задача ${row.key}. Сессия не заполнила карточку: ${reason.replace(/\.+$/, "")}.`);
   }
   async pass() {
     if (this.running) return;
@@ -44,7 +44,7 @@ export class Fills {
       if (!linked) return this.fail(row, "у проекта нет связанного проекта bb");
       if (!config.cardTier) return this.fail(row, "не выбран уровень модели");
       this.store.run("UPDATE fills SET linked=?,attempted=? WHERE task=? AND attempted IS NULL", linked, Date.now(), row.task);
-      const brief = `${marker(row.task)}\nFill card ${row.key} from the discussion and files on the card, following your role. Write the description with acceptance criteria as a «Готово, когда» list and set the priority. Do not edit the structured Definition of done. Never take the lead role or add the card to the queue. Write the result as Current state with bb work-board update ${row.key} --progress "…". Ask owner questions on the card with bb work-board question add, then end the turn. Do not message the manager.`;
+      const brief = `${marker(row.task)}\nFill card ${row.key} from the discussion and files on the card, following your role. Write the description with acceptance criteria as a «Готово, когда» list and set the priority. Do not edit the structured Definition of done. Never take the lead role or add the card to the queue. Write the result as Current state with bb work-board update ${row.key} --progress "…". Ask owner questions on the card with bb work-board question add, then end the turn. After an owner answer, write Current state again with bb work-board update ${row.key} --progress "…". Do not message the manager.`;
       try {
         const result = await this.rpc("spawn-gate", "roles.start.v1", { projectId: linked, role: config.cardRole, tier: config.cardTier, ...(config.cardEffort ? { reasoningLevel: config.cardEffort } : {}), title: `Slack · ${row.key}`, brief }, output);
         if (result.outcome === "refused") return this.fail(row, result.message);

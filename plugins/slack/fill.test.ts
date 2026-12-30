@@ -9,7 +9,7 @@ function setup() {
   f.sessions.set(project.id, "cardTier", "strong");
   f.sessions.set(project.id, "cardEffort", "high");
   f.store.run("INSERT INTO fills(task,project,key) VALUES(?,?,?)", f.task.id, project.id, f.task.key);
-  const state = { status: "working", report: false, questions: [] as object[], start: "success" };
+  const state = { status: "working", report: false, questions: [] as object[], start: "success", refusal: "not allowed" };
   const start = vi.fn();
   const attach = vi.fn();
   const archive = vi.fn(async () => ({} as never));
@@ -19,7 +19,7 @@ function setup() {
   f.harness.sdk.stub("plugins.callRpc", async (req: any) => {
     if (req.pluginId === "spawn-gate") {
       start(req.input);
-      return state.start === "success" ? { outcome: "success", threadId: "thr_fill" } : { outcome: "refused", message: "not allowed" };
+      return state.start === "success" ? { outcome: "success", threadId: "thr_fill" } : { outcome: "refused", message: state.refusal };
     }
     if (req.method === "getTask") return { task: { ...f.task, priority: "high", progressUpdatedBy: state.report ? "thr_fill" : null, progressUpdatedAt: state.report ? "2026-12-30T12:00:00.000Z" : null } };
     if (req.method === "taskThreadsAttach") { attach(req.input); return { threadId: "thr_fill" }; }
@@ -38,6 +38,7 @@ it("starts once with the configured role, tier and effort, and attaches without 
   await f.fills.pass();
   expect(f.start).toHaveBeenCalledOnce();
   expect(f.start).toHaveBeenCalledWith(expect.objectContaining({ role: "filler", tier: "strong", reasoningLevel: "high", title: "Slack · EXA-1", brief: expect.stringContaining("Never take the lead role or add the card to the queue") }));
+  expect(f.start.mock.calls[0][0].brief).toContain("After an owner answer, write Current state again");
   expect(f.start.mock.calls[0][0]).not.toHaveProperty("permissionMode");
   expect(f.attach).toHaveBeenCalledWith({ taskId: "card", threadId: "thr_fill" });
   expect(f.notice()).toBeUndefined();
@@ -99,4 +100,14 @@ it("archives a session that stays idle without a report", async () => {
   await f.fills.pass();
   expect(f.archive).toHaveBeenCalledOnce();
   expect(f.notice().text).toContain("без отчёта");
+});
+
+
+it("adds only one period to a refused start reason", async () => {
+  const f = setup();
+  f.state.start = "refused";
+  f.state.refusal = "not allowed.";
+  await f.fills.pass();
+  expect(f.notice().text).toContain("not allowed.");
+  expect(f.notice().text).not.toContain("not allowed..");
 });

@@ -7,7 +7,7 @@ const projectSchema = z.object({
   prefix: z.string(),
   name: z.string(),
   linkedBbProjectId: z.string().nullable(),
-  statuses: z.array(z.object({ id: z.string() })).optional(),
+  statuses: z.array(z.object({ id: z.string(), name: z.string().optional() })).optional(),
   workflowPolicy: z
     .object({
       doneStatus: z.string().nullish(),
@@ -95,6 +95,14 @@ export class Board {
   }
   async projects() {
     return (await this.rpc("listProjects", {}, z.object({ projects: z.array(projectSchema) }))).projects;
+  }
+  async statusCounts(projectId: string) {
+    return (await this.rpc("statusCardCounts", { projectId }, z.object({
+      counts: z.record(z.string(), z.object({ cards: z.number().int(), archived: z.number().int() })),
+    }))).counts;
+  }
+  async taskByKey(key: string) {
+    return (await this.rpc("getTaskByKey", { taskKey: key }, z.object({ task: detail.nullable() }))).task;
   }
   async setting(projectId: string, key: "manager" | "dodEnabled") {
     const out = await this.rpc(

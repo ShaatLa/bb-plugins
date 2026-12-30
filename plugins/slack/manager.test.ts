@@ -387,3 +387,36 @@ it("does not claim a sent answer when delivery cannot verify the manager yet", a
   await f.drain();
   expect(posts(f)).toHaveLength(1);
 });
+
+
+it("returns only project board facts to the assigned answerer", async () => {
+  const f = fixture();
+  const { id } = await f.question();
+  const calls: string[] = [];
+  let entries: any[] = [{ taskId: "other", position: 1, threadId: null, waiting: { reason: "blocked" } }, { taskId: "card", position: 2, threadId: null }];
+  f.harness.sdk.stub("plugins.callRpc", async (req: any) => {
+    calls.push(req.method);
+    if (req.method === "listProjects") return { projects: [{ id: "tracker", prefix: "EXA", name: "Example", linkedBbProjectId: "proj_example", statuses: [{ id: "incoming", name: "Backlog" }, { id: "done", name: "Done" }] }] };
+    if (req.method === "statusCardCounts") return { counts: { incoming: { cards: 7, archived: 2 }, done: { cards: 3, archived: 1 } } };
+    if (req.method === "projectQueueList") return { entries };
+    if (req.method === "getTaskByKey") return { task: req.input.taskKey === "EXA-1" ? { ...f.task, description: "private", progressNote: "private" } : req.input.taskKey === "OTH-1" ? { ...f.task, projectId: "other" } : null };
+    return f.rpc(req);
+  });
+  const ctx = { threadId: f.state.manager, projectId: "proj_example" };
+  const board = (key?: string, context = ctx) => f.harness.callAgentTool("slack_answer", { action: "board", id, ...(key ? { key } : {}) }, context);
+  expect(JSON.parse(String(await board()))).toEqual({ project: { id: "tracker", prefix: "EXA", name: "Example" }, statuses: [{ id: "incoming", name: "Backlog", count: 5 }, { id: "done", name: "Done", count: 2 }], queued: 2, note: "Status counts include queued cards." });
+  expect(JSON.parse(String(await board("EXA-1")))).toEqual({ key: "EXA-1", title: "Export", status: "incoming", statusName: "Backlog", queuePosition: 1, queued: true });
+  entries = [{ taskId: "card", position: 1, threadId: null, waiting: { reason: "blocked" } }];
+  expect(JSON.parse(String(await board("EXA-1")))).toMatchObject({ queuePosition: null, queued: true });
+  entries = [{ taskId: "card", position: 1, threadId: "thr_lead" }];
+  expect(JSON.parse(String(await board("EXA-1")))).toMatchObject({ queuePosition: null, queued: true });
+  entries = [];
+  expect(JSON.parse(String(await board("EXA-1")))).toMatchObject({ queuePosition: null, queued: false });
+  expect(await board("OTH-1")).toBe("Task not found in this project.");
+  expect(await board("EXA-9")).toBe("Task not found in this project.");
+  expect(await board(undefined, { ...ctx, threadId: "thr_other" })).toBe("No matching question.");
+  expect(await board(undefined, { ...ctx, projectId: "proj_other" })).toBe("No matching question.");
+  expect(await f.harness.callAgentTool("slack_answer", { action: "fetch", id, key: "EXA-1" }, ctx)).toContain("only with board");
+  expect(calls.every((method) => ["listProjects", "config.get", "statusCardCounts", "projectQueueList", "getTaskByKey"].includes(method))).toBe(true);
+  expect(f.store.job(id)?.state).toBe("sent");
+});
