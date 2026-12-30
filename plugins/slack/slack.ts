@@ -145,14 +145,13 @@ export async function recover(api: Slack, store: Store, link: Link, self: Identi
     if (ts > oldest && ts <= end) store.ingest(link, raw, self);
   };
   const pageMessages = z.object({ messages: z.array(z.unknown()) });
-  // An Alerts link reads no replies, so it needs no older parents either.
-  const history = link.purpose === "alerts" ? { ...bounds, oldest: oldest.toFixed(6) } : bounds;
+  // An Alerts link reads replies only under alerts, and it has none from before the link.
+  const history = link.purpose === "alerts" ? { ...bounds, oldest: link.since.toFixed(6) } : bounds;
   for await (const p of api.pages("conversations.history", history)) {
     if (!store.current(link.id)) return;
     for (const raw of pageMessages.parse(p).messages) {
       const parent = root.parse(raw);
       ingest(raw);
-      if (store.current(link.id)?.purpose === "alerts") continue;
       if (!(parent.reply_count || parent.thread_ts === parent.ts) || Number(parent.latest_reply) <= oldest) continue;
       for await (const replies of api.pages("conversations.replies", {
         ...bounds,

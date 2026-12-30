@@ -37,7 +37,8 @@ const message = z.object({
 });
 export function humanMessage(raw: unknown, self: string) {
   const parsed = message.safeParse(raw);
-  if (!parsed.success || parsed.data.user === self) return;
+  // Slackbot posts without a bot_id.
+  if (!parsed.success || parsed.data.user === self || parsed.data.user === "USLACKBOT") return;
   const { text, user, ts, thread_ts } = parsed.data;
   const attached = files(parsed.data.files);
   const shown = text?.trim() || fileNames(attached);

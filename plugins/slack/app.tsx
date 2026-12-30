@@ -81,7 +81,7 @@ const delays = [
 const purposeHint = {
   discussion: "Every message of a person goes to whoever answers.",
   alerts:
-    "Messages of every bot in the channel are read as plain text. Each one gets an answer in its thread or is skipped.",
+    "Messages of every bot in the channel are read as plain text. Each one gets an answer in its thread or is skipped. Replies of people under them are handled as discussion.",
 };
 const delayHint = {
   0: "The message is read as soon as it arrives.",

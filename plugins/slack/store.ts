@@ -233,10 +233,14 @@ export class Store {
     // The purpose may have changed since the caller read the link.
     const current = this.current(link.id);
     if (!current) return;
-    const alert = current.purpose === "alerts";
+    const alerts = current.purpose === "alerts";
+    const bot = alerts ? botMessage(raw, self) : undefined;
+    const m = bot ?? humanMessage(raw, self.bot);
     // An alert is redacted instead of dropped: a lost one would be invisible.
-    const m = alert ? botMessage(raw, self) : humanMessage(raw, self.bot);
+    const alert = !!bot;
     if (!m || Number(m.ts) <= current.since || (!alert && credential(m.text))) return;
+    // In an Alerts channel people are read only where they reply under an alert.
+    if (alerts && !alert && !this.one("SELECT 1 FROM inbox WHERE link=? AND ts=? AND alert=1", current.id, m.root)) return;
     const id = randomUUID();
     const inserted = this.run(
       "INSERT OR IGNORE INTO inbox(id,link,root,ts,user,text,state,alert,files,handed) VALUES (?,?,?,?,?,?,?,?,?,?)",
@@ -281,14 +285,16 @@ export class Store {
     return this.contextRows(row, precedingOnly).text;
   }
   /**
-   * A discussion as an answerer reads it for one message: what people wrote and the bot's delivered answers.
+   * A discussion as an answerer reads it for one message: what people wrote, the alert it is under, marked as a
+   * bot's, and the bot's delivered answers.
    * Without `split`, `discussion` is what people wrote before the message with every answer to that. With it,
    * `discussion` is what appeared in the thread before the message and `later` what appeared after it.
    */
   discussion(row: Row, split: boolean) {
     // `at` is when a line appeared in Slack, `asked` the time of the message it is or answers. Both in ms.
     const lines = this.all<{ author: string; text: string; at: number; asked: number }>(
-      `SELECT user AS author,text,ts*1000 AS at,ts*1000 AS asked FROM inbox WHERE link=? AND root=?
+      `SELECT CASE WHEN alert THEN 'bot ' || user ELSE user END AS author,text,ts*1000 AS at,ts*1000 AS asked
+       FROM inbox WHERE link=? AND root=?
        UNION ALL
        SELECT 'bot (this integration)',i.reply,j.posted,i.ts*1000 FROM jobs j
        JOIN inbox i ON i.id=coalesce(j.source,j.id)
