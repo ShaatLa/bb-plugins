@@ -1248,3 +1248,29 @@ it("keeps ordinary decision forms and history usable when iteration lookup fails
   fireEvent.click(earlier);
   expect(within(earlier.closest("details")!).getByText("First choice?")).toBeTruthy();
 });
+
+it("shows the requested Oracle opinion states without blocking an owner answer", async () => {
+  const f = setup();
+  const { question } = await f.structured.handlers.createQuestion({ kind: "check", askedByThread: null, taskId: f.task.id, prompt: "Check the wording?", mode: "single", options: ["Approve", "Reject"] });
+  let state: "available" | "pending" | "failed" | "opinion" = "available";
+  let calls = 0;
+  const rpc = { ...f.rpc,
+    listQuestions: async () => ({ questions: [{ ...question, ...(state === "opinion" ? { opinion: { audience: "decision", selectedOptionIds: [], answerText: "The live product is required.", cannotDecide: true } } : { oracleOpinionRequest: { state, ...(state === "failed" ? { reason: "Could not start Oracle: no provider" } : {}) } }) }] }),
+    requestOracleOpinion: async () => { calls++; state = "pending"; return { ok: true }; },
+  };
+  const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${f.task.key}` }, { rpc });
+  const group = await slot.findByRole("group", { name: "Check the wording?" });
+  fireEvent.click(within(group).getByRole("button", { name: "Ask Oracle" }));
+  await within(group).findByText("Oracle is thinking…");
+  expect(calls).toBe(1);
+  expect(within(group).getByRole("button", { name: "Save answer" })).toBeTruthy();
+  state = "failed";
+  await slot.behavior.emitRealtime("tasks:changed", { taskId: f.task.id, projectId: f.project.id });
+  await within(group).findByText("Could not start Oracle: no provider");
+  expect(within(group).getByRole("button", { name: "Ask Oracle" })).toBeTruthy();
+  state = "opinion";
+  await slot.behavior.emitRealtime("tasks:changed", { taskId: f.task.id, projectId: f.project.id });
+  fireEvent.click(await within(group).findByText("Oracle opinion unavailable"));
+  expect(within(group).getByText("The live product is required.")).toBeTruthy();
+  expect(within(group).queryByRole("button", { name: "Ask Oracle" })).toBeNull();
+});

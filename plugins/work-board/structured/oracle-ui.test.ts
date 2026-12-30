@@ -3,8 +3,10 @@ import { writeOracleBinding, writeOracleCardSetting, writeOracleMode, writeUiOra
 import { closureFixture } from "../closure/fixture";
 import { getTaskCostSpans } from "../costs";
 import { deliveryHistory } from "../delivery";
-import { onThreadGone } from "./oracle";
+import { onThreadGone, onThreadIdle } from "./oracle";
+import { createStructuredStore } from "./store";
 import { registerOracleAnswerTool } from "./oracle-tool";
+import { parseOracleEnvelope } from "./oracle-batch";
 import { UI_ORACLE_ANSWER_INSTRUCTIONS, UI_ORACLE_LINK_ANSWER_INSTRUCTIONS, UI_ORACLE_PREFIX } from "./oracle-ui-message";
 
 const ORACLE_PROJECT = "proj_oracle";
@@ -23,6 +25,7 @@ const pause = () => new Promise((resolve) => setTimeout(resolve, 50));
 async function setup(options: { ui?: Mode | "off"; perCard?: boolean; start?: "refused" } = {}) {
   const f = await closureFixture();
   disposers.push(() => f.harness.dispose());
+  f.harness.sdk.stub("threads.events.list", async () => []);
   const db = f.bb.storage.database();
   const starts: StartInput[] = [];
   f.world.spawnGate = async (_method, input) => {
@@ -488,4 +491,153 @@ describe("asking and settings", () => {
     await expect(f.harness.callRpc("config.set", { projectId: f.project.id, key: "uiOracleProject", value: "proj_oracle" })).rejects.toThrow(/read-only/);
     await expect(f.harness.callRpc("config.set", { projectId: f.project.id, key: "uiOracleEnabled", value: "on" })).rejects.toThrow(/project manager/);
   });
+});
+
+describe("explicit Oracle opinions on owner checks", () => {
+  it.each(["test", "autonomous"] as const)("keeps the check with the owner in %s mode and sends only once", async mode => {
+    const f = await setup({ ui: "off" });
+    writeOracleMode(f.bb, f.project.id, mode);
+    const question = await f.check();
+    const view = async () => (await f.structured.handlers.listQuestions({ taskId: f.card.id })).questions.find(q => q.id === question.id)!;
+    expect((await view()).oracleOpinionRequest).toEqual({ state: "available" });
+    const before = await f.owned();
+    await Promise.all([f.structured.handlers.requestOracleOpinion({ questionId: question.id, revision: question.revision }), f.structured.handlers.requestOracleOpinion({ questionId: question.id, revision: question.revision })]);
+    await vi.waitFor(() => expect(f.sent(ORACLE).filter(text => text.includes(`"questionId":"${question.id}"`))).toHaveLength(1));
+    expect(f.sent(ORACLE)[0]).toContain('"mode":"test"');
+    expect(f.sent(ORACLE)[0]).toContain("Do not enter the live product");
+    expect(parseOracleEnvelope(f.sent(ORACLE)[0]!)?.[0]).toMatchObject({ questionId: question.id, mode: "test" });
+    expect(f.route(question.id)).toBeUndefined();
+    expect(await f.owned()).toBe(before);
+    expect((await view()).oracleOpinionRequest).toEqual({ state: "pending" });
+    const result = await f.answer(ORACLE, question, 0, { answerText: "Looks good" });
+    expect(result.isError).not.toBe(true);
+    expect((await view()).opinion).toMatchObject({ audience: "decision", answerText: "Looks good" });
+    expect(f.saved(question.id).answeredBy).toBeNull();
+    await f.structured.handlers.requestOracleOpinion({ questionId: question.id, revision: question.revision });
+    expect(f.sent(ORACLE).filter(text => text.includes(`"questionId":"${question.id}"`))).toHaveLength(1);
+  });
+
+  it("retains an opinion when the owner answers while Oracle is thinking", async () => {
+    const f = await setup({ ui: "off" });
+    const question = await f.check();
+    await f.structured.handlers.requestOracleOpinion({ questionId: question.id, revision: question.revision });
+    await vi.waitFor(() => expect(f.sent(ORACLE)).toHaveLength(1));
+    await f.ownerAnswer(question.id, 0);
+    const result = await f.answer(ORACLE, question, null, { cannotDecide: true, answerText: "The live product is required." });
+    expect(result.isError).not.toBe(true);
+    const listed = (await f.structured.handlers.listQuestions({ taskId: f.card.id })).questions.find(q => q.id === question.id)!;
+    expect(listed.answeredBy).toBe("You");
+    expect(listed.opinion).toMatchObject({ cannotDecide: true, answerText: "The live product is required." });
+  });
+
+  it("starts the card session and exposes a refusal with retry", async () => {
+    const f = await setup({ ui: "off", perCard: true, start: "refused" });
+    const question = await f.check();
+    await f.structured.handlers.requestOracleOpinion({ questionId: question.id, revision: question.revision });
+    await vi.waitFor(async () => expect((await f.structured.handlers.listQuestions({ taskId: f.card.id })).questions[0]!.oracleOpinionRequest).toMatchObject({ state: "failed", reason: expect.stringContaining("tier_unavailable") }));
+    await f.structured.handlers.requestOracleOpinion({ questionId: question.id, revision: question.revision });
+    await vi.waitFor(() => expect(f.starts).toHaveLength(2));
+    expect(f.route(question.id)).toBeUndefined();
+  });
+
+  it("does not offer a decision Oracle opinion for a mockup check or a decision", async () => {
+    const f = await setup();
+    const check = await f.check({ ui: true, mockup: f.attach() });
+    const decision = await f.ask();
+    const list = (await f.structured.handlers.listQuestions({ taskId: f.card.id })).questions;
+    expect(list.find(q => q.id === check.id)?.oracleOpinionRequest).toBeUndefined();
+    expect(list.find(q => q.id === decision.id)?.oracleOpinionRequest).toBeUndefined();
+    expect(() => f.structured.handlers.requestOracleOpinion({ questionId: check.id, revision: check.revision })).toThrow();
+  });
+
+  it("allows a fresh request after the question changes", async () => {
+    const f = await setup({ ui: "off" });
+    const question = await f.check();
+    await f.structured.handlers.requestOracleOpinion({ questionId: question.id, revision: question.revision });
+    await vi.waitFor(() => expect(f.sent(ORACLE)).toHaveLength(1));
+    const edited = (await f.update(question, { prompt: "Is the updated text right?", reopen: false })).question;
+    const listed = (await f.structured.handlers.listQuestions({ taskId: f.card.id })).questions.find(q => q.id === question.id)!;
+    expect(listed.oracleOpinionRequest).toEqual({ state: "available" });
+    await f.structured.handlers.requestOracleOpinion({ questionId: edited.id, revision: edited.revision });
+    await vi.waitFor(() => expect(f.sent(ORACLE)).toHaveLength(2));
+    expect((await f.answer(ORACLE, question, 0)).isError).toBe(true);
+    expect((await f.answer(ORACLE, edited, 0)).isError).not.toBe(true);
+  });
+
+
+  it("starts and reuses the card Oracle session for explicit requests", async () => {
+    const f = await setup({ ui: "off", perCard: true });
+    const first = await f.check();
+    await f.structured.handlers.requestOracleOpinion({ questionId: first.id, revision: first.revision });
+    await vi.waitFor(() => expect(f.starts).toHaveLength(1));
+    await vi.waitFor(async () => expect((await f.structured.handlers.listQuestions({ taskId: f.card.id })).oracleThreadId).toBe("thr_card_oracle_1"));
+    expect(f.starts[0]!.brief).toContain(`"questionId":"${first.id}"`);
+    expect((await f.answer("thr_card_oracle_1", first, 0)).isError).not.toBe(true);
+    const second = await f.check({ prompt: "Check the second text?" });
+    await f.structured.handlers.requestOracleOpinion({ questionId: second.id, revision: second.revision });
+    await vi.waitFor(() => expect(f.sent("thr_card_oracle_1")).toHaveLength(1));
+    expect(f.starts).toHaveLength(1);
+  });
+
+  it("exposes a definite delivery failure and permits retry", async () => {
+    const f = await setup({ ui: "off" });
+    f.harness.sdk.stub("threads.send", async () => { throw Object.assign(new Error("unavailable"), { status: 400 }); });
+    const question = await f.check();
+    const view = async () => (await f.structured.handlers.listQuestions({ taskId: f.card.id })).questions.find(q => q.id === question.id)!;
+    await f.structured.handlers.requestOracleOpinion({ questionId: question.id, revision: question.revision });
+    await vi.waitFor(async () => expect((await view()).oracleOpinionRequest).toMatchObject({ state: "failed" }));
+    f.harness.sdk.stub("threads.send", async () => ({ delivery: "sent" }));
+    await f.structured.handlers.requestOracleOpinion({ questionId: question.id, revision: question.revision });
+    await vi.waitFor(async () => expect((await view()).oracleOpinionRequest).toMatchObject({ state: "pending" }));
+  });
+
+
+  it("fails a taken unanswered turn and does not mistake an old turn for a retry", async () => {
+    const f = await setup({ ui: "off" });
+    const events: Array<{ seq: number; type: string; data: unknown; scope: { kind: string; turnId?: string } }> = [];
+    f.harness.sdk.stub("threads.list", async () => [f.thread(ORACLE, { activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activeWorkflowCount: 0 } } as never)]);
+    f.harness.sdk.stub("threads.events.list", async ({ types, beforeSeq, limit }: { types: string[]; beforeSeq?: string; limit: string }) => events.filter(e => types.includes(e.type) && (!beforeSeq || e.seq < Number(beforeSeq))).reverse().slice(0, Number(limit)));
+    const endTurn = (index: number) => {
+      const n = index + 1, turnId = `turn_${n}`, requestId = `req_${n}`;
+      events.push({ seq: events.length + 1, type: "client/turn/requested", data: { requestId, input: [{ type: "text", text: f.sent(ORACLE)[index] }] }, scope: { kind: "thread" } });
+      events.push({ seq: events.length + 1, type: "turn/input/accepted", data: { clientRequestId: requestId }, scope: { kind: "turn", turnId } });
+      events.push({ seq: events.length + 1, type: "turn/completed", data: {}, scope: { kind: "turn", turnId } });
+    };
+    const question = await f.check();
+    const view = async () => (await f.structured.handlers.listQuestions({ taskId: f.card.id })).questions.find(q => q.id === question.id)!;
+    await f.structured.handlers.requestOracleOpinion({ questionId: question.id, revision: question.revision });
+    await vi.waitFor(() => expect(f.sent(ORACLE)).toHaveLength(1));
+    endTurn(0);
+    await onThreadIdle(f.bb, ORACLE);
+    expect((await view()).oracleOpinionRequest).toMatchObject({ state: "failed", reason: expect.stringContaining("without saving") });
+    await f.structured.handlers.requestOracleOpinion({ questionId: question.id, revision: question.revision });
+    await vi.waitFor(() => expect(f.sent(ORACLE)).toHaveLength(2));
+    await onThreadIdle(f.bb, ORACLE);
+    expect((await view()).oracleOpinionRequest).toEqual({ state: "pending" });
+    endTurn(1);
+    await onThreadIdle(f.bb, ORACLE);
+    expect((await view()).oracleOpinionRequest).toMatchObject({ state: "failed" });
+  });
+
+  it("forgets a pending request when the plugin restarts", async () => {
+    const f = await setup({ ui: "off" });
+    const question = await f.check();
+    await f.structured.handlers.requestOracleOpinion({ questionId: question.id, revision: question.revision });
+    const restarted = createStructuredStore(Object.create(f.bb) as typeof f.bb, f.store);
+    const view = (await restarted.handlers.listQuestions({ taskId: f.card.id })).questions.find(q => q.id === question.id)!;
+    expect(view.oracleOpinionRequest).toEqual({ state: "available" });
+  });
+
+
+  it("reports a failed first turn even when it ended before the session bound", async () => {
+    const f = await setup({ ui: "off", perCard: true });
+    f.world.spawnGate = async (_method, input) => {
+      f.world.threads.set("thr_first_error", { projectId: (input as StartInput).projectId, status: "error" });
+      return { outcome: "success", threadId: "thr_first_error", hostId: "host_example", providerId: "codex", model: "model-example" };
+    };
+    const question = await f.check();
+    await f.structured.handlers.requestOracleOpinion({ questionId: question.id, revision: question.revision });
+    await vi.waitFor(async () => expect((await f.structured.handlers.listQuestions({ taskId: f.card.id })).questions.find(q => q.id === question.id)?.oracleOpinionRequest).toMatchObject({ state: "failed", reason: "Oracle session failed" }));
+  });
+
 });

@@ -305,6 +305,7 @@ export const questionSchema = questionStateSchema
     }
   });
 export type TaskQuestion = z.infer<typeof questionSchema> & {
+  oracleOpinionRequest?: { state: "available" | "pending" | "failed"; reason?: string };
   opinion?: { audience: "decision" | "ui"; selectedOptionIds: string[]; answerText: string | null; cannotDecide: boolean };
   answerCommentId?: string | null;
   answerAttachments?: { id: string; fileName: string; mime: string; sizeBytes: number }[];
@@ -1351,6 +1352,10 @@ export const tasksRpcContract = {
       .strict(),
     output: taskMutationResultSchema,
   },
+  requestOracleOpinion: {
+    input: z.object({ questionId: idSchema, revision: z.number().int().positive() }).strict(),
+    output: z.object({ ok: z.literal(true) }).strict(),
+  },
   listQuestions: {
     input: z.object({ taskId: idSchema }).strict(),
     output: z.object({ questions: z.array(questionSchema.safeExtend({
@@ -1361,6 +1366,7 @@ export const tasksRpcContract = {
       answerAttachments: z.array(z.object({ id: idSchema, fileName: z.string(), mime: z.string(), sizeBytes: z.number().int().nonnegative() }).strict()).optional(),
       /** Oracle's part in this revision (read side only, never stored or exported): holding the question, or the author of its saved answer. */
       oracle: z.object({ state: z.enum(["pending", "assigned", "answered"]), threadId: z.string(), audience: z.literal("ui").optional() }).strict().optional(),
+      oracleOpinionRequest: z.object({ state: z.enum(["available", "pending", "failed"]), reason: z.string().optional() }).strict().optional(),
       opinion: z.object({ audience: z.enum(["decision", "ui"]), selectedOptionIds: z.array(idSchema), answerText: z.string().nullable(), cannotDecide: z.boolean() }).strict().optional(),
       /** The mockup link of this revision (read side only); an attachment mockup is already on the card. */
       mockupUrl: z.string().optional(),

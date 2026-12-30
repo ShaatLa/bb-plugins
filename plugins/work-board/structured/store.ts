@@ -15,7 +15,7 @@ import { getWorkflowPolicy, isClosedStatus } from "../shared/workflow-policy";
 import { endPauses } from "../pause/store";
 import { planningOn } from "../shared/project-settings";
 import { defaultTaskThreadId, deliverCommentToLatestAgent, notifyThread } from "../steer";
-import { answeredRoute, bindOracleHooks, captureOracle, dispatchOracle, isReservedOracleName, liveRoute, ORACLE_ANSWER_SOURCE_LINE, ORACLE_AUTHOR, ORACLE_BINDINGS, oracleAnswerProven, oracleHeldIds, oracleView, OracleRefusal, rebuildSnapshot, recoverOracle, releaseQuestionRoutes, type OracleCaller, type OracleSnapshot } from "./oracle";
+import { beginOpinionRequest, completeOpinion, opinionRequest, answeredRoute, bindOracleHooks, captureOracle, dispatchOracle, isReservedOracleName, liveRoute, ORACLE_ANSWER_SOURCE_LINE, ORACLE_AUTHOR, ORACLE_BINDINGS, oracleAnswerProven, oracleHeldIds, oracleView, OracleRefusal, rebuildSnapshot, recoverOracle, releaseQuestionRoutes, type OracleCaller, type OracleSnapshot } from "./oracle";
 import { cardOracleThread, isMockupLink, mockupSource, saveUiMark, uiMark } from "../db/oracle-routes";
 import { isOracleName, ORACLE_NAMES, type OracleAudience } from "../shared/oracle";
 import { checkOutbox } from "./check-outbox";
@@ -689,6 +689,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
   const handlers: Pick<
     PluginRpcHandlers<typeof tasksRpcContract>,
     | "listQuestions"
+    | "requestOracleOpinion"
     | "questionCounts"
     | "createQuestion"
     | "answerQuestion"
@@ -707,9 +708,22 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       const mockup = uiMark(db, question.id, question.revision)?.mockup;
       const opinionRow = db.prepare<[string, number], { payload: string }>("SELECT payload FROM oracle_opinions WHERE question_id=? AND revision=?").get(question.id, contentRevision(question));
       const opinion = opinionRow ? JSON.parse(opinionRow.payload) : undefined;
-      return { ...question, ...(opinion ? { opinion } : {}), ...(mockup && isMockupLink(mockup) ? { mockupUrl: mockup } : {}), ...(supersedesTask ? { supersedesTask } : {}), ...(supersededByTask ? { supersededByTask } : {}), ...(oracle ? { oracle } : {}), answerCommentId: commentId,
+      const request = opinionRequest(bb, question.id, contentRevision(question));
+      const eligible = isQuestionOpen(question) && !!captureOracle(db, question, true);
+      const oracleOpinionRequest = eligible && !opinion ? (request?.state === "pending" ? { state: "pending" as const } : request?.state === "failed" ? { state: "failed" as const, reason: request.reason } : request?.state === "completed" ? undefined : { state: "available" as const }) : undefined;
+      return { ...question, ...(oracleOpinionRequest ? { oracleOpinionRequest } : {}), ...(opinion ? { opinion } : {}), ...(mockup && isMockupLink(mockup) ? { mockupUrl: mockup } : {}), ...(supersedesTask ? { supersedesTask } : {}), ...(supersededByTask ? { supersededByTask } : {}), ...(oracle ? { oracle } : {}), answerCommentId: commentId,
         answerAttachments: commentId ? store.tasks.listAttachmentsForComment(commentId).map(({ id, fileName, mime, sizeBytes }) => ({ id, fileName, mime, sizeBytes })) : [] };
     }) }; },
+    requestOracleOpinion: ({ questionId, revision }) => {
+      const question = getQuestion(questionId);
+      if (question.revision !== revision || !isQuestionOpen(question)) throw new Error("This question has changed or is no longer open.");
+      const existing = opinionRequest(bb, questionId, revision);
+      if (existing && existing.state !== "failed") return { ok: true as const };
+      const snapshot = captureOracle(db, question, true);
+      if (!snapshot) throw new Error("This question is not eligible for an Oracle opinion.");
+      beginOpinionRequest(bb, snapshot, revision);
+      return { ok: true as const };
+    },
     questionCounts: ({ taskIds }) => ({
       counts: taskIds.length ? db.prepare<string[], { taskId: string; unanswered: number; decisions: number; checks: number; waitingOnOwner: number; newestUnansweredAt: string | null }>(`
         SELECT t.id AS taskId,
@@ -1104,7 +1118,11 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       if (!task || task.id !== caller.cardId) throw new OracleRefusal("This question is not on that card.");
       const audience: OracleAudience = uiMark(db, current.id, contentRevision(current))?.mockup && db.prepare<[string], { audience: string }>(`SELECT audience FROM ${ORACLE_BINDINGS} WHERE task_id=? AND audience='ui'`).get(task.id) ? "ui" : "decision";
       const binding = db.prepare<[string, string], { mode: string; thread_id: string; bb_project_id: string | null; session_type: string; generation: number }>(`SELECT mode, thread_id, bb_project_id, session_type, generation FROM ${ORACLE_BINDINGS} WHERE task_id=? AND audience=?`).get(task.id, audience);
-      if (binding?.mode === "autonomous") {
+      const ownerCheck = current.kind === "check" && !uiMark(db, current.id, contentRevision(current))?.mockup;
+      const requested = ownerCheck && !current.withdrawnAt && !current.supersededBy && contentRevision(current) === input.revision && opinionRequest(bb, current.id, input.revision)?.state === "pending";
+      if ((requested || binding?.mode === "test") && binding?.session_type === "card" && !binding.thread_id && binding.bb_project_id === caller.projectId)
+        throw new OracleRefusal("Work Board has not registered this session yet. Nothing changed: make the same call again in a few seconds.");
+      if (binding?.mode === "autonomous" && !requested) {
         if (oracleView(db, current)) return undefined;
         if (binding.thread_id !== caller.threadId || binding.bb_project_id !== caller.projectId || current.spec)
           throw new OracleRefusal("This session is not authorized to answer this question.");
@@ -1114,18 +1132,16 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         if (!isQuestionOpen(current)) throw new OracleRefusal("This question already has an answer.");
         if (input.revision !== current.revision) throw new OracleRefusal("The revision is stale. Read the current question from the latest message and do not retry an old revision.");
       } else {
-        if (binding?.mode !== "test") return undefined;
-        if (binding.session_type === "card" && !binding.thread_id && binding.bb_project_id === caller.projectId)
-          throw new OracleRefusal("Work Board has not registered this session yet. Nothing changed: make the same call again in a few seconds.");
-        if (binding.thread_id !== caller.threadId || binding.bb_project_id !== caller.projectId || (audience !== "ui" && current.kind !== "decision") || current.spec)
+        if (!binding || (binding.mode !== "test" && !requested)) return undefined;
+        if (binding.thread_id !== caller.threadId || binding.bb_project_id !== caller.projectId || (audience !== "ui" && current.kind !== "decision" && !ownerCheck) || current.spec)
           throw new OracleRefusal("This session is not authorized to answer this question.");
         if (current.withdrawnAt || current.supersededBy || input.revision !== contentRevision(current))
           throw new OracleRefusal("The revision is stale. Read the current question from the latest message and do not retry an old revision.");
       }
-      writeOpinion(current, input, audience, binding.mode === "test");
+      writeOpinion(current, input, audience, binding.mode === "test" || requested);
       return { questionId: current.id, revision: input.revision, taskId: current.taskId };
     });
-    if (saved) changed(saved.taskId);
+    if (saved) { completeOpinion(bb, saved.questionId, saved.revision); changed(saved.taskId); }
     return saved;
   };
   const answerAsOracle = (input: AnswerInput, caller: OracleCaller) => answerQuestion(input, undefined, false, caller);

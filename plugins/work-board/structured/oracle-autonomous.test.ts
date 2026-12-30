@@ -802,3 +802,13 @@ describe("an Oracle turn that ends without an answer", () => {
     expect(f.route(question.id)).toMatchObject({ state: "released", reason: "turn_ended_unanswered" });
   });
 });
+
+
+describe("owner check without an Oracle", () => {
+  it("does not offer or accept an opinion request", async () => {
+    const f = setup(null);
+    const { question } = await f.ask("Is the text right?", ["Approve", "Reject"], { kind: "check" });
+    expect((await f.viewOf(question.id)).oracleOpinionRequest).toBeUndefined();
+    await expect(f.call("requestOracleOpinion", { questionId: question.id, revision: question.revision })).rejects.toThrow();
+  });
+});

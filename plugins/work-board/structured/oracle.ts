@@ -8,7 +8,7 @@ import { callTierStart, reasonCodeOf } from "../schedule/policy";
 import { deliveredTexts } from "../shared/delivered-texts";
 import { errorMessage } from "../shared/errors";
 import { ORACLE_NAMES, type OracleAudience, type OracleSessionType } from "../shared/oracle";
-import { ORACLE_ANSWER_INSTRUCTIONS, ORACLE_OPINION_INSTRUCTIONS, ORACLE_ANSWER_TOOL, ORACLE_PREFIX } from "./oracle-batch";
+import { ORACLE_ANSWER_INSTRUCTIONS, ORACLE_OPINION_INSTRUCTIONS, ORACLE_CHECK_OPINION_INSTRUCTIONS, ORACLE_ANSWER_TOOL, ORACLE_PREFIX } from "./oracle-batch";
 import { packageOracleCopy } from "./oracle-queue";
 import { uiOracleText } from "./oracle-ui-message";
 
@@ -18,11 +18,53 @@ export type OracleMode = "test" | "autonomous";
 type Binding = { audience: OracleAudience; bb_project_id: string | null; thread_id: string; mode: OracleMode; generation: number; session_type: OracleSessionType; card_tier: string; card_reasoning: string };
 /** The exact routed revision a decision was handed to Oracle as: what every later write is fenced on. */
 export type OracleRouteRef = { questionId: string; revision: number; generation: number };
-export type OracleSnapshot = { trackerId: string; taskId: string; questionId: string; binding: Binding; text: string; route?: OracleRouteRef };
+export type OracleSnapshot = { trackerId: string; taskId: string; questionId: string; binding: Binding; text: string; route?: OracleRouteRef; opinionRequest?: OpinionRequest };
 export type RouteRow = {
   question_id: string; task_id: string; tracker_id: string; bb_project_id: string; thread_id: string; generation: number;
   audience: OracleAudience; revision: number; state: "pending" | "assigned" | "answered" | "released"; delivery: "queued" | "in_flight" | "accepted"; answered_revision: number | null; reason: string | null;
 };
+
+/** An explicit request is process-local and fenced to one question revision. */
+export type OpinionRequest = { questionId: string; taskId: string; trackerId: string; projectId: string | null; revision: number; state: "pending" | "completed" | "failed"; reason?: string; threadId?: string; afterSeq?: number; accepted?: boolean };
+const requests = new WeakMap<BbPluginApi, Map<string, OpinionRequest>>();
+const requestMap = (bb: BbPluginApi) => {
+  let map = requests.get(bb);
+  if (!map) requests.set(bb, map = new Map());
+  return map;
+};
+export const opinionRequest = (bb: BbPluginApi, id: string, revision: number) => {
+  const request = requestMap(bb).get(id);
+  return request?.revision === revision ? request : undefined;
+};
+export function beginOpinionRequest(bb: BbPluginApi, snapshot: OracleSnapshot, revision: number): void {
+  const current = opinionRequest(bb, snapshot.questionId, revision);
+  if (current && current.state !== "failed") return;
+  const request: OpinionRequest = { questionId: snapshot.questionId, taskId: snapshot.taskId, trackerId: snapshot.trackerId, projectId: snapshot.binding.bb_project_id, revision, state: "pending" };
+  requestMap(bb).set(snapshot.questionId, request);
+  refreshOpinion(bb, request);
+  dispatchOracle(bb, { ...snapshot, opinionRequest: request });
+}
+function refreshOpinion(bb: BbPluginApi, request: OpinionRequest): void {
+  bb.realtime.publish("tasks:changed", { taskId: request.taskId, projectId: request.trackerId });
+}
+function currentRequest(bb: BbPluginApi, request: OpinionRequest): boolean {
+  if (requestMap(bb).get(request.questionId) !== request || request.state !== "pending") return false;
+  const row = bb.storage.database().prepare<[string], { payload: string }>("SELECT payload FROM task_questions WHERE id=?").get(request.questionId);
+  if (!row) return false;
+  const question = JSON.parse(row.payload) as TaskQuestion;
+  const states = [...question.history, question];
+  let at = states.length - 1;
+  while (at > 0 && (states[at]!.selectedOptionIds.length > 0 || states[at]!.answerText)) at--;
+  return !question.withdrawnAt && !question.supersededBy && states[at]!.revision === request.revision;
+}
+function failOpinion(bb: BbPluginApi, request: OpinionRequest | undefined, reason: string): void {
+  if (!request || !currentRequest(bb, request)) return;
+  request.state = "failed"; request.reason = reason; refreshOpinion(bb, request);
+}
+export function completeOpinion(bb: BbPluginApi, questionId: string, revision: number): void {
+  const request = opinionRequest(bb, questionId, revision);
+  if (request && request.state === "pending") { request.state = "completed"; refreshOpinion(bb, request); }
+}
 
 const chains = new Map<string, Promise<void>>();
 const running = new Set<string>();
@@ -53,8 +95,8 @@ function textOf(db: Database, audience: OracleAudience, card: { id: string; titl
 }
 
 /** The decision Oracle's message of one decision. */
-function wireText(card: { id: string; title: string; key: string }, question: TaskQuestion, mode: OracleMode): string {
-  return ORACLE_PREFIX + JSON.stringify({ cardId: card.id, cardKey: card.key, cardTitle: card.title, questionId: question.id, revision: question.revision, askedByThread: question.askedByThread ?? null, mode, prompt: question.prompt, steps: question.steps, selectionMode: question.mode, allowOther: question.allowOther, options: question.options.map(o => ({ id: o.id, label: o.label, recommended: o.recommended ?? false })), answerInstructions: mode === "autonomous" ? ORACLE_ANSWER_INSTRUCTIONS : ORACLE_OPINION_INSTRUCTIONS });
+function wireText(card: { id: string; title: string; key: string }, question: TaskQuestion, mode: OracleMode, checkOpinion = false): string {
+  return ORACLE_PREFIX + JSON.stringify({ cardId: card.id, cardKey: card.key, cardTitle: card.title, questionId: question.id, revision: question.revision, askedByThread: question.askedByThread ?? null, mode, prompt: question.prompt, steps: question.steps, selectionMode: question.mode, allowOther: question.allowOther, options: question.options.map(o => ({ id: o.id, label: o.label, recommended: o.recommended ?? false })), answerInstructions: mode === "autonomous" ? ORACLE_ANSWER_INSTRUCTIONS : checkOpinion ? ORACLE_CHECK_OPINION_INSTRUCTIONS : ORACLE_OPINION_INSTRUCTIONS });
 }
 
 /**
@@ -62,7 +104,7 @@ function wireText(card: { id: string; title: string; key: string }, question: Ta
  * alone while it is turned on; any other decision goes to the decision Oracle. In test mode it only builds the copy; in autonomous mode it also
  * assigns the route in the same transaction, so a reader sees the question held by Oracle from the first commit.
  */
-export function captureOracle(db: Database, question: TaskQuestion): OracleSnapshot | undefined {
+export function captureOracle(db: Database, question: TaskQuestion, opinion = false): OracleSnapshot | undefined {
   try {
   if (question.answeredBy || question.withdrawnAt || question.supersededBy) return;
   const card = db.prepare<[string], { id: string; title: string; trackerId: string; key: string; archived: number; closed?: number }>(
@@ -72,7 +114,7 @@ export function captureOracle(db: Database, question: TaskQuestion): OracleSnaps
   const bound = db.prepare<[string, string], Binding>(`SELECT * FROM ${ORACLE_BINDINGS} WHERE task_id=? AND audience=?`);
   const mark = uiMark(db, question.id, question.revision);
   const ui = mark?.mockup ? bound.get(card.id, "ui") : undefined;
-  if (!ui && question.kind !== "decision") return;
+  if (opinion ? question.kind !== "check" || !!mark?.mockup || !!question.spec : !ui && question.kind !== "decision") return;
   const binding = ui ?? bound.get(card.id, "decision");
   // The permanent type with no session stays silent. A per-card type with no project goes on: its dispatch says why nothing starts.
   if (!binding || (binding.session_type === "permanent" && !binding.thread_id)) return;
@@ -80,6 +122,10 @@ export function captureOracle(db: Database, question: TaskQuestion): OracleSnaps
   if (ui && !mockupSource(db, card.id, mark!.mockup!)) return;
   const { audience } = binding;
   const snapshot = { trackerId: card.trackerId, taskId: card.id, questionId: question.id, binding };
+  if (opinion) {
+    if (card.archived === 1 || card.closed) return;
+    return { ...snapshot, text: wireText(card, question, "test", true) };
+  }
   if (binding.mode === "autonomous") {
     // A closed or archived card is never routed: the owner decides there.
     const refused = card.archived === 1 || Boolean(card.closed) || Boolean(question.spec);
@@ -252,22 +298,36 @@ function deliver(bb: BbPluginApi, snapshot: OracleSnapshot): void {
     catch (error) {
       const cause = typeof error === "object" && error !== null && "code" in error && error.code === "thread_not_found" ? "not_found" : "unavailable";
       bb.log.warn(`oracle_lookup_${cause} tracker=${trackerId} thread=${binding.thread_id}`);
+      failOpinion(bb, snapshot.opinionRequest, `Oracle session ${cause}`);
       if (cause === "not_found") onThreadGone(bb, { id: binding.thread_id }, cause);
       return;
     }
     try {
       if (thread?.id === binding.thread_id && (thread.deletedAt != null || thread.archivedAt != null)) onThreadGone(bb, thread, thread.deletedAt != null ? "deleted" : "archived");
-      if (!thread || thread.id !== binding.thread_id || thread.projectId !== binding.bb_project_id || thread.deletedAt != null || thread.archivedAt != null || thread.status === "stopping" || isSideChatShapedThread(thread)) { bb.log.warn(`oracle_lookup_unusable tracker=${trackerId} thread=${binding.thread_id}`); return; }
+      if (!thread || thread.id !== binding.thread_id || thread.projectId !== binding.bb_project_id || thread.deletedAt != null || thread.archivedAt != null || thread.status === "stopping" || isSideChatShapedThread(thread)) { bb.log.warn(`oracle_lookup_unusable tracker=${trackerId} thread=${binding.thread_id}`); failOpinion(bb, snapshot.opinionRequest, "Oracle session is unavailable"); return; }
       // Read again at each write boundary: the binding and mode may change while the queue or the host is being read.
       const bound = () => {
         const current = bb.storage.database().prepare<[string, string, string], Binding>(`SELECT * FROM ${ORACLE_BINDINGS} WHERE task_id=? AND tracker_id=? AND audience=?`).get(taskId, trackerId, binding.audience);
         return Boolean(current && current.thread_id === binding.thread_id && current.bb_project_id === binding.bb_project_id && current.mode === binding.mode);
       };
-      if (!bound()) return;
-      const packaged = await packageOracleCopy(bb, { threadId: binding.thread_id, text, authorize: bound, recheck: bound });
+      const authorized = () => bound() && (!snapshot.opinionRequest || currentRequest(bb, snapshot.opinionRequest));
+      if (!authorized()) { failOpinion(bb, snapshot.opinionRequest, "Oracle session changed"); return; }
+      if (snapshot.opinionRequest) {
+        const events = await bb.sdk.threads.events.list({ threadId: binding.thread_id, types: ["client/turn/requested"], order: "desc", limit: "1", signal: AbortSignal.timeout(historyLimits.readTimeoutMs) });
+        snapshot.opinionRequest.threadId = binding.thread_id;
+        snapshot.opinionRequest.afterSeq = Number(events[0]?.seq ?? 0);
+      }
+      const packaged = await packageOracleCopy(bb, { threadId: binding.thread_id, text, authorize: authorized, recheck: authorized });
       if (packaged.kind === "unknown") bb.log.warn(`oracle_update_inconclusive tracker=${trackerId} thread=${binding.thread_id}`);
-      else if (packaged.kind === "send" && !(await packaged.completion).ok) bb.log.warn(`oracle_send_failed tracker=${trackerId} thread=${binding.thread_id}`);
-    } catch { bb.log.warn(`oracle_send_failed tracker=${trackerId} thread=${binding.thread_id}`); }
+      else if (packaged.kind === "send") {
+        const result = await packaged.completion;
+        if (!result.ok) {
+          bb.log.warn(`oracle_send_failed tracker=${trackerId} thread=${binding.thread_id}`);
+          if (isDefiniteSendFailure(result.error)) failOpinion(bb, snapshot.opinionRequest, "Could not deliver to Oracle");
+        }
+      }
+      if (snapshot.opinionRequest && (packaged.kind === "merged" || packaged.kind === "send")) snapshot.opinionRequest.accepted = true;
+    } catch { bb.log.warn(`oracle_send_failed tracker=${trackerId} thread=${binding.thread_id}`); failOpinion(bb, snapshot.opinionRequest, "Could not deliver to Oracle"); }
   });
   chains.set(binding.thread_id, next);
   void next.finally(() => { if (chains.get(binding.thread_id) === next) chains.delete(binding.thread_id); });
@@ -308,6 +368,7 @@ async function dispatchCard(bb: BbPluginApi, snapshot: OracleSnapshot): Promise<
     if (threadId) deliver(bb, { ...snapshot, binding: { ...binding, thread_id: threadId } });
   } catch (error) {
     bb.log.warn(`oracle_dispatch_failed tracker=${snapshot.trackerId} question=${snapshot.questionId} cause=${error instanceof Error ? error.name : "error"}`);
+    failOpinion(bb, snapshot.opinionRequest, "Could not start Oracle");
   }
 }
 
@@ -316,6 +377,7 @@ function startFailed(bb: BbPluginApi, joined: readonly OracleSnapshot[], reason:
   for (const snapshot of joined) {
     bb.log.warn(`oracle_start_failed tracker=${snapshot.trackerId} question=${snapshot.questionId} reason=${reason}`);
     if (snapshot.route) returnToOwner(bb, snapshot.route, "start_failed");
+    failOpinion(bb, snapshot.opinionRequest, `Could not start Oracle: ${reason}`);
   }
 }
 
@@ -373,6 +435,12 @@ async function startSession(bb: BbPluginApi, first: OracleSnapshot, closedBefore
   bb.realtime.publish("threads:changed", { taskId });
   const read = readOracleHistory(bb, threadId);
   if (accepted === "bound") {
+    if (first.opinionRequest && currentRequest(bb, first.opinionRequest)) {
+      first.opinionRequest.threadId = threadId;
+      first.opinionRequest.afterSeq = 0;
+      first.opinionRequest.accepted = true;
+      void read.then(thread => thread?.status === "error" ? failOpinion(bb, first.opinionRequest, "Oracle session failed") : onThreadIdle(bb, threadId));
+    }
     const { route } = first;
     if (route) {
       settleAccepted(bb, route);
@@ -382,6 +450,7 @@ async function startSession(bb: BbPluginApi, first: OracleSnapshot, closedBefore
     bb.realtime.publish("tasks:changed", { taskId, projectId: trackerId });
     return threadId;
   }
+  for (const snapshot of joined) failOpinion(bb, snapshot.opinionRequest, "Oracle session could not be bound");
   bb.log.info(`oracle_start_unbound thread=${threadId} task=${taskId} reason=${accepted === "discarded" ? "settings_or_card_changed" : "card_closed"}`);
   if (accepted !== "discarded") await hooks.get(bb)?.lateOracle(accepted.closureId, threadId);
   return undefined;
@@ -416,6 +485,7 @@ async function readOracleHistory(bb: BbPluginApi, threadId: string) {
 export function onThreadGone(bb: BbPluginApi, thread: OracleHostTimes & { id: string; projectId?: string }, reason: string): void {
   const db = bb.storage.database();
   for (const row of liveRoutesOf(db, thread.id)) returnToOwner(bb, refOf(row), `thread_${reason}`);
+  for (const request of requestMap(bb).values()) if (request.threadId === thread.id) failOpinion(bb, request, `Oracle session ${reason}`);
   // A card's own session that is gone is forgotten: the next question starts another.
   const bound = db.prepare<[string], { task_id: string; tracker_id: string }>("DELETE FROM oracle_sessions WHERE thread_id=? RETURNING task_id, tracker_id").get(thread.id);
   if (bound) bb.realtime.publish("tasks:changed", { taskId: bound.task_id, projectId: bound.tracker_id });
@@ -429,6 +499,7 @@ export function onThreadGone(bb: BbPluginApi, thread: OracleHostTimes & { id: st
  * before acceptance, or an earlier error status, never reaches this.
  */
 export function onThreadFailed(bb: BbPluginApi, thread: Lifecycle): void {
+  for (const request of requestMap(bb).values()) if (request.threadId === thread.id && request.projectId === thread.projectId && request.accepted) failOpinion(bb, request, "Oracle session failed");
   for (const row of liveRoutesOf(bb.storage.database(), thread.id)) {
     if (row.state === "assigned" && row.delivery === "accepted" && row.bb_project_id === thread.projectId) returnToOwner(bb, refOf(row), "thread_failed");
   }
@@ -438,9 +509,9 @@ const TURN_PAGE = 100;
 const TURN_PAGES = 5;
 
 /** The routed revisions an ended turn of the session took. A copy still queued, or taken by a turn that has not completed, is not among them. */
-async function takenByEndedTurn(bb: BbPluginApi, threadId: string, rows: readonly RouteRow[]): Promise<RouteRow[]> {
+async function takenByEndedTurn<T extends { question_id: string; revision: number; afterSeq?: number }>(bb: BbPluginApi, threadId: string, rows: readonly T[]): Promise<T[]> {
   const waiting = new Set(rows);
-  const taken: RouteRow[] = [];
+  const taken: T[] = [];
   const ended = new Set<string>();
   const turnOfRequest = new Map<string, string>();
   let beforeSeq: string | undefined;
@@ -454,6 +525,7 @@ async function takenByEndedTurn(bb: BbPluginApi, threadId: string, rows: readonl
         if (!turn || !ended.has(turn)) continue;
         const texts = deliveredTexts(data);
         for (const row of waiting) {
+          if (Number(event.seq) <= (row.afterSeq ?? 0)) continue;
           if (!texts.some(text => text.includes(`"questionId":"${row.question_id}","revision":${row.revision},`))) continue;
           waiting.delete(row);
           taken.push(row);
@@ -475,13 +547,16 @@ async function takenByEndedTurn(bb: BbPluginApi, threadId: string, rows: readonl
  */
 export async function onThreadIdle(bb: BbPluginApi, threadId: string): Promise<void> {
   const rows = liveRoutesOf(bb.storage.database(), threadId);
-  if (!rows.length) return;
+  const pending = [...requestMap(bb).values()].filter(request => request.threadId === threadId && currentRequest(bb, request));
+  if (!rows.length && !pending.length) return;
   try {
     const [thread] = await bb.sdk.threads.list({ threadIds: [threadId], limit: 1, includeHidden: true });
     if (thread?.id !== threadId || (thread.status !== "idle" && thread.status !== "error")) return;
     const { activeBackgroundAgentCount, activeBackgroundCommandCount, activeWorkflowCount } = thread.activity;
     if (activeBackgroundAgentCount + activeBackgroundCommandCount + activeWorkflowCount > 0) return;
     for (const row of await takenByEndedTurn(bb, threadId, rows)) returnToOwner(bb, refOf(row), "turn_ended_unanswered");
+    const copies = pending.map(request => ({ question_id: request.questionId, revision: request.revision, afterSeq: request.afterSeq, request }));
+    for (const copy of await takenByEndedTurn(bb, threadId, copies)) failOpinion(bb, copy.request, "Oracle finished without saving an opinion");
   } catch (error) {
     bb.log.warn(`oracle_turn_check_failed thread=${threadId} cause=${errorMessage(error).slice(0, 80)}`);
   }

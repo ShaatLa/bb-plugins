@@ -315,6 +315,7 @@ function QuestionAnswer({
   onSave,
   onEdit,
   onError,
+  onAskOracle,
   replacement,
 }: {
   question: TaskQuestion;
@@ -322,8 +323,10 @@ function QuestionAnswer({
   replacement?: ReactNode;
   onSave: (ids: string[], answerText: string | null, files: File[]) => Promise<void>;
   onEdit: () => void;
+  onAskOracle: () => Promise<void>;
   onError: (message: string) => void;
 }) {
+  const [askingOracle, setAskingOracle] = useState(false);
   const [files, setFiles] = useState<File[]>([]);
   const filesLoaded = useRef(false);
   useEffect(() => {
@@ -524,6 +527,12 @@ function QuestionAnswer({
       <Button size="sm" variant="ghost" onClick={onEdit}>
         Edit question
       </Button>
+      {question.oracleOpinionRequest && !question.opinion ? <div className="border-t border-border pt-2 text-xs text-muted-foreground">
+        {question.oracleOpinionRequest.state === "pending" || askingOracle ? <p role="status" className="flex items-center gap-1.5"><Icon name="Spinner" className="size-3 animate-spin" />Oracle is thinking…</p> : <>
+          <Button size="sm" variant="outline" onClick={async () => { setAskingOracle(true); try { await onAskOracle(); } catch (error) { onError(errorMessage(error)); } finally { setAskingOracle(false); } }}>Ask Oracle</Button>
+          {question.oracleOpinionRequest.reason ? <p className="mt-2 text-destructive">{question.oracleOpinionRequest.reason}</p> : null}
+        </>}
+      </div> : null}
       <OracleOpinion question={question} />
       <QuestionHistory question={question} />
     </fieldset>
@@ -697,6 +706,7 @@ export function QuestionsSection({
           question={question}
           replacement={replacement(question)}
           onError={onError}
+          onAskOracle={async () => { await rpc.call("requestOracleOpinion", { questionId: question.id, revision: question.revision }); query.refresh(); }}
           onEdit={() => {
             onAddingChange(false);
             setEditing(question);

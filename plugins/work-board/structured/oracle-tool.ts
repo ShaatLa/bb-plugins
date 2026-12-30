@@ -35,7 +35,7 @@ export function registerOracleAnswerTool(bb: BbPluginApi, store: TasksApiStore):
       const projectId = typeof ctx?.projectId === "string" ? ctx.projectId : "";
       if (!threadId.startsWith("thr_") || !projectId.startsWith("proj_")) return fail("Use this tool from a verified BB project session.");
       const parsed = parameters.safeParse(raw);
-      if (!parsed.success) return fail("Provide cardId, questionId and revision, and either selectedOptionIds and/or answerText, or only cannotDecide: true.");
+      if (!parsed.success) return fail("Provide cardId, questionId and revision, and selectedOptionIds and/or answerText, or cannotDecide: true with an optional opinion.");
       const input = parsed.data;
       const answering = (input.selectedOptionIds?.length ?? 0) > 0 || input.answerText !== undefined;
       const caller = { threadId, projectId, cardId: input.cardId };

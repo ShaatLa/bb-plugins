@@ -18,6 +18,7 @@ export const ORACLE_ANSWER_TOOL = "work_board_answer_oracle_question";
 const LEGACY_ORACLE_ANSWER_INSTRUCTIONS = `Call ${ORACLE_ANSWER_TOOL} with cardId, questionId and revision from this message. Supply selectedOptionIds using the option IDs shown, answerText, or both for a multiple-choice question. If you cannot decide, supply cannotDecide: true instead. To revise your own answer, use the revision returned by the tool. If the tool rejects the request, stop and read its error. Do not retry an old revision.`;
 export const ORACLE_ANSWER_INSTRUCTIONS = `Call ${ORACLE_ANSWER_TOOL} with cardId, questionId and revision from this message. Supply selectedOptionIds using the option IDs shown, answerText, or both for a multiple-choice question. If you cannot decide, supply cannotDecide: true to return the question to the owner; you may include selectedOptionIds and/or answerText as an opinion. With answerText alone it records the reason. To revise your own answer, use the revision returned by the tool. If the tool rejects the request, stop and read its error. Do not retry an old revision.`;
 export const ORACLE_OPINION_INSTRUCTIONS = `Call ${ORACLE_ANSWER_TOOL} with cardId, questionId and revision from this message. Give your chosen option IDs in selectedOptionIds and explain your opinion in answerText. If you cannot decide, supply cannotDecide: true and explain why in answerText. Your opinion is shown to the owner and does not answer the question. If the tool rejects the request, stop and read its error. Do not retry an old revision.`;
+export const ORACLE_CHECK_OPINION_INSTRUCTIONS = ORACLE_OPINION_INSTRUCTIONS + " Do not enter the live product. If the check requires it, say you cannot decide and explain why.";
 
 /** The fields of one v1 block: exactly these, no others. A block written by this plugin is the compact JSON.stringify of them. */
 const BLOCK_KEYS = ["cardId", "cardKey", "cardTitle", "questionId", "revision", "askedByThread", "mode", "prompt", "steps", "selectionMode", "allowOther", "options", "answerInstructions"];
@@ -45,7 +46,7 @@ function parseBlock(json: string): OracleBlock | undefined {
   if (mode !== "test" && mode !== "autonomous") return undefined;
   if (!isString(v.cardKey) || !isString(v.cardTitle) || !Number.isSafeInteger(v.revision)) return undefined;
   // Recognize older test copies as well as messages written by this version.
-  if (mode === "autonomous" ? v.answerInstructions !== ORACLE_ANSWER_INSTRUCTIONS && v.answerInstructions !== LEGACY_ORACLE_ANSWER_INSTRUCTIONS : v.answerInstructions !== ORACLE_OPINION_INSTRUCTIONS && v.answerInstructions !== null) return undefined;
+  if (mode === "autonomous" ? v.answerInstructions !== ORACLE_ANSWER_INSTRUCTIONS && v.answerInstructions !== LEGACY_ORACLE_ANSWER_INSTRUCTIONS : v.answerInstructions !== ORACLE_OPINION_INSTRUCTIONS && v.answerInstructions !== ORACLE_CHECK_OPINION_INSTRUCTIONS && v.answerInstructions !== null) return undefined;
   if (!Array.isArray(v.options)) return undefined;
   for (const option of v.options) {
     if (typeof option !== "object" || option === null || Array.isArray(option) || !sameKeys(option, OPTION_KEYS) || typeof (option as Record<string, unknown>).recommended !== "boolean") return undefined;
