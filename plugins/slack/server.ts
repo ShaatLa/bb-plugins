@@ -120,6 +120,10 @@ export default function plugin(bb: BbPluginApi) {
     })();
   }
   const { dispatch, sessions } = registerManager(bb, store, board, wake, () => current?.api);
+  store.onDiscussion = (link, id) => {
+    const session = current;
+    if (session) void new Intake(store, board, session.api, session.identity).reactWaitingRow(link, id);
+  };
   let revision = 0,
     restart: AbortController | undefined;
   settings.onChange(() => {

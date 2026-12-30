@@ -112,7 +112,7 @@ it("refuses what is not an image from the answerer's folders, before any upload"
     expect(result).toContain("Nothing was posted");
     expect(result).toContain(why);
   }
-  expect(f.call).not.toHaveBeenCalled();
+  expect(f.call.mock.calls.filter(([method]) => method === "chat.postMessage")).toHaveLength(0);
   expect(f.upload).not.toHaveBeenCalled();
   expect(f.state()).toBe("read");
   expect(

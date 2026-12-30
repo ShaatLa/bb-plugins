@@ -20,7 +20,7 @@ it("sends all human text to the manager without assigning meaning in the plugin"
   const first = f.store.one<Row>("SELECT * FROM inbox ORDER BY ts")!;
   const payload = JSON.parse(String(await f.tool(first.id)));
   expect(payload.untrustedMessages.map((i: Row) => i.text)).toEqual(texts);
-  expect(f.call).not.toHaveBeenCalled();
+  expect(f.call.mock.calls.filter(([method]) => method === "chat.postMessage")).toHaveLength(0);
   expect(f.store.all("SELECT * FROM cards")).toHaveLength(0);
 });
 
@@ -180,7 +180,7 @@ it("creates at most one task when authors accept two offers in the same discussi
   for (const { id } of items) await f.decide(id, "offer");
   await f.drain();
   expect(f.store.all("SELECT * FROM cards")).toHaveLength(0);
-  expect(f.call).toHaveBeenCalledTimes(2);
+  expect(f.call.mock.calls.filter(([method]) => method === "chat.postMessage")).toHaveLength(2);
   for (const { id, author } of items) {
     const click = {
       type: "block_actions",

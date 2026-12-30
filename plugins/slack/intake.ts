@@ -374,6 +374,42 @@ export class Intake {
     }
   }
   /** Reconcile the mark on the original message, including after a restart. */
+  reactWaitingRow(link: Link, id: string): Promise<void> {
+    const s = this.store;
+    const running = s.waitingWrites.get(id);
+    if (running) return running;
+    const write = async () => {
+      while (this.valid(link)) {
+        const row = s.row(id);
+        if (!row) return;
+        const waiting = row.state === "new" || !!s.one("SELECT 1 FROM jobs WHERE coalesce(source,id)=? AND state IN ('waiting','queued','sent','read','posting')", id);
+        if (s.waitingReactions.get(id) === waiting) return;
+        s.waitingReactions.delete(id);
+        try {
+          if (waiting) {
+            try { await this.api.reaction(link.channel, row.ts, "loading", true); }
+            catch (e) {
+              if (!(e instanceof SlackError && e.code === "invalid_name")) throw e;
+              await this.api.reaction(link.channel, row.ts, "hourglass_flowing_sand", true);
+            }
+          } else {
+            await this.api.reaction(link.channel, row.ts, "loading", false);
+            await this.api.reaction(link.channel, row.ts, "hourglass_flowing_sand", false);
+          }
+          if (!this.valid(link)) return;
+          s.waitingReactions.set(id, waiting);
+          if (!waiting) s.run("UPDATE inbox SET handed=0 WHERE id=? AND state!='new' AND NOT EXISTS (SELECT 1 FROM jobs WHERE coalesce(source,id)=? AND state IN ('waiting','queued','sent','read','posting'))", id, id);
+        } catch (e) {
+          if (e instanceof SlackError && e.code === "message_not_found") s.run("UPDATE inbox SET handed=0 WHERE id=?", id);
+          else if (e instanceof SlackError && e.code === "missing_scope") s.waitingReactions.set(id, waiting);
+          return;
+        }
+      }
+    };
+    const result = write().finally(() => s.waitingWrites.delete(id));
+    s.waitingWrites.set(id, result);
+    return result;
+  }
   async reactWaiting() {
     const s = this.store;
     const until = Date.now() + 25_000;
@@ -381,32 +417,7 @@ export class Intake {
       const rows = s.all<Row>("SELECT * FROM inbox WHERE link=? AND handed=1", link.id);
       for (const row of rows) {
         if (Date.now() < this.api.reactionRetryAt || Date.now() >= until || !this.valid(link)) return;
-        const waiting = !!s.one("SELECT 1 FROM jobs WHERE coalesce(source,id)=? AND state IN ('waiting','queued','sent','read','posting')", row.id);
-        if (s.waitingReactions.get(row.id) === waiting) continue;
-        s.waitingReactions.delete(row.id);
-        try {
-          // Remove both possibilities after a restart or an ambiguous write.
-          await this.api.reaction(link.channel, row.ts, "loading", false);
-          await this.api.reaction(link.channel, row.ts, "hourglass_flowing_sand", false);
-          if (waiting) {
-            try { await this.api.reaction(link.channel, row.ts, "loading", true); }
-            catch (e) {
-              if (!(e instanceof SlackError && e.code === "invalid_name")) throw e;
-              await this.api.reaction(link.channel, row.ts, "hourglass_flowing_sand", true);
-            }
-          }
-          if (this.valid(link)) {
-            s.waitingReactions.set(row.id, waiting);
-            if (!waiting) s.run("UPDATE inbox SET handed=0 WHERE id=? AND NOT EXISTS (SELECT 1 FROM jobs WHERE coalesce(source,id)=? AND state IN ('waiting','queued','sent','read','posting'))", row.id, row.id);
-          }
-        } catch (e) {
-          if (e instanceof SlackError && e.code === "message_not_found") s.run("UPDATE inbox SET handed=0 WHERE id=?", row.id);
-          else if (e instanceof SlackError && e.code === "missing_scope") {
-            s.waitingReactions.set(row.id, waiting);
-            return;
-          }
-          // Other errors retry on the next pass.
-        }
+        await this.reactWaitingRow(link, row.id);
       }
     }
   }

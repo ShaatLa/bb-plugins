@@ -4,6 +4,8 @@ import { fixture, identity, message } from "./fixture";
 import { registerManager } from "./manager";
 import { Store, type Job } from "./store";
 
+const posts = (f: ReturnType<typeof fixture>) => f.call.mock.calls.filter(([method]) => method === "chat.postMessage");
+
 it("keeps context private, accepts an explicit answer once and promotes a later request once", async () => {
   const f = fixture();
   const sentinel = "unshared-context";
@@ -36,7 +38,7 @@ it("keeps context private, accepts an explicit answer once and promotes a later 
   await f.tool(job.id, "Again");
   await f.harness.emitThreadEvent("thread.idle", { thread: f.thread(), lastAssistantText: sentinel });
   await f.drain();
-  expect(f.call).toHaveBeenCalledOnce();
+  expect(posts(f).filter(([, body]) => body?.channel === "CONE")).toHaveLength(1);
   expect(f.call).toHaveBeenCalledWith(
     "chat.postMessage",
     expect.objectContaining({ text: "Use Export", channel: "CONE", thread_ts: job.root, unfurl_links: false }),
@@ -178,7 +180,7 @@ it("batches only at first fetch, isolates threads and leaves overflow for anothe
     lastAssistantText: "private",
   });
   await f.drain();
-  expect(f.call).not.toHaveBeenCalled();
+  expect(posts(f)).toHaveLength(0);
   await f.dispatch();
   expect(f.send).toHaveBeenCalledTimes(2);
   const next = f.store.one<Job>("SELECT * FROM jobs WHERE state='sent'")!;
@@ -220,7 +222,7 @@ it("resumes a busy manager's queue after restart and gives the delivered batch i
   ).untrustedMessages;
   expect(batch).toHaveLength(2);
   expect(batch[1].discussion).toContain("Где скачать");
-  expect(f.call).not.toHaveBeenCalled();
+  expect(posts(f)).toHaveLength(0);
 });
 
 function busyManager() {
@@ -257,7 +259,7 @@ it.each(["dispatch", "fetch"])("keeps a thread reply across the gap between dequ
   await f.decide(id, "offer");
   await f.drain();
   expect(f.store.job(id)?.state).toBe("offered");
-  expect(f.call).toHaveBeenCalledOnce();
+  expect(posts(f)).toHaveLength(1);
   expect(f.call).toHaveBeenCalledWith("chat.postMessage", expect.objectContaining({ thread_ts: "11.0" }));
 });
 
@@ -282,7 +284,7 @@ it("resets the missing receipt timeout on reappearance and allows ten minutes fo
   await checkAt(14);
   expect(f.store.job(id)).toMatchObject({ state: "failed", started: 0 });
   await f.drain();
-  expect(f.call).not.toHaveBeenCalled();
+  expect(posts(f)).toHaveLength(1);
 });
 
 it("honors an explicit cancellation during handoff without starting a turn", async () => {
@@ -297,8 +299,8 @@ it("honors an explicit cancellation during handoff without starting a turn", asy
   });
   await f.drain();
   expect(f.store.job(id)).toMatchObject({ state: "cancelled", started: 0 });
-  expect(f.call).toHaveBeenCalledOnce();
-  expect(f.call.mock.calls[0][1]?.text).toContain("до отмены запроса");
+  expect(posts(f)).toHaveLength(1);
+  expect(posts(f)[0][1]?.text).toContain("до отмены запроса");
 });
 
 it("sends one failure notice per thread in a batch even after delivery", async () => {
@@ -312,7 +314,7 @@ it("sends one failure notice per thread in a batch even after delivery", async (
     f.store.fail(item.id);
     await f.drain();
   }
-  expect(f.call.mock.calls.map(([, body]) => body?.thread_ts)).toEqual([first.root, "13.0"]);
+  expect(posts(f).map(([, body]) => body?.thread_ts)).toEqual([first.root, "13.0"]);
   expect(f.store.all("SELECT 1 FROM jobs WHERE state='failed'")).toHaveLength(3);
 });
 
@@ -334,7 +336,7 @@ it("revokes a stale queue receipt on manager rotation and ignores late cancellat
   expect(next.manager).toBe("thr_new");
   expect(await f.tool(next.id)).toContain("Где скачать");
   expect(await f.tool(job.id, "late", "thr_manager")).toContain("closed");
-  expect(f.call).not.toHaveBeenCalled();
+  expect(posts(f)).toHaveLength(0);
 });
 
 it("reroutes only undecided items of a partially handled batch and preserves their source", async () => {
@@ -370,7 +372,7 @@ it("keeps work on temporary lookup and send failure, and stays quiet on unrelate
   await f.dispatch();
   await f.drain();
   expect(f.store.job(job.id)?.state).toBe("failed");
-  expect(f.call).not.toHaveBeenCalled();
+  expect(posts(f)).toHaveLength(1);
 });
 
 it("does not claim a sent answer when delivery cannot verify the manager yet", async () => {
@@ -380,8 +382,8 @@ it("does not claim a sent answer when delivery cannot verify the manager yet", a
   await f.tool(job.id, "public");
   vi.spyOn(f.intake.board, "manager").mockRejectedValueOnce(new Error("offline"));
   await f.drain();
-  expect(f.call).not.toHaveBeenCalled();
+  expect(posts(f)).toHaveLength(0);
   expect(f.store.job(job.id)?.state).toBe("posting");
   await f.drain();
-  expect(f.call).toHaveBeenCalledOnce();
+  expect(posts(f)).toHaveLength(1);
 });

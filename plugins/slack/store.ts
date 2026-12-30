@@ -86,6 +86,8 @@ export class Store {
   // Handled reaction targets by card. Unknown after restart, empty for a newly created task.
   readonly reactions = new Map<string, string>();
   readonly waitingReactions = new Map<string, boolean>();
+  readonly waitingWrites = new Map<string, Promise<void>>();
+  onDiscussion?: (link: Link, id: string) => void;
   private stale = false;
   private disposed = false;
   constructor(private readonly bb: BbPluginApi) {
@@ -230,9 +232,10 @@ export class Store {
     // An alert is redacted instead of dropped: a lost one would be invisible.
     const m = alert ? botMessage(raw, self) : humanMessage(raw, self.bot);
     if (!m || Number(m.ts) <= current.since || (!alert && credential(m.text))) return;
-    this.run(
-      "INSERT OR IGNORE INTO inbox(id,link,root,ts,user,text,state,alert,files) VALUES (?,?,?,?,?,?,?,?,?)",
-      randomUUID(),
+    const id = randomUUID();
+    const inserted = this.run(
+      "INSERT OR IGNORE INTO inbox(id,link,root,ts,user,text,state,alert,files,handed) VALUES (?,?,?,?,?,?,?,?,?,?)",
+      id,
       current.id,
       m.root,
       m.ts,
@@ -241,7 +244,9 @@ export class Store {
       alert ? "alert" : "new",
       +alert,
       JSON.stringify(m.files),
+      +!alert,
     );
+    if (inserted && !alert) this.onDiscussion?.(current, id);
   }
   /** Whether the job handles an alert. */
   alert(job: { id: string; source: string | null }) {
@@ -369,8 +374,7 @@ export class Store {
       if (!job) return;
       const state = cancelled ? "cancelled" : "failed";
       // An alert's failure is never announced in its thread.
-      const promised = this.one<{ promised: number }>("SELECT promised FROM inbox WHERE id=?", job.source ?? job.id)?.promised;
-      const notify = !this.alert(job) && !!(job.notify || job.state === "posting" || promised);
+      const notify = !this.alert(job);
       if (
         !this.run(
           "UPDATE jobs SET state=?, notify=? WHERE id=? AND state IN ('waiting','queued','sent','read','posting')",

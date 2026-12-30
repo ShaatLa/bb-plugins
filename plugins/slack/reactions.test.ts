@@ -9,6 +9,30 @@ const root = "10.000010";
 const working = { channel: "CONE", timestamp: root, name: "workingonit" };
 const done = { ...working, name: "white_check_mark" };
 
+it("marks a new discussion before the queue runs and clears it after a silent decision", async () => {
+  const f = fixture();
+  f.store.onDiscussion = (link, id) => { void f.intake.reactWaitingRow(link, id); };
+  f.store.ingest(f.link, message("A question"), identity);
+  expect(f.call).toHaveBeenCalledWith("reactions.add", { channel: "CONE", timestamp: "11.000001", name: "loading" });
+  expect(f.store.one("SELECT 1 FROM jobs")).toBeUndefined();
+  await f.drain();
+  const job = f.store.one<{ id: string }>("SELECT id FROM jobs")!;
+  f.store.run("UPDATE jobs SET state='skipped' WHERE id=?", job.id);
+  f.store.waitingReactions.clear(); // A restart must also remove an already settled mark.
+  await f.intake.reactWaiting();
+  expect(f.call).toHaveBeenCalledWith("reactions.remove", { channel: "CONE", timestamp: "11.000001", name: "loading" });
+});
+
+it("announces a failure for a discussion without a mention", async () => {
+  const f = fixture();
+  f.store.ingest(f.link, message("A question"), identity);
+  await f.drain();
+  const job = f.store.one<{ id: string }>("SELECT id FROM jobs")!;
+  f.store.fail(job.id);
+  await f.drain();
+  expect(f.call).toHaveBeenCalledWith("chat.postMessage", expect.objectContaining({ text: "Сейчас не могу ответить. Попробуй ещё раз чуть позже." }));
+});
+
 async function linked() {
   const f = fixture();
   f.store.ingest(f.link, { ...message("Fix the export"), thread_ts: root }, identity);

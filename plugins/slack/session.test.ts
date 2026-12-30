@@ -933,6 +933,7 @@ it("uses the standard emoji when loading is unavailable and says nothing on hand
     if (method === "reactions.add" && args?.name === "loading") throw new SlackError("invalid_name");
     return original(method, args, options);
   });
+  f.store.waitingReactions.clear();
   await f.drain();
   expect(posts(f)).toEqual([]);
   expect(f.slack).toHaveBeenCalledWith("reactions.add", { channel: "CONE", timestamp: first.root, name: "hourglass_flowing_sand" });
