@@ -429,6 +429,8 @@ A new agent child needs the one-use token and card proof persisted by the verifi
 
 Enrollment is persisted after a verified policy read. An unreadable policy never clears enrollment. Enrolled or never-verified configured policy holds new admissions with `card_policy_unverified` on read failure. The diagnostic names the cause and the clone when known. A verified Off record preserves legacy dispatch through a source outage; building a new brief still needs its usual source reads. Before rollback, drain or invalidate outstanding admissions and account for the older version's lack of this check.
 
+When the origin read fails during a launch, the same clean clone, branch and commit may use a successful live verification from the last ten minutes. This verification is held in memory and is not extended by an offline launch. A missing remote branch or a different remote tip is a definitive answer and cannot use the saved verification. Other `source.get` callers continue to receive the live result.
+
 ## Versioned start result
 
 RPC `start.v2` accepts the same input as `start`. An authenticated live call

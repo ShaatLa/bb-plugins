@@ -227,6 +227,7 @@ export function createRulesSource(bb: BbPluginApi, settings: Settings, env: Rule
     /** Called after settings of the source are saved. */
     changed(id: string, previous: ProjectConfig) {
       memo.delete(id);
+      syncState.verified.delete(id);
       if (!sameSource(previous, settings.config(id))) sourceRevisions.set(id, (sourceRevisions.get(id) ?? 0) + 1);
       syncAll();
     },
@@ -249,9 +250,9 @@ export function createRulesSource(bb: BbPluginApi, settings: Settings, env: Rule
       const source = sourceOf(settings.config(id));
       return source ? skillsRootOf(source) : null;
     },
-    async get({ projectId: id, sync }: z.infer<typeof sourceInput>): Promise<SourceResult> {
+    async get({ projectId: id, sync, allowRecent }: z.infer<typeof sourceInput> & { allowRecent?: boolean }): Promise<SourceResult> {
       const c = settings.config(id), revision = sourceRevisions.get(id);
-      const r = await sourceGet(id, c, env.probes ?? realProbes, { sync, state: syncState, limits: env.limits, log: line => bb.log.info(line) });
+      const r = await sourceGet(id, c, env.probes ?? realProbes, { sync, allowRecent, state: syncState, limits: env.limits, log: line => bb.log.info(line) });
       if (r.state !== "not_configured" && r.state !== "disabled") bb.log.info(`source.get ${id}: probed, state ${r.state}`);
       if (sync && c.enabled && c.allowSync && c.clonePath && c.branch && revision === sourceRevisions.get(id)) {
         recordSync(id, c.clonePath, c.branch, r);

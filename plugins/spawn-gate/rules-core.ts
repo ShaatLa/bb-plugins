@@ -188,8 +188,8 @@ export function findGh(env: NodeJS.ProcessEnv = process.env): string | null {
 }
 
 /** In-process state of syncs: one at a time per clone, and when each clone was last fetched. */
-export type SyncState = { locks: Map<string, Promise<void>>; lastFetch: Map<string, number> };
-export const newSyncState = (): SyncState => ({ locks: new Map(), lastFetch: new Map() });
+export type SyncState = { locks: Map<string, Promise<void>>; lastFetch: Map<string, number>; verified: Map<string, { clone: string; branch: string; form: string; head: string; at: number }> };
+export const newSyncState = (): SyncState => ({ locks: new Map(), lastFetch: new Map(), verified: new Map() });
 
 export const SOURCE_STATES = ["not_configured", "disabled", "missing", "wrong_branch", "dirty", "unreachable", "stale", "fresh", "error"] as const;
 export type SourceResult = {
@@ -198,7 +198,7 @@ export type SourceResult = {
   state: (typeof SOURCE_STATES)[number]; reason: string | null; fetchedAt: number | null;
   synced: { from: string; to: string } | null;
 };
-export type SourceOptions = { sync?: boolean; state?: SyncState; limits?: Partial<Limits>; log?: (line: string) => void };
+export type SourceOptions = { sync?: boolean; state?: SyncState; allowRecent?: boolean; limits?: Partial<Limits>; log?: (line: string) => void };
 
 /** Waits for the clone's previous sync, at most `waitMs`; false when the wait ran out (our turn still passes on in order). */
 async function withLock<T>(locks: Map<string, Promise<void>>, key: string, waitMs: number, fn: () => Promise<T>): Promise<T | typeof LOCK_TIMEOUT> {
@@ -419,8 +419,8 @@ async function lsRemoteStep(read: (limit: number, signal: AbortSignal) => Promis
 }
 
 /**
- * The resolved process source for launch material, strict: `fresh` only when HEAD is the origin tip read live
- * by ls-remote; the first failing check sets the state. Read-only unless `sync` is asked and the project
+ * The resolved process source for launch material: `fresh` requires a live origin tip, except when an internal
+ * launch explicitly permits a recent live verification after a failed read. Read-only unless `sync` is asked and the project
  * allows it: then a clean clone on its branch that is strictly behind is fetched and moved to that tip.
  */
 export async function sourceGet(projectId: string, c: ProjectConfig, p: Probes = realProbes, o: SourceOptions = {}): Promise<SourceResult> {
@@ -472,9 +472,11 @@ export async function sourceGet(projectId: string, c: ProjectConfig, p: Probes =
       const common = await git(["rev-parse", "--git-common-dir"]);
       if (common.code === 0) r.fetchedAt = p.mtime(resolve(clone, common.out.trim(), "FETCH_HEAD"));
       const id = await identity();
-      if ("wrong" in id) return done("wrong_branch", id.wrong);
+      if ("wrong" in id) { o.state?.verified.delete(projectId); return done("wrong_branch", id.wrong); }
       const changed = await changedFiles();
-      if (changed) return done("dirty", `${changed} tracked file${changed === 1 ? "" : "s"} changed in ${clone}`);
+      if (changed) { o.state?.verified.delete(projectId); return done("dirty", `${changed} tracked file${changed === 1 ? "" : "s"} changed in ${clone}`); }
+      const previous = o.state?.verified.get(projectId);
+      if (previous && (previous.clone !== clone || previous.branch !== branch || previous.form !== id.form || previous.head !== head)) o.state?.verified.delete(projectId);
       const lsArgs = ["ls-remote", "--exit-code", "origin", ref];
       const gh = p.ghPath?.() ?? null, readUrl = (url: string) => gh ? httpsReadArgs(url, ref, gh) : null;
       // The read directory's parent is the one `GIT_CEILING_DIRECTORIES` entry: a temp path that is relative or has the list separator means SSH only.
@@ -509,11 +511,24 @@ export async function sourceGet(projectId: string, c: ProjectConfig, p: Probes =
       } : undefined;
       const ls = await lsRemoteStep((limit, signal) => p.run(clone, lsArgs, limit, L.cleanup, signal), https, ref, budget(L.lsRemote), L);
       if (ls.hedge) hedged = ls.hedge;
-      if ("missing" in ls.result) return done("unreachable", `branch ${branch} does not exist on origin`);
-      if ("fail" in ls.result) return done("unreachable", `git ls-remote origin failed: ${ls.result.fail}`);
+      if ("missing" in ls.result) { o.state?.verified.delete(projectId); return done("unreachable", `branch ${branch} does not exist on origin`); }
+      if ("fail" in ls.result) {
+        const saved = o.state?.verified.get(projectId), age = saved && p.now() - saved.at;
+        if (o.allowRecent && saved && age !== undefined && age >= 0 && age <= 600_000 && saved.clone === clone && saved.branch === branch && saved.form === id.form && saved.head === head) {
+          r.originHead = head;
+          log(`source.get ${projectId}: using recently verified source after origin did not answer`);
+          return done("fresh", null);
+        }
+        return done("unreachable", `git ls-remote origin failed: ${ls.result.fail}`);
+      }
       const tip = ls.result.tip;
+      const verifiedAt = p.now();
       r.originHead = tip;
-      if (tip === head) return done("fresh", null);
+      if (tip === head) {
+        o.state?.verified.set(projectId, { clone, branch, form: id.form, head, at: verifiedAt });
+        return done("fresh", null);
+      }
+      o.state?.verified.delete(projectId);
       const short = tip.slice(0, 12);
       let present = await yes(["rev-parse", "--verify", "--quiet", tip + "^{commit}"]);
       const why = async () => !present ? `the origin tip ${short} of ${branch} is not fetched yet`
@@ -560,6 +575,7 @@ export async function sourceGet(projectId: string, c: ProjectConfig, p: Probes =
       r.head = after;
       if (after !== tip) return note("failed", mv.err || `HEAD is ${after.slice(0, 12)} after the move`);
       r.synced = { from: head, to: tip };
+      o.state?.verified.set(projectId, { clone, branch, form: id.form, head: tip, at: verifiedAt });
       log(`source.get ${projectId}: synced ${head} -> ${tip}`);
       return done("fresh", null);
     };

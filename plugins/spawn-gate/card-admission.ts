@@ -55,7 +55,7 @@ export function createCardEnrollment(db: DB, resolveSource: ResolveProcessSource
       const path = diagnosis?.clonePath ?? clonePath;
       const branch = diagnosis?.branch ? ` on configured branch ${diagnosis.branch}` : "";
       throw new StartRefusal("card_policy_unverified",
-        `Cannot verify card admission policy (${diagnosis?.state ?? "invalid_template"}) in process clone ${path ?? "(not available)"}${branch}. Restore the configured process clone and retry.`);
+        `Cannot verify card admission policy (${diagnosis?.state ?? "invalid_template"}) in process clone ${path ?? "(not available)"}${branch}. ${diagnosis?.state === "unreachable" && diagnosis.message.startsWith("GitHub did not answer successfully:") ? diagnosis.message : "Restore the configured process clone and retry."}`);
     }
   };
 

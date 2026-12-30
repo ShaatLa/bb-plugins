@@ -49,14 +49,17 @@ export function createProcessSourceResolver(bb: BbPluginApi, own: Pick<RulesSour
     const probe = signal ? AbortSignal.any([signal, deadline]) : deadline;
     let source: SourceResult;
     try {
-      source = await within(own.get({ projectId, ...(sync ? { sync } : {}) }), probe);
+      source = await within(own.get({ projectId, allowRecent: true, ...(sync ? { sync } : {}) }), probe);
     } catch {
       signal?.throwIfAborted();
       return refuse(projectId, "unavailable", "Spawn Gate launch source did not answer. Check the configured process checkout, then retry.");
     }
     if (source.state !== "fresh") {
+      const readFailed = source.state === "unreachable" && source.reason?.startsWith("git ls-remote origin failed:");
       const reason = source.reason ?? "check the process clone";
-      return refuse(projectId, source.state, `Spawn Gate launch source is ${source.state}: ${reason}. Restore the configured process checkout and retry.`, source);
+      return refuse(projectId, source.state, readFailed
+        ? `GitHub did not answer successfully: ${reason}. Retry.`
+        : `Spawn Gate launch source is ${source.state}: ${reason}. Restore the configured process checkout and retry.`, source);
     }
     if (!source.clonePath || !isAbsolute(source.clonePath) ||
       !source.branch || !isBuilderBranch(source.branch) || !source.head || source.head !== source.originHead) {

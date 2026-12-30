@@ -7,7 +7,7 @@ import matter from "gray-matter";
 import { afterEach, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin from "./server";
-import { GRACE_MS, OWN_SKILL, ROOT_CAP, githubHttps, httpsOrigin, httpsReadArgs, httpsReadEnv, makeReadDir, neutralHttps, prepEnv, realProbes, runGit, scanSkill, sourceGet, usableReadBase, type GitResult, type Limits, type Probes } from "./rules-core";
+import { GRACE_MS, OWN_SKILL, ROOT_CAP, githubHttps, httpsOrigin, httpsReadArgs, httpsReadEnv, makeReadDir, neutralHttps, newSyncState, prepEnv, realProbes, runGit, scanSkill, sourceGet, usableReadBase, type GitResult, type Limits, type Probes } from "./rules-core";
 
 /** The paths the plugin read and listed, so a case can count them. */
 const fsSeen = vi.hoisted(() => ({ files: [] as string[], dirs: [] as string[] }));
@@ -327,10 +327,18 @@ it("answers not_configured and disabled without any filesystem or git probe", as
 
 it("reports a missing clone and a directory that is not a repository", async () => {
   const h = await setup(), plain = tmp();
-  await h.configure("proj_gone", { clonePath: join(plain, "nope") });
-  await h.configure("proj_plain", { clonePath: plain });
-  expect(await source(h, "proj_gone")).toMatchObject({ state: "missing", clonePath: join(plain, "nope"), head: null });
-  expect(await source(h, "proj_plain")).toMatchObject({ state: "missing", head: null, reason: expect.stringContaining("not a git work tree") });
+  // TMPDIR may be inside the checkout: prevent Git from discovering the enclosing repository.
+  const ceiling = process.env.GIT_CEILING_DIRECTORIES;
+  process.env.GIT_CEILING_DIRECTORIES = tmpdir();
+  try {
+    await h.configure("proj_gone", { clonePath: join(plain, "nope") });
+    await h.configure("proj_plain", { clonePath: plain });
+    expect(await source(h, "proj_gone")).toMatchObject({ state: "missing", clonePath: join(plain, "nope"), head: null });
+    expect(await source(h, "proj_plain")).toMatchObject({ state: "missing", head: null, reason: expect.stringContaining("not a git work tree") });
+  } finally {
+    if (ceiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+    else process.env.GIT_CEILING_DIRECTORIES = ceiling;
+  }
 });
 
 it("is fresh only at the live origin tip, detached or attached, with no root file", async () => {
@@ -445,6 +453,21 @@ it("sync fast-forwards an attached clone and keeps it on its branch", async () =
   s.o.push("2\n");
   expect(await s.sync()).toMatchObject({ state: "fresh", head: s.tip() });
   expect(s.form()).toBe("refs/heads/main");
+});
+
+it("keeps the live verification after a successful sync for an offline launch", async () => {
+  const o = makeOrigin(), state = newSyncState();
+  let offline = false;
+  const probes: Probes = { ...realProbes, ghPath: () => null,
+    run: (clone, args, limit, cleanup, signal) => offline && args[0] === "ls-remote"
+      ? Promise.resolve({ code: -1, out: "", err: "git timed out" })
+      : realProbes.run(clone, args, limit, cleanup, signal) };
+  const config = { clonePath: o.clone, branch: "main", enabled: true, allowSync: true };
+  o.push("new\n");
+  const synced = await sourceGet("proj_example", config, probes, { state, sync: true });
+  expect(synced).toMatchObject({ state: "fresh", synced: { to: git(o.origin, "rev-parse", "main") } });
+  offline = true;
+  expect(await sourceGet("proj_example", config, probes, { state, allowRecent: true })).toMatchObject({ state: "fresh", head: synced.head, originHead: synced.head });
 });
 
 it("sync never touches a dirty clone or another branch, and never runs without sync or allowSync", async () => {
@@ -779,6 +802,45 @@ function hedgeProbes(steps: LsStep[], local: { dirty?: boolean; branch?: string 
 }
 const HL = { lsRemote: 600, lsRemoteHedge: 100, cleanup: 100 };
 const cfg = { clonePath: "/clone", branch: "main", enabled: true };
+
+it("uses only a recent live verification of the same clean clone for launches", async () => {
+  const o = makeOrigin(), state = newSyncState();
+  let now = 1_000_000, offline = false;
+  const probes: Probes = { ...realProbes, now: () => now, ghPath: () => null,
+    run: (clone, args, limit, cleanup, signal) => offline && args[0] === "ls-remote"
+      ? Promise.resolve({ code: -1, out: "", err: "git timed out" })
+      : realProbes.run(clone, args, limit, cleanup, signal) };
+  const config = { clonePath: o.clone, branch: "main", enabled: true };
+  const get = (allowRecent = true) => sourceGet("proj_example", config, probes, { state, allowRecent });
+  expect((await get()).state).toBe("fresh");
+  offline = true; now += 600_000;
+  expect((await get()).state).toBe("fresh");
+  expect((await get(false)).state).toBe("unreachable");
+  now++;
+  expect((await get()).state).toBe("unreachable");
+  offline = false; expect((await get()).state).toBe("fresh"); offline = true;
+  writeFileSync(join(o.clone, "a.txt"), "changed\n");
+  expect((await get()).state).toBe("dirty");
+  git(o.clone, "checkout", "--", "a.txt");
+  expect((await get()).state).toBe("unreachable");
+  offline = false; expect((await get()).state).toBe("fresh"); offline = true;
+  git(o.clone, "checkout", "-q", "-B", "main");
+  expect((await get()).state).toBe("unreachable");
+});
+
+it("never falls back after origin reports a newer tip", async () => {
+  const o = makeOrigin(), state = newSyncState();
+  let offline = false;
+  const probes: Probes = { ...realProbes, ghPath: () => null,
+    run: (clone, args, limit, cleanup, signal) => offline && args[0] === "ls-remote"
+      ? Promise.resolve({ code: -1, out: "", err: "git timed out" })
+      : realProbes.run(clone, args, limit, cleanup, signal) };
+  const get = () => sourceGet("proj_example", { clonePath: o.clone, branch: "main", enabled: true }, probes, { state, allowRecent: true });
+  expect((await get()).state).toBe("fresh");
+  o.push("new\n");
+  expect((await get()).state).toBe("stale");
+  offline = true; expect((await get()).state).toBe("unreachable");
+});
 const hedgeRun = (steps: LsStep[], local?: { dirty?: boolean; branch?: string }, limits: Partial<Limits> = HL) => {
   const h = hedgeProbes(steps, local), logs: string[] = [], started = Date.now();
   return sourceGet("proj_example", cfg, h.probes, { limits, log: l => logs.push(l) }).then(r => ({ r, logs, ms: Date.now() - started, lsCalls: h.lsCalls }));
