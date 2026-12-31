@@ -23,6 +23,8 @@ const toolInput = z
     action: z.enum(["fetch", "answer", "skip", "offer", "handover", "ask", "reply", "board"]),
     id: z.string().uuid().describe("Batch id for fetch, individual message id for a decision."),
     key: z.string().trim().min(1).max(40).optional().describe("Board: optional task key in this project."),
+    from: z.iso.datetime({ offset: true }).optional().describe("Board: start of closed-card period, ISO 8601 with timezone, inclusive."),
+    to: z.iso.datetime({ offset: true }).optional().describe("Board: end of period, ISO 8601 with timezone, exclusive; defaults to now."),
     text: z
       .string()
       .trim()
@@ -81,7 +83,7 @@ const rules = (session: boolean) =>
       "Use ask to get from the project manager what you need to answer yourself: the message comes back to you with the reply. "
     : "You may end your turn while a helper researches the answer. Answer before the deadline given by fetch. ") +
   "For offer provide title and criteria (1–5) in the author's language, and explicit; infer the subject from the whole discussion, not just a request to create a task. " +
-  "For non-secret project facts, look them up yourself when your project role permits: use slack_answer action board with this id and optional key, read-only CI tools, and repository file reads. Answer directly; do not ask or hand over factual questions you can resolve. Project role restrictions still apply. " +
+  "For non-secret project facts, look them up yourself when your project role permits: use slack_answer action board with this id and optional key or a from/to period for closed tasks, read-only CI tools, and repository file reads. Answer directly; do not ask or hand over factual questions you can resolve. Project role restrictions still apply. " +
   "Answer whether something is ready from `card`, the task of that thread. " +
   "Keep threads separate. Use only shareable information. Do not claim a task exists. " +
   "To show how something looks, attach screenshots to answer with `images`. Before sending, open every image and check " +
@@ -307,9 +309,13 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
     name: "slack_answer",
     experimental_alwaysListed: true,
     description:
-      "Assigned answerer only. Read project facts with board (optional key), or fetch a batch, then answer, skip or offer a task for each id. A separate Slack session may instead ask the project manager or hand a message over; the manager may reply to a session's question. Only answer, and offer on an alert, take public text; the text of ask, reply and handover is never posted. An answer may carry screenshots in images. Never disclose credentials.",
+      "Assigned answerer only. Read project facts with board (optional key or from/to period). Answer closed-task questions yourself using board; from is inclusive and to exclusive, defaults to now. Or fetch a batch, then answer, skip or offer a task for each id. A separate Slack session may instead ask the project manager or hand a message over; the manager may reply to a session's question. Only answer, and offer on an alert, take public text; the text of ask, reply and handover is never posted. An answer may carry screenshots in images. Never disclose credentials.",
     parameters: toolInput,
     async execute(input, ctx) {
+      if ((input.from !== undefined || input.to !== undefined) && input.action !== "board") return "Pass from and to only with board.";
+      if (input.to !== undefined && input.from === undefined) return "Pass from with to.";
+      if (input.key !== undefined && input.from !== undefined) return "Pass key or a period, not both.";
+      if (input.from !== undefined && Date.parse(input.from) >= Date.parse(input.to ?? new Date().toISOString())) return "from must be before to.";
       if (input.key !== undefined && input.action !== "board") return "Pass key only with board.";
       if (input.action === "board" && input.text !== undefined) return "Omit text with board.";
       if ((input.action === "fetch" || input.action === "skip") && input.text !== undefined)
@@ -355,6 +361,8 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
       if (input.action === "board") {
         const project = (await board.projects()).find((p) => p.id === before.project);
         if (!project) return "Project not found.";
+        if (input.from) return JSON.stringify(await board.closed(before.project,
+          new Date(input.from).toISOString(), input.to ? new Date(input.to).toISOString() : new Date().toISOString()));
         if (input.key) {
           const task = await board.taskByKey(input.key);
           if (!task || task.projectId !== before.project) return "Task not found in this project.";
