@@ -313,7 +313,6 @@ function CompactCheck({ question, heading, tone, form, changeable }: {
 function QuestionAnswer({
   question,
   onSave,
-  onEdit,
   onError,
   onAskOracle,
   replacement,
@@ -322,7 +321,6 @@ function QuestionAnswer({
   /** The replaced check's answer, shown inside this card above the prompt. */
   replacement?: ReactNode;
   onSave: (ids: string[], answerText: string | null, files: File[]) => Promise<void>;
-  onEdit: () => void;
   onAskOracle: () => Promise<void>;
   onError: (message: string) => void;
 }) {
@@ -524,9 +522,6 @@ function QuestionAnswer({
           </Button>
         ) : null}
       </div>
-      <Button size="sm" variant="ghost" onClick={onEdit}>
-        Edit question
-      </Button>
       {question.oracleOpinionRequest && !question.opinion ? <div className="border-t border-border pt-2 text-xs text-muted-foreground">
         {question.oracleOpinionRequest.state === "pending" || askingOracle ? <p role="status" className="flex items-center gap-1.5"><Icon name="Spinner" className="size-3 animate-spin" />Oracle is thinking…</p> : <>
           <Button size="sm" variant="outline" onClick={async () => { setAskingOracle(true); try { await onAskOracle(); } catch (error) { onError(errorMessage(error)); } finally { setAskingOracle(false); } }}>Ask Oracle</Button>
@@ -614,34 +609,18 @@ export function QuestionsSection({
   useEffect(() => { void sweepAnswerDrafts(); }, []);
   const [prompt, setPrompt] = useState("");
   const [options, setOptions] = useState<
-    (Omit<TaskQuestion["options"][number], "id"> & { id?: string })[]
+    Omit<TaskQuestion["options"][number], "id">[]
   >([{ label: "" }, { label: "" }]);
   const [multiple, setMultiple] = useState(false);
   const [kind, setKind] = useState<"decision" | "check">("decision");
   const [saving, setSaving] = useState(false);
-  const [editing, setEditing] = useState<TaskQuestion | null>(null);
-  const [reopen, setReopen] = useState(false);
   useEffect(() => {
     if (!adding) return;
-    setEditing(null);
     setPrompt("");
     setOptions([{ label: "" }, { label: "" }]);
     setMultiple(false);
     setKind("decision");
-    setReopen(false);
   }, [adding]);
-  const closeForm = () => {
-    setEditing(null);
-    onAddingChange(false);
-  };
-  // The edit form holds the revision it opened; once the question moved on or was superseded, saving it can only fail.
-  useEffect(() => {
-    if (!editing || !query.data) return;
-    const fresh = query.data.find((question) => question.id === editing.id);
-    if (fresh && !fresh.supersededBy && !fresh.withdrawnAt && fresh.revision === editing.revision) return;
-    setEditing(null);
-    onError(fresh?.withdrawnAt ? "This question was withdrawn, so the edit was closed." : fresh?.supersededBy ? "This check was replaced by a newer one, so the edit was closed." : "This question changed, so the edit was closed. Open it again to edit the current version.");
-  }, [query.data, editing, onError]);
   const all = query.data ?? [];
   const byId = new Map(all.map((question) => [question.id, question]));
   // A superseded check sits under its successor; one whose successor is missing stays in the timeline, still read-only.
@@ -707,15 +686,6 @@ export function QuestionsSection({
           replacement={replacement(question)}
           onError={onError}
           onAskOracle={async () => { await rpc.call("requestOracleOpinion", { questionId: question.id, revision: question.revision }); query.refresh(); }}
-          onEdit={() => {
-            onAddingChange(false);
-            setEditing(question);
-            setPrompt(question.prompt);
-            setOptions(question.options);
-            setMultiple(question.mode === "multiple");
-            setKind(question.kind);
-            setReopen(false);
-          }}
           onSave={async (selectedOptionIds, answerText, files) => {
             const attachmentIds: string[] = [];
             let result;
@@ -798,17 +768,17 @@ export function QuestionsSection({
         <CompactCheck key={`${head.id}:${head.revision}`} question={head} tone="quiet" heading={heading} form={form} changeable />)}
     </div>;
   };
-  if (!adding && !editing && !query.error && !query.data?.length) return null;
+  if (!adding && !query.error && !query.data?.length) return null;
   const contents = (
     <section aria-label="Questions" className="mt-5 space-y-3 border-t border-border pt-4">
       <div className="flex items-center justify-between gap-2">
         <h2 className="text-sm font-semibold">Questions</h2>
-        {adding || editing ? (
+        {adding ? (
           <Button
             variant="ghost"
             size="sm"
             disabled={saving}
-            onClick={closeForm}
+            onClick={() => onAddingChange(false)}
           >
             Cancel question
           </Button>
@@ -842,43 +812,29 @@ export function QuestionsSection({
           </div>
         </details>
       ) : null}
-      {adding || editing ? (
+      {adding ? (
         <form
           className="space-y-3 rounded-md border border-border p-3"
           onSubmit={async (event) => {
             event.preventDefault();
             setSaving(true);
             try {
-              const normalizedOptions = options.map((option) => ({
-                ...(option.id ? { id: option.id } : {}),
-                label: option.label,
-                ...(option.recommended !== undefined
-                  ? { recommended: option.recommended }
-                  : {}),
-                ...(option.recommendationReason !== undefined
-                  ? { recommendationReason: option.recommendationReason }
-                  : {}),
-              }));
-              if (editing) {
-                await rpc.call("updateQuestion", {
-                  questionId: editing.id,
-                  revision: editing.revision,
-                  prompt,
-                  mode: multiple ? "multiple" : "single",
-                  options: normalizedOptions,
-                  reopen,
-                  authorName: "You",
-                });
-              } else {
-                await rpc.call("createQuestion", {
-                  taskId,
-                  prompt,
-                  mode: multiple ? "multiple" : "single",
-                  options: normalizedOptions.map(({ id, ...option }) => option),
-                  kind,
-                });
-              }
-              closeForm();
+              await rpc.call("createQuestion", {
+                taskId,
+                prompt,
+                mode: multiple ? "multiple" : "single",
+                options: options.map((option) => ({
+                  label: option.label,
+                  ...(option.recommended !== undefined
+                    ? { recommended: option.recommended }
+                    : {}),
+                  ...(option.recommendationReason !== undefined
+                    ? { recommendationReason: option.recommendationReason }
+                    : {}),
+                })),
+                kind,
+              });
+              onAddingChange(false);
               query.refresh();
             } catch (error) {
               onError(errorMessage(error));
@@ -887,23 +843,21 @@ export function QuestionsSection({
             }
           }}
         >
-          {!editing ? (
-            <label className="block text-sm">
-              Type
-              <select aria-label="Question type" value={kind} disabled={saving}
-                onChange={event => {
-                  const next = event.target.value as "decision" | "check";
-                  setKind(next);
-                  setOptions(next === "check"
-                    ? [{ label: "Approve" }, { label: "Reject" }]
-                    : [{ label: "" }]);
-                }}
-              >
-                <option value="decision">Decision</option>
-                <option value="check">Check</option>
-              </select>
-            </label>
-          ) : null}
+          <label className="block text-sm">
+            Type
+            <select aria-label="Question type" value={kind} disabled={saving}
+              onChange={event => {
+                const next = event.target.value as "decision" | "check";
+                setKind(next);
+                setOptions(next === "check"
+                  ? [{ label: "Approve" }, { label: "Reject" }]
+                  : [{ label: "" }]);
+              }}
+            >
+              <option value="decision">Decision</option>
+              <option value="check">Check</option>
+            </select>
+          </label>
           <Textarea
             autoFocus
             aria-label="Question"
@@ -1048,28 +1002,16 @@ export function QuestionsSection({
               />
               Allow multiple answers
             </label>
-            {editing?.answeredBy ? (
-              <label className="flex items-start gap-2 text-sm text-warning">
-                <input
-                  type="checkbox"
-                  checked={reopen}
-                  disabled={saving}
-                  onChange={(event) => setReopen(event.target.checked)}
-                />
-                Clear the saved answer and request a new decision
-              </label>
-            ) : null}
             <Button
               type="submit"
               size="sm"
               disabled={
                 saving ||
                 !prompt.trim() ||
-                options.some((option) => !option.label.trim()) ||
-                Boolean(editing?.answeredBy && !reopen)
+                options.some((option) => !option.label.trim())
               }
             >
-              {editing ? "Save question" : "Create question"}
+              Create question
             </Button>
           </div>
         </form>

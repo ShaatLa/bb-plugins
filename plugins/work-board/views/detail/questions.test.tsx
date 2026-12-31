@@ -286,7 +286,7 @@ describe("question and evidence UI", () => {
     }
   });
 
-  it("creates and edits bold recommendations without preselecting an answer", async () => {
+  it("creates bold recommendations without preselecting an answer", async () => {
     const { task, rpc, structured } = setup();
     const slot = renderSlot(
       app.navPanels[0]!,
@@ -330,25 +330,7 @@ describe("question and evidence UI", () => {
     );
     expect(within(group).getByText("Safer")).toBeTruthy();
     expect(structured.listQuestions(task.id)[0]?.selectedOptionIds).toEqual([]);
-    fireEvent.click(
-      within(group).getByRole("button", { name: "Edit question" }),
-    );
-    fireEvent.click(slot.getByRole("checkbox", { name: "Recommend option 2" }));
-    fireEvent.click(slot.getByRole("button", { name: "Save question" }));
-    await waitFor(() =>
-      expect(
-        structured.listQuestions(task.id)[0]?.options[1]?.recommended,
-      ).toBe(true),
-    );
-    await waitFor(() =>
-      expect(slot.queryByRole("textbox", { name: "Question" })).toBeNull(),
-    );
-    const current = structured.listQuestions(task.id)[0]!;
-    expect(current.options[0]!.recommended).toBeUndefined();
-    expect(current.history[0]!.options[0]).toMatchObject({
-      recommended: true,
-      recommendationReason: "Safer",
-    });
+    expect(within(group).queryByRole("button", { name: "Edit question" })).toBeNull();
   });
 
   it("renders explicit legacy recommendation suffixes in bold without changing their stored labels", async () => {
@@ -396,7 +378,7 @@ describe("question and evidence UI", () => {
     expect(within(steps).getAllByRole("listitem").map((item) => item.textContent)).toEqual(["Open the form", "Press Save"]);
   });
 
-  it("requires explicit confirmation to revise an answered question and displays the old decision", async () => {
+  it("displays the old decision in history after an answered question is reopened", async () => {
     const { task, rpc, structured } = setup();
     const { question } = await structured.handlers.createQuestion({ kind: "decision", askedByThread: null,
       taskId: task.id,
@@ -404,36 +386,28 @@ describe("question and evidence UI", () => {
       mode: "single",
       options: ["Small", "Large"],
     });
-    await structured.handlers.answerQuestion({
+    const answered = (await structured.handlers.answerQuestion({
       questionId: question.id,
       revision: 1,
       selectedOptionIds: [question.options[0]!.id],
       authorName: "Owner",
+    })).question;
+    await structured.handlers.updateQuestion({
+      questionId: question.id,
+      revision: answered.revision,
+      prompt: "New question",
+      mode: "single",
+      options: [{ id: question.options[0]!.id, label: "Compact" }, question.options[1]!],
+      reopen: true,
+      authorName: "Agent",
     });
     const slot = renderSlot(
       app.navPanels[0]!,
       { subPath: `task/${task.key}` },
       { rpc },
     );
-    fireEvent.click(await slot.findByRole("button", { name: "Edit question" }));
-    fireEvent.change(slot.getByRole("textbox", { name: "Question" }), {
-      target: { value: "New question" },
-    });
-    fireEvent.change(slot.getByRole("textbox", { name: "Option 1" }), {
-      target: { value: "Compact" },
-    });
-    const save = slot.getByRole("button", { name: "Save question" });
-    expect(save).toHaveProperty("disabled", true);
-    fireEvent.click(
-      slot.getByRole("checkbox", {
-        name: "Clear the saved answer and request a new decision",
-      }),
-    );
-    fireEvent.click(save);
     const group = await slot.findByRole("group", { name: "New question" });
-    await waitFor(() =>
-      expect(slot.queryByRole("textbox", { name: "Question" })).toBeNull(),
-    );
+    expect(within(group).queryByRole("button", { name: "Edit question" })).toBeNull();
     expect(within(group).getByLabelText("Compact")).toHaveProperty(
       "checked",
       false,
@@ -442,9 +416,6 @@ describe("question and evidence UI", () => {
       within(group).getByText(/new answer is required.*retained in history/i),
     ).toBeTruthy();
     expect(within(group).getByText("Answer: Small · Owner")).toBeTruthy();
-    const current = structured.listQuestions(task.id)[0]!;
-    expect(current.history.at(-1)?.options).toEqual(question.options);
-    expect(current.options[0]!.id).toBe(question.options[0]!.id);
   });
 
   it("keeps an unsaved answer across leaving the task until it is saved", async () => {
@@ -766,20 +737,17 @@ it("orders open questions oldest first and moves an answered check to Earlier wi
   expect(earlierList.textContent).toContain("Proceed");
 });
 
-it("closes the edit form and keeps a withdrawn chain head and its predecessor in Earlier", async () => {
+it("keeps a withdrawn chain head and its predecessor in Earlier", async () => {
   const { task, rpc, structured } = setup();
   const input = { kind: "check" as const, askedByThread: null, taskId: task.id, mode: "single" as const, options: [] };
   const { question: old } = await structured.handlers.createQuestion({ ...input, prompt: "Does the list load?" });
   const { question: head } = await structured.handlers.createQuestion({ ...input, prompt: "Does the [new list](https://example.com/list) load?", supersedes: { questionId: old.id, revision: 1 } });
   const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${task.key}` }, { rpc });
   const group = await slot.findByRole("group", { name: head.prompt });
-  fireEvent.click(within(group).getByRole("button", { name: "Edit question" }));
-  expect(slot.getByRole("textbox", { name: "Question" })).toBeTruthy();
+  expect(within(group).queryByRole("button", { name: "Edit question" })).toBeNull();
   const { question } = await structured.handlers.withdrawQuestion({ taskId: task.id, questionId: head.id, revision: 1, reason: "Review canceled", authorName: "Agent" });
   await slot.behavior.emitRealtime("tasks:changed", { taskId: task.id, projectId: task.projectId });
-  await slot.findByText(/withdrawn.*edit was closed/i);
-  expect(slot.queryByRole("textbox", { name: "Question" })).toBeNull();
-  const earlier = slot.getByText("Earlier (1)").closest("details")!;
+  const earlier = (await slot.findByText("Earlier (1)")).closest("details")!;
   expect(earlier.textContent).toContain("Withdrawn by Agent");
   expect(earlier.textContent).toContain("Review canceled");
   expect(earlier.querySelector("time")?.dateTime).toBe(question.withdrawnAt);
@@ -816,19 +784,15 @@ it("shows a retired check with its original answer and decision link in Earlier"
   expect(within(earlier).getByRole("link", { name: decision.id }).getAttribute("href")).toBe(`#wb-question-${decision.id}`);
 });
 
-it("closes an open edit form when the check is superseded and shows it dimmed under its successor without controls", async () => {
+it("shows a superseded check dimmed under its successor without controls", async () => {
   const { task, rpc, structured } = setup();
   const { question: old } = await structured.handlers.createQuestion({ kind: "check", askedByThread: null, taskId: task.id, prompt: "Does the old list render?", mode: "single", options: [] });
   await structured.handlers.answerQuestion({ questionId: old.id, revision: 1, selectedOptionIds: [], answerText: "Problem found: rows overlap", authorName: "Owner" });
   const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${task.key}` }, { rpc });
-  fireEvent.click(await slot.findByRole("button", { name: "Change answer" }));
-  const group = await slot.findByRole("group", { name: old.prompt });
-  fireEvent.click(within(group).getByRole("button", { name: "Edit question" }));
-  expect(slot.getByRole("textbox", { name: "Question" })).toBeTruthy();
+  await slot.findByText(/Rejected/);
   await structured.handlers.createQuestion({ kind: "check", askedByThread: null, taskId: task.id, prompt: "Does the new list render?", mode: "single", options: [], supersedes: { questionId: old.id, revision: 2 } });
   await slot.behavior.emitRealtime("tasks:changed", { taskId: task.id, projectId: task.projectId });
-  await waitFor(() => expect(slot.queryByRole("textbox", { name: "Question" })).toBeNull());
-  await slot.findByText(/replaced.*edit was closed/i);
+  const group = await slot.findByRole("group", { name: "Does the new list render?" });
   expect(slot.queryByRole("group", { name: old.prompt })).toBeNull();
   expect(slot.queryByText(/Earlier/)).toBeNull();
   const superseded = slot.getByLabelText(`Superseded check: ${old.prompt}`);
@@ -837,7 +801,7 @@ it("closes an open edit form when the check is superseded and shows it dimmed un
   expect(within(superseded).getByText(/Replaced by a later check/).textContent).toContain("Does the new list render?");
   expect(within(superseded).queryByRole("button")).toBeNull();
   expect(within(superseded).queryByRole("textbox")).toBeNull();
-  expect(within(slot.getByRole("group", { name: "Does the new list render?" })).getByRole("button", { name: "Save answer" })).toBeTruthy();
+  expect(within(group).getByRole("button", { name: "Save answer" })).toBeTruthy();
 });
 
 it("reads a superseded check neutrally after withdraw, reopen or withdraw-then-edit, apart from one never answered, and keeps its history", async () => {
@@ -1006,7 +970,7 @@ it("shows a long code value in a step as a block and a short one inline, also in
   expect(blocks(within(current).getByText("History · 1").closest("details")!)).toEqual([long]);
 });
 
-it("shows a steps-only history revision and omits readiness inputs in an ungated check form", async () => {
+it("shows a steps-only history revision", async () => {
   const { task, rpc, structured } = setup();
   const { question } = await structured.handlers.createQuestion({ taskId: task.id, kind: "check", askedByThread: null,
     prompt: "Does Save work?", steps: ["Open the form"], options: [], mode: "single" });
@@ -1015,9 +979,6 @@ it("shows a steps-only history revision and omits readiness inputs in an ungated
   const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${task.key}` }, { rpc });
   expect(await slot.findByText("History · 1")).toBeTruthy();
   expect(slot.getByText("Open the form")).toBeTruthy();
-  fireEvent.click(slot.getByRole("button", { name: "Edit question" }));
-  expect(slot.queryByLabelText(/smoke test/i)).toBeNull();
-  expect(slot.queryByLabelText("Beyond the design")).toBeNull();
 });
 
 it("never shows a stored beyond-the-design line", async () => {
