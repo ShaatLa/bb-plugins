@@ -110,7 +110,7 @@ export class Board {
     do {
       const page: z.infer<typeof schema> = await this.rpc("deliveryHistory", { projectId, from, to, limit: 200, ...(cursor ? { cursor } : {}) }, schema);
       for (const card of page.cards) {
-        if (card.gaps.includes("status_history_incomplete")) incomplete = true;
+        if (card.outcome !== null && !card.closedAt) incomplete = true;
         if (card.closedAt && Date.parse(card.closedAt) >= Date.parse(from) && Date.parse(card.closedAt) < Date.parse(to)) {
           count++;
           if (card.outcome === "done") done++;

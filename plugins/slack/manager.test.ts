@@ -463,7 +463,7 @@ it("counts the linked project's current closures over every page, including arch
     requests.push(req.input);
     const card = (key: string, closedAt: string | null, archived = false, gaps: string[] = [], outcome = closedAt ? "done" : null) =>
       ({ key, title: `Title ${key}`, closedAt, archived, outcome, gaps });
-    return req.input.cursor ? { cards: [card("EXA-2", "2026-01-02T03:00:00.000Z", true), card("EXA-3", "2026-01-02T04:00:00.000Z", false, [], "canceled"), card("EXA-5", "2026-01-02T03:30:00.000Z", false, [], "canceled"), card("EXA-4", null, false, ["status_history_incomplete"])], nextCursor: null }
+    return req.input.cursor ? { cards: [card("EXA-2", "2026-01-02T03:00:00.000Z", true), card("EXA-3", "2026-01-02T04:00:00.000Z", false, [], "canceled"), card("EXA-5", "2026-01-02T03:30:00.000Z", false, [], "canceled"), card("EXA-4", null, false, ["status_history_incomplete"], "done")], nextCursor: null }
       : { cards: Array.from({ length: 49 }, (_, i) => card(`EXA-${i + 10}`, "2026-01-02T02:00:00.000Z")), nextCursor: "next" };
   });
   const ctx = { threadId: f.state.manager, projectId: "proj_example" };
@@ -483,4 +483,26 @@ it("counts the linked project's current closures over every page, including arch
   expect(await f.harness.callAgentTool("slack_answer", { action: "board", id, from: input.to, to: input.from }, ctx)).toContain("before");
   expect(await f.harness.callAgentTool("slack_answer", { ...input, action: "fetch" }, ctx)).toContain("only with board");
   expect(f.store.job(id)?.state).toBe("sent");
+});
+
+it("marks closed-task counts incomplete only when a closed card has an unknown closure time", async () => {
+  const f = fixture();
+  const { id } = await f.question();
+  let cards: { key: string; title: string; closedAt: string | null; outcome: "done" | "canceled" | null; gaps: string[] }[] = [
+    { key: "EXA-1", title: "Open with gap", closedAt: null, outcome: null, gaps: ["status_history_incomplete"] },
+    { key: "EXA-2", title: "Done in period with gap", closedAt: "2026-01-02T03:00:00.000Z", outcome: "done", gaps: ["status_history_incomplete"] },
+    { key: "EXA-3", title: "Canceled later with gap", closedAt: "2026-01-02T05:00:00.000Z", outcome: "canceled", gaps: ["status_history_incomplete"] },
+  ];
+  f.harness.sdk.stub("plugins.callRpc", async (req: any) =>
+    req.method === "deliveryHistory" ? { cards, nextCursor: null } : f.rpc(req));
+  const ctx = { threadId: f.state.manager, projectId: "proj_example" };
+  const input = { action: "board", id, from: "2026-01-02T02:00:00Z", to: "2026-01-02T04:00:00Z" };
+  expect(JSON.parse(String(await f.harness.callAgentTool("slack_answer", input, ctx)))).toMatchObject({
+    count: 1, done: 1, canceled: 0, incomplete: false,
+    note: "Current closures in [from, to), including archived cards; canceled cards are marked. Incomplete means some closure times are unknown.",
+  });
+  cards = [...cards, { key: "EXA-4", title: "Closed without time", closedAt: null, outcome: "canceled", gaps: ["status_history_incomplete"] }];
+  expect(JSON.parse(String(await f.harness.callAgentTool("slack_answer", input, ctx)))).toMatchObject({
+    count: 1, done: 1, canceled: 0, incomplete: true,
+  });
 });
