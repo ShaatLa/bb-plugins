@@ -103,7 +103,7 @@ export function registerCreatedCardTools(bb: BbPluginApi, store: TasksApiStore):
           const now = authority();
           if (now.link.id !== before.link.id || now.lead.tenure !== before.lead.tenure || now.card.projectId !== before.card.projectId)
             throw new Error("The lead of the source card changed while checking availability; try again");
-          const task = tasks.createTask({ projectId: now.card.projectId, title, description, dodItems: parsed.data.dodItems, dodCreatorThreadId: caller, priority: "none", dueDate: null });
+          const task = tasks.createTask({ projectId: now.card.projectId, origin: { kind: "card", card: now.card.id }, title, description, dodItems: parsed.data.dodItems, dodCreatorThreadId: caller, priority: "none", dueDate: null });
           const id = createUlid();
           const at = new Date().toISOString();
           db.prepare<[string, string, string, string, string, string, string]>("INSERT INTO card_provenance(id, source_id, target_id, project_id, creator_thread_id, source_tenure, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")

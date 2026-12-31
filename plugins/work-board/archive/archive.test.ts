@@ -1442,7 +1442,7 @@ describe("project archives", () => {
     expect((await readProjectArchive(source.bb, undefined, out)).records[0]!.task).not.toHaveProperty("source");
 
     await importProject(source.bb, source.store, out, true);
-    expect(source.store.tasks.listTaskSources([task.id]).get(task.id)).toEqual(link);
+    expect(source.store.tasks.listTaskSources([task.id]).get(task.id)).toEqual({ source: link });
 
     const target = setup();
     await importProject(target.bb, target.store, out, false);

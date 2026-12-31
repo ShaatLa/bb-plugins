@@ -204,7 +204,7 @@ describe("task view layout", () => {
 
   const source = { label: "Support · Thread #42", url: "https://example.com/threads/42" };
   it.each([
-    ["wide", 640, "Support · Thread #42"],
+    ["wide", 640, "Source · Support · Thread #42"],
     ["narrow", 480, "Source · Support · Thread #42"],
   ])("shows the card source as a link that opens it in the %s view", async (_name, width, label) => {
     setWidth(width);
@@ -214,12 +214,35 @@ describe("task view layout", () => {
     expect(within(link).getByText(source.url)).toBeTruthy();
     if (width === 640) {
       expect(rail()!.contains(link)).toBe(true);
-      expect(within(rail() as HTMLElement).getByText("Source")).toBeTruthy();
     } else {
       expect(link.compareDocumentPosition(details()!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     }
     fireEvent.click(link);
     expect(slot.navigateCalls).toContainEqual(expect.objectContaining({ method: "openUrl", url: source.url }));
+  });
+  it("shows source notes without a link and opens a source card", async () => {
+    setWidth(640);
+    const slot = render("side", false, false, false, { ...task, origin: { kind: "session", note: "Found an issue" } });
+    const note = await slot.findByText("Found an issue");
+    expect(note.closest("a")).toBeNull();
+    expect(note.className).toContain("break-words");
+    expect(note.className).not.toContain("truncate");
+    cleanup();
+    const card = render("side", false, false, false, { ...task, origin: { kind: "card", cardId: "source", cardKey: "EXA-1", cardTitle: "Source card" } });
+    expect(await card.findByText("Source · Card EXA-1")).toBeTruthy();
+    const button = (await card.findByText("Source card")).closest("button")!;
+    fireEvent.click(button);
+    await card.findByRole("button", { name: "Open EXA-1 in Tasks" });
+  });
+  it.each([
+    [{ kind: "owner", note: "Owner request", url: "https://example.com/request" }, "Source · Owner", "Owner request", true],
+    [{ kind: "plugin", note: "example-plugin" }, "Source · example-plugin", null, false],
+  ] as const)("shows each source as in the mockup", async (origin, title, note, linked) => {
+    setWidth(640);
+    const slot = render("side", false, false, false, { ...task, origin });
+    const element = await slot.findByText(title);
+    expect(Boolean(element.closest("a"))).toBe(linked);
+    if (note) expect(slot.getByText(note)).toBeTruthy();
   });
   it.each([480, 640])("shows nothing about a source on a card without one at %ipx", async (width) => {
     setWidth(width);

@@ -74,6 +74,16 @@ const split = async (f: F, requestId = "request-0001") => {
 };
 
 describe("creating a card from a source", () => {
+  it.each([0, 1])("records the source card when sourceRequired is %i", async enabled => {
+    const f = await setup();
+    try {
+      f.db.prepare("UPDATE projects SET source_required=? WHERE id=?").run(enabled, f.projectId);
+      const key = await split(f);
+      const task = (await f.call("getTask", { taskId: f.taskId(key) })).task;
+      expect(task.origin).toMatchObject({ kind: "card", cardId: f.sourceId, cardKey: "EXA-1" });
+    } finally { await dispose(f); }
+  });
+
   it("publishes strict typed inputs and offers no way to forge a record", async () => {
     const f = await setup();
     try {

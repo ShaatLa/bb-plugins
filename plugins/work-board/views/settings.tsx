@@ -735,13 +735,20 @@ function GuidanceInput({name, title, note, field, value, required, write, onErro
 
 export function DodSection({ project, onSaved, surfaceMode = "readonly" }: SectionProps) {
   const query = useTasksQuery(client => client.call("config.get", { projectId: project.id, key: "dodEnabled" }), ["projects:changed"], [project.id]);
+  const sourceQuery = useTasksQuery(client => client.call("config.get", { projectId: project.id, key: "sourceRequired" }), ["projects:changed"], [project.id]);
   const { busy, status, run, rpc } = useProjectUpdate(project, onSaved);
   const value = query.data?.projectId === project.id ? query.data.values.dodEnabled : undefined;
-  return <SettingsCard title="Definition of done" description="Require a checklist for new tasks." save={status}>
+  const source = sourceQuery.data?.projectId === project.id ? sourceQuery.data.values.sourceRequired : undefined;
+  return <SettingsCard title="New tasks" description="What a new task needs." save={status}>
     {surfaceMode === "owner" ? <SwitchRow label="Require Definition of done" hint="New tasks need one to ten items." checked={value === "on"} disabled={busy || (value !== "on" && value !== "off")} onChange={enabled => { if (surfaceMode !== "owner") return; void run("dodEnabled", async () => {
       try { await rpc.call("updateProject", { projectId: project.id, dodEnabled: enabled ? "on" : "off" }); }
       finally { await query.refresh(); }
     }); }} /> : <p>Require Definition of done: {value === "on" ? "On" : value === "off" ? "Off" : "Loading…"}</p>}
+    {surfaceMode === "owner" ? <SwitchRow label="Require a source" hint="New tasks need to say where they came from. Epics do not." checked={source === "on"} disabled={busy || (source !== "on" && source !== "off")} onChange={enabled => { void run("sourceRequired", async () => {
+      try { await rpc.call("updateProject", { projectId: project.id, sourceRequired: enabled ? "on" : "off" }); }
+      finally { await sourceQuery.refresh(); }
+    }); }} /> : <p>Require source: {source === "on" ? "On" : source === "off" ? "Off" : "Loading…"}</p>}
+    {sourceQuery.error && <p role="alert">{sourceQuery.error}</p>}
     {surfaceMode === "session" && <p>Managers can use <code>work_board_authorize_dod</code> with kind <code>setting</code>, then <code>bb work-board dod setting</code> with the authorization.</p>}
     {query.error && <p role="alert">{query.error}</p>}
   </SettingsCard>;

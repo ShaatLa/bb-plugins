@@ -469,6 +469,16 @@ export const MIGRATIONS: readonly Migration[] = [
   CREATE TRIGGER oracle_opinions_question_deleted AFTER DELETE ON task_questions BEGIN
     DELETE FROM oracle_opinions WHERE question_id=OLD.id;
   END;`,
+  `ALTER TABLE projects ADD COLUMN source_required INTEGER NOT NULL DEFAULT 0;
+  CREATE TABLE task_sources_new (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    label TEXT, url TEXT, creator_plugin_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    kind TEXT, card_id TEXT, card_key TEXT
+  );
+  INSERT INTO task_sources_new (task_id,label,url,creator_plugin_id,created_at,updated_at)
+    SELECT task_id,label,url,creator_plugin_id,created_at,updated_at FROM task_sources;
+  DROP TABLE task_sources;
+  ALTER TABLE task_sources_new RENAME TO task_sources;`,
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

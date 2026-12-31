@@ -637,13 +637,8 @@ export function PropertiesRail({
           triggerClassName={RAIL_ROW_CLASS}
         />
 
-        {task.source ? (
-          <>
-            <div className="mb-1 mt-3 text-2xs font-semibold text-muted-foreground">
-              Source
-            </div>
-            <TaskSourceLink source={task.source} />
-          </>
+        {task.source || task.origin ? (
+          <TaskSourceLink source={task.source} origin={task.origin} className="mt-3" />
         ) : null}
 
         {!task.archivedAt ? (
@@ -669,34 +664,25 @@ export function PropertiesRail({
 }
 
 /** Where the card came from, as its creating plugin gave it. Read-only: nobody types a source in. */
-export function TaskSourceLink({
-  source,
-  named,
-  className,
-}: {
-  source: NonNullable<Task["source"]>;
-  /** Says what the block is where no section heading does. */
-  named?: boolean;
-  className?: string;
+export function TaskSourceLink({ source, origin, className }: {
+  source?: Task["source"]; origin?: Task["origin"]; className?: string;
 }) {
-  return (
-    <BbLink
-      href={source.url}
-      rel="noopener noreferrer"
-      className={cn(
-        "flex w-full min-w-0 items-start gap-2 rounded-md border border-border bg-secondary px-2.5 py-1.5 text-left hover:border-input",
-        className,
-      )}
-    >
-      <Icon name="ArrowUpRight" className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
-      <span className="min-w-0 flex-1">
-        <span className="block truncate text-sm font-medium text-foreground">
-          {named ? `Source · ${source.label}` : source.label}
-        </span>
-        <span className="block truncate text-xs text-primary">{source.url}</span>
-      </span>
-    </BbLink>
-  );
+  const navigation = useTasksNavigation();
+  const href = source?.url ?? origin?.url;
+  const isCard = origin?.kind === "card" && !!origin.cardKey;
+  const title = source?.label ?? (origin?.kind === "card" ? `Card ${origin.cardKey ?? ""}` : origin?.kind === "plugin" ? origin.note ?? "Plugin" : origin?.kind === "owner" ? "Owner" : "Session");
+  const note = origin?.kind === "card" ? [origin.cardTitle, origin.note].filter(Boolean).join(" · ") : origin?.kind === "plugin" ? undefined : origin?.note;
+  const content = <>
+    <span className="mt-0.5 w-3 shrink-0 text-muted-foreground">{(href || isCard) && <Icon name="ArrowUpRight" className="size-3" />}</span>
+    <span className="min-w-0 flex-1">
+      <span className="block truncate text-sm font-medium text-foreground">Source · {title}</span>
+      {note && <span className="block break-words text-xs text-muted-foreground">{note}</span>}
+      {href && <span className="block truncate text-xs text-primary">{href}</span>}
+    </span>
+  </>;
+  const classes = cn("flex w-full min-w-0 items-start gap-2 rounded-md border border-border bg-secondary px-2.5 py-1.5 text-left", className);
+  if (isCard) return <Button type="button" variant="ghost" className={cn(classes, "h-auto justify-start whitespace-normal")} onClick={() => navigation.go({ kind: "task", taskKey: origin!.cardKey! })}>{content}</Button>;
+  return href ? <BbLink href={href} rel="noopener noreferrer" className={classes}>{content}</BbLink> : <div className={classes}>{content}</div>;
 }
 
 const DETAILS_COLLAPSED_KEY = "bb-work-board:detail-details-collapsed";

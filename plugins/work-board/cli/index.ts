@@ -2757,6 +2757,10 @@ export function registerTasksCli(
                 "Read the description from this UTF-8 file on the invoking machine",
             },
             "dod-item": { type: "string", repeatable: true, description: "Definition of done item; repeat up to ten times" },
+            source: { type: "enum", values: ["owner", "card", "session"], description: "Origin of the card" },
+            "source-note": { type: "string", description: "Source explanation (required for session)" },
+            "source-url": { type: "string", description: "HTTPS link to the source" },
+            "source-card": { type: "string", description: "Source card key or id (required for card)" },
             queue: { type: "boolean", description: "Append the new card to the project queue without a lead (unavailable with triage)" },
             "blocked-by": { type: "string", repeatable: true, placeholder: "key", description: "Predecessor task key; repeat to add multiple dependencies" },
             status: { type: "string", placeholder: "status-id", description: "Project workflow status ID (default: the project's new-card status)" },
@@ -2848,8 +2852,10 @@ export function registerTasksCli(
               const parent = parentAddress
                 ? await resolveTask(domain, parentAddress)
                 : undefined;
+              if (!input.options.source && (input.options["source-note"] || input.options["source-url"] || input.options["source-card"])) throw new CliError("Source details require --source owner, card or session");
               const created = tasksRpcContract.createTask.input.parse({
                 projectId: project.id,
+                ...(input.options.source ? { origin: { kind: input.options.source, note: input.options["source-note"], url: input.options["source-url"], card: input.options["source-card"] } } : {}),
                 queue: input.options.queue,
                 blockedBy: input.options["blocked-by"],
                 agentThreadId: ctx.threadId ?? null,
@@ -3360,7 +3366,7 @@ export function registerTasksCli(
                   ],
                   ["ID", task.id],
                   ["Project", `${project.prefix} — ${project.name}`],
-                  ...(task.source ? [["Source", `${task.source.label} · ${task.source.url}`] as const] : []),
+                  ...(task.source ? [["Source", `${task.source.label} · ${task.source.url}`] as const] : task.origin ? [["Source", [task.origin.kind, task.origin.cardKey, task.origin.note, task.origin.url].filter(Boolean).join(" · ")] as const] : []),
                   ["Status", task.status],
                   ["Automatic pause", automatic],
                   ...(commitWatch ? [["Commit", commitWatchText(commitWatch)] as const] : []),

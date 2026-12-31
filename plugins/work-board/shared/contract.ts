@@ -376,6 +376,19 @@ export const projectSchema = z
   })
   .strict();
 
+export const taskOriginSchema = z.object({
+  kind: z.enum(["owner", "card", "session", "plugin"]),
+  note: z.string().optional(), url: z.string().optional(), cardId: z.string().optional(), cardKey: z.string().optional(), cardTitle: z.string().optional(),
+}).strict();
+export const taskOriginInputSchema = z.object({
+  kind: z.enum(["owner", "card", "session"]),
+  note: nonBlankStringSchema.max(200).regex(/^[^\p{Cc}\u2028\u2029]*$/u, "must be a single line").optional(),
+  url: z.string().max(2048).refine(url => /^https:\/\/[^\s\p{Cc}]+$/u.test(url) && URL.canParse(url), "must be an https URL").optional(),
+  card: nonBlankStringSchema.optional(),
+}).strict().refine(value => (value.kind === "card") === (value.card !== undefined), "card is required only for a card source")
+  .refine(value => value.kind !== "card" || value.url === undefined, "a card source cannot have a URL")
+  .refine(value => value.kind !== "session" || value.note !== undefined, "a session source requires a note");
+
 export const taskSourceSchema = z.object({ label: z.string(), url: z.string() }).strict();
 
 /** What a plugin sends; a stored source is read back without these limits. */
@@ -413,6 +426,7 @@ export const taskSchema = z
     planExemption: z.object({ reason: z.string(), byThreadId: z.string(), at: z.string(), active: z.boolean() }).strict().optional(),
     /** Where the card came from; present only when its creating plugin gave one. */
     source: taskSourceSchema.optional(),
+    origin: taskOriginSchema.optional(),
   })
   .strict();
 
@@ -572,6 +586,7 @@ const tasksDomainErrorSchema = z
       "dod_incomplete",
       "dod_context_changed",
       "task_source_refused",
+      "source_required",
     ]),
     message: z.string(),
     currentDueDate: dueDateSchema.nullable().optional(),
@@ -701,6 +716,7 @@ const updateProjectInputSchema = z
     archiveReviewerOnApproval: archiveSettingSchema.optional(),
     /** Who may record a plan exemption on a card (absent means off); local to this machine, never in a snapshot. */
     dodEnabled: archiveSettingSchema.optional(),
+    sourceRequired: archiveSettingSchema.optional(),
     planExemptionPolicy: planExemptionPolicySchema.optional(),
     planning: planningSchema.optional(),
     color: nonBlankStringSchema.optional(),
@@ -719,6 +735,7 @@ const updateProjectInputSchema = z
       input.ownerLanguage !== undefined ||
       input.archiveReviewerOnApproval !== undefined ||
       input.dodEnabled !== undefined ||
+      input.sourceRequired !== undefined ||
       input.planExemptionPolicy !== undefined ||
       input.planning !== undefined ||
       input.name !== undefined ||
@@ -1346,6 +1363,7 @@ export const tasksRpcContract = {
         template: nonBlankStringSchema.optional(),
         /** Where the card came from; accepted only from a plugin caller. */
         source: taskSourceInputSchema.optional(),
+        origin: taskOriginInputSchema.optional(),
         // Ignored since executors were removed (0.33); still accepted because Answers sends it.
         requesterThreadId: z.string().nullable().optional(),
       })
@@ -1972,6 +1990,8 @@ export type Folder = z.infer<typeof folderSchema>;
 export type Project = z.infer<typeof projectSchema>;
 export type Task = z.infer<typeof taskSchema>;
 export type TaskSource = z.infer<typeof taskSourceSchema>;
+export type TaskOrigin = z.infer<typeof taskOriginSchema>;
+export type TaskOriginInput = z.infer<typeof taskOriginInputSchema>;
 export type CardQueue = z.infer<typeof cardQueueSchema>;
 export type ScheduledStartInfo = z.infer<typeof scheduledStartSchema>;
 export type CardScheduledStart = z.infer<typeof cardScheduledStartSchema>;

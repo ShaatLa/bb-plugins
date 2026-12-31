@@ -62,6 +62,7 @@ import {
   createTasksStore,
   TaskEpicError,
   TaskSourceError,
+  SourceRequiredError,
   type Attachment as StoredAttachment,
   type Comment as StoredComment,
   type Task as StoredTask,
@@ -339,7 +340,7 @@ function apiTasks(store: TasksApiStore, tasks: StoredTask[]): Task[] {
     ...task,
     labelIds: labelsByTask.get(task.id) ?? [],
     ...(exemptions.has(task.id) ? { planExemption: exemptions.get(task.id)! } : {}),
-    ...(sources.has(task.id) ? { source: sources.get(task.id)! } : {}),
+    ...(sources.get(task.id) ?? {}),
   }));
 }
 
@@ -1601,6 +1602,7 @@ export function registerHandlers(
             dodCreatorThreadId: typeof trustedCliThread === "string" ? trustedCliThread : undefined,
             creatorPluginId: callerPluginId(typeof trustedCliThread === "object" ? trustedCliThread : undefined),
             source: input.source,
+            origin: input.origin,
             dodItems: input.dodItems,
             projectId: input.projectId,
             title: input.title,
@@ -1657,6 +1659,7 @@ export function registerHandlers(
             error: { code: "task_epic_invalid", message: error.message },
           };
         }
+        if (error instanceof SourceRequiredError) return { ok: false, error: { code: "source_required", message: error.message } };
         if (error instanceof TaskSourceError) {
           return {
             ok: false,

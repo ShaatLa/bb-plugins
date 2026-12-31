@@ -63,6 +63,7 @@ type F = Awaited<ReturnType<typeof fixture>>;
 /** One row per closed setting or closed direction: the value written, another valid value, and what the card starts from. */
 const ROWS: { name: string; key: string; value: unknown; other: unknown; after?: unknown; before?: (f: F) => Promise<unknown> }[] = [
   { name: "activeCardLimit", key: "activeCardLimit", value: 3, other: 4 },
+  { name: "sourceRequired", key: "sourceRequired", value: "on", other: "off" },
   { name: "planning", key: "planning", value: "required", other: "optional" },
   { name: "maxPlanIterations", key: "maxPlanIterations", value: 7, other: 8 },
   { name: "planExemptionPolicy", key: "planExemptionPolicy", value: "manager", other: "lead_or_manager" },
@@ -362,4 +363,12 @@ it("renames a label through CLI and RPC, keeping its identity and unique names",
 it("names the Definition of done tool when dodEnabled has no authorization", async () => {
   const f = await fixture();
   await expect(f.set("dodEnabled", "on")).rejects.toThrow(/work_board_authorize_dod/);
+});
+
+it("binds a source requirement grant to the stored value", async () => {
+  const f = await fixture();
+  const authorization = await f.grant("sourceRequired", "on");
+  await f.rpc("updateProject", { projectId: f.id, sourceRequired: "on" });
+  await expect(f.set("sourceRequired", "on", authorization)).rejects.toThrow();
+  expect(await f.get("sourceRequired")).toBe("on");
 });

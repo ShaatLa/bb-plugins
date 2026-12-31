@@ -108,8 +108,8 @@ describe("card source", () => {
     before.tasks.createComment({ taskId: made.id, kind: "system", authorName: "plugin:example-source", body: 'Definition of done created by plugin:example-source: ["Done"]' });
     before.tasks.createComment({ taskId: unnamed.id, kind: "system", authorName: "Work Board", body: 'Definition of done created by Work Board: ["Done"]' });
     const added = MIGRATIONS.findIndex((migration) => typeof migration === "string" && migration.includes("CREATE TABLE task_sources"));
-    db.exec("DROP TABLE task_sources");
-    db.prepare("DELETE FROM schema_version WHERE version=?").run(BASELINE_VERSION + added + 1);
+    db.exec("DROP TABLE task_sources; ALTER TABLE projects DROP COLUMN source_required");
+    db.prepare("DELETE FROM schema_version WHERE version IN (?, ?)").run(BASELINE_VERSION + added + 1, BASELINE_VERSION + MIGRATIONS.length);
 
     const store = createStore(bb);
     expect(db.prepare("SELECT task_id, label, url, creator_plugin_id FROM task_sources").all())
@@ -118,13 +118,13 @@ describe("card source", () => {
     expect(() => store.tasks.updateTask(made.id, { source: SOURCE, updaterPluginId: "other-plugin" })).toThrow("Only the plugin that created this card");
     expect(() => store.tasks.updateTask(unnamed.id, { source: SOURCE, updaterPluginId: "example-source" })).toThrow("Only the plugin that created this card");
     store.tasks.updateTask(made.id, { source: SOURCE, updaterPluginId: "example-source" });
-    expect(store.tasks.listTaskSources([made.id])).toEqual(new Map([[made.id, SOURCE]]));
+    expect(store.tasks.listTaskSources([made.id])).toEqual(new Map([[made.id, { source: SOURCE }]]));
   });
 
   it("prints the source in every form of show, and nothing for a card without one", async () => {
     const f = await setup();
     const sourced = (await f.create({ source: SOURCE })).task;
-    const plain = (await f.create()).task;
+    const plain = (await f.create({}, CLIENT)).task;
     for (const flags of [[], ["--brief"]]) {
       const text = await f.harness.runCli(["show", sourced.key, ...flags]);
       expect(text.stdout).toContain(`${SOURCE.label} · ${SOURCE.url}`);
@@ -134,5 +134,61 @@ describe("card source", () => {
       const none = await f.harness.runCli(["show", plain.key, "--json", ...flags]);
       expect(JSON.parse(none.stdout!).task).not.toHaveProperty("source");
     }
+  });
+});
+
+describe("required task origins", () => {
+  it("enforces the project setting and preserves plugin and replay paths", async () => {
+    const f = await setup();
+    expect((await f.call("config.get", { projectId: f.projectId, key: "sourceRequired" })).values.sourceRequired).toBe("off");
+    const first = (await f.create({ idempotencyKey: "repeat" }, CLIENT)).task;
+    await f.call("updateProject", { projectId: f.projectId, sourceRequired: "on" });
+    expect(await f.create({}, CLIENT)).toMatchObject({ ok: false, error: { code: "source_required", message: expect.stringContaining("--source session") } });
+    expect((await f.create({ idempotencyKey: "repeat" }, CLIENT)).task.id).toBe(first.id);
+    expect((await f.create({ type: "epic" }, CLIENT)).ok).toBe(true);
+    expect((await f.create({}, FIRST)).task.origin).toEqual({ kind: "plugin", note: "example-source" });
+    expect((await f.create({ source: SOURCE }, FIRST)).task.source).toEqual(SOURCE);
+    expect(await f.create({ origin: { kind: "owner" } }, FIRST)).toMatchObject({ ok: false, error: { code: "task_source_refused" } });
+    for (const origin of [{ kind: "owner", note: "Request", url: "https://example.com" }, { kind: "session", note: "Found a problem" }, { kind: "card", card: first.key }]) {
+      const created = await f.create({ origin }, CLIENT);
+      expect(created.ok).toBe(true);
+      expect((await f.read(created.task.id)).origin).toMatchObject({ kind: origin.kind });
+    }
+    expect(f.count()).toBe(7);
+    const refused = await f.harness.runCli(["create", "--project", "EXA", "--title", "Without source"]);
+    expect(refused.exitCode).toBe(1);
+    expect(refused.stderr).toContain("--source");
+    const made = await f.harness.runCli(["create", "--project", "EXA", "--title", "With source", "--source", "session", "--source-note", "Found issue"]);
+    expect(made.exitCode).toBe(0);
+  });
+
+  it("migrates existing plugin sources without changing their public form", async () => {
+    const f = await setup();
+    const linked = (await f.create({ source: SOURCE })).task;
+    const empty = (await f.create()).task;
+    f.db.exec(`ALTER TABLE task_sources RENAME TO new_sources;
+      CREATE TABLE task_sources (task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE, label TEXT, url TEXT,
+        creator_plugin_id TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, CHECK ((label IS NULL) = (url IS NULL)));
+      INSERT INTO task_sources SELECT task_id, CASE WHEN task_id='${linked.id}' THEN label ELSE NULL END,
+        url, creator_plugin_id, created_at, updated_at FROM new_sources;
+      DROP TABLE new_sources;
+      ALTER TABLE projects DROP COLUMN source_required;`);
+    f.db.prepare("DELETE FROM schema_version WHERE version=?").run(BASELINE_VERSION + MIGRATIONS.length);
+    createStore(f.bb);
+    expect((await f.read(linked.id)).source).toEqual(SOURCE);
+    expect((await f.read(empty.id))).not.toHaveProperty("origin");
+    expect((await f.call("config.get", { projectId: f.projectId, key: "sourceRequired" })).values.sourceRequired).toBe("off");
+  });
+
+  it("validates origin combinations and resolves the current card key", async () => {
+    const f = await setup();
+    for (const origin of [{ kind: "session" }, { kind: "card" }, { kind: "owner", card: "EXA-1" }, { kind: "card", card: "EXA-1", url: "https://example.com" }, { kind: "owner", url: "http://example.com" }, { kind: "plugin" }])
+      await expect(f.create({ origin }, CLIENT)).rejects.toThrow();
+    const parent = (await f.create({}, CLIENT)).task;
+    const child = (await f.create({ origin: { kind: "card", card: parent.id } }, CLIENT)).task;
+    expect((await f.read(child.id)).origin).toEqual({ kind: "card", cardId: parent.id, cardKey: parent.key, cardTitle: parent.title });
+    expect((await f.harness.runCli(["show", child.key])).stdout).toContain(parent.key);
+    await f.call("updateTask", { taskId: parent.id, title: "Renamed" });
+    expect((await f.read(child.id)).origin.cardTitle).toBe("Renamed");
   });
 });

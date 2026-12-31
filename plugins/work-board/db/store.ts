@@ -239,6 +239,7 @@ type TaskCursor = z.infer<typeof taskCursorSchema>;
 export class TaskEpicError extends Error {}
 
 export class TaskSourceError extends Error {}
+export class SourceRequiredError extends Error {}
 
 export class TasksPageCursorError extends Error {
   constructor(
@@ -862,6 +863,8 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   function updateProject(id: string, input: UpdateProjectInput): Project {
     return closureScope(() => db.transaction(() => {
       const current = requireProject(id);
+      if (input.sourceRequired !== undefined) db.prepare("UPDATE projects SET source_required=? WHERE id=?").run(archiveSettingSchema.parse(input.sourceRequired) === "on" ? 1 : 0, id);
+      if (input.sourceRequired !== undefined && Object.keys(input).every(key => key === "sourceRequired")) return current;
       if (input.dodEnabled !== undefined && Object.keys(input).every(key => key === "dodEnabled")) {
         db.prepare("UPDATE projects SET dod_enabled=? WHERE id=?").run(archiveSettingSchema.parse(input.dodEnabled) === "on" ? 1 : 0, id);
         return current;
@@ -1212,6 +1215,12 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       // A new card has no plan yet, so a project that requires one cannot have it created in In progress.
       if (project.planning === "required" && type !== "epic" && inWorkZone(project, status))
         throw new Error(noPlanCreateRefusal(project.prefix, statusLabel(status, project.statuses)));
+      if (input.creatorPluginId && input.origin) throw new TaskSourceError("Plugin callers cannot specify origin");
+      if (!input.creatorPluginId && input.source) throw new TaskSourceError("Only a plugin can give a card a source");
+      if (type !== "epic" && !input.creatorPluginId && !input.origin && db.prepare<[string], { source_required: number }>("SELECT source_required FROM projects WHERE id=?").get(project.id)?.source_required)
+        throw new SourceRequiredError("Source required: use --source owner, --source card --source-card KEY, or --source session --source-note NOTE");
+      const originCard = input.origin?.card ? getTask(input.origin.card) ?? getTaskByKey(input.origin.card) : undefined;
+      if (input.origin?.card && !originCard) throw new TaskSourceError(`Source card not found: ${input.origin.card}`);
       const enabled = dodEnabled(db, project.id);
       const dodItems = type !== "epic" && enabled ? input.dodItems ?? [] : null;
       const epicId = input.epicId ?? null;
@@ -1284,10 +1293,9 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         createdAt,
       );
       const created = requireTask(id);
-      if (input.creatorPluginId)
-        db.prepare("INSERT INTO task_sources (task_id, label, url, creator_plugin_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
-          .run(id, input.source?.label ?? null, input.source?.url ?? null, input.creatorPluginId, createdAt, createdAt);
-      else if (input.source) throw new TaskSourceError("Only a plugin can give a card a source");
+      if (input.creatorPluginId || input.origin)
+        db.prepare("INSERT INTO task_sources (task_id, label, url, creator_plugin_id, created_at, updated_at, kind, card_id, card_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+          .run(id, input.source?.label ?? input.origin?.note ?? input.creatorPluginId ?? null, input.source?.url ?? input.origin?.url ?? null, input.creatorPluginId ?? null, createdAt, createdAt, input.creatorPluginId ? "plugin" : input.origin!.kind, originCard?.id ?? null, originCard?.key ?? null);
       if (dodItems) createDod(db, { createComment }, id, dodItems, freezesDod(project, status), input.dodCreatorThreadId && /^thr_[A-Za-z0-9_-]+$/.test(input.dodCreatorThreadId) ? `@thread:${input.dodCreatorThreadId}` : input.creatorPluginId ? `plugin:${input.creatorPluginId}` : "Work Board");
       const refusal = dodCompletionRefusal(db, { ...created, status: "" }, project, project, status);
       if (refusal) throw new Error(refusal);
@@ -1306,18 +1314,26 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     assertNoSecrets(source?.url, "source URL");
   }
 
-  function listTaskSources(taskIds: readonly string[]): Map<string, TaskSource> {
-    if (taskIds.length === 0) return new Map();
-    const rows = db.prepare<[string], { task_id: string; label: string; url: string }>(
-      "SELECT task_id, label, url FROM task_sources WHERE label IS NOT NULL AND task_id IN (SELECT value FROM json_each(?))",
-    ).all(JSON.stringify(taskIds));
-    return new Map(rows.map(({ task_id, label, url }) => [task_id, { label, url }]));
+  function listTaskSources(taskIds: readonly string[]): Map<string, { source?: TaskSource; origin?: import("../shared/contract").TaskOrigin }> {
+    if (!taskIds.length) return new Map();
+    type Row = { task_id: string; label: string | null; url: string | null; kind: "owner" | "card" | "session" | "plugin" | null; card_id: string | null; card_key: string | null; current_key: string | null; card_title: string | null };
+    const rows = db.prepare<[string], Row>(`SELECT s.task_id,s.label,s.url,s.kind,s.card_id,s.card_key,
+      p.prefix || '-' || t.number AS current_key,t.title AS card_title FROM task_sources s
+      LEFT JOIN tasks t ON t.id=s.card_id LEFT JOIN projects p ON p.id=t.project_id
+      WHERE s.task_id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(taskIds));
+    return new Map(rows.flatMap<[string, { source?: TaskSource; origin?: import("../shared/contract").TaskOrigin }]>(row => {
+      if (row.label && row.url && (row.kind === "plugin" || row.kind === null)) return [[row.task_id, { source: { label: row.label, url: row.url } }]];
+      if (!row.kind && !row.label) return [];
+      return [[row.task_id, { origin: { kind: row.kind ?? "plugin", ...(row.label ? { note: row.label } : {}), ...(row.url ? { url: row.url } : {}), ...(row.card_id ? { cardId: row.card_id } : {}), ...(row.current_key ?? row.card_key ? { cardKey: (row.current_key ?? row.card_key)! } : {}), ...(row.card_title ? { cardTitle: row.card_title } : {}) } }]];
+    }));
   }
 
   function createTask(input: CreateTaskInput): Task {
     assertNoSecrets(input.title, "title");
     assertNoSecrets(input.description, "description");
     assertNoSourceSecrets(input.source);
+    assertNoSecrets(input.origin?.note, "source note");
+    assertNoSecrets(input.origin?.url, "source URL");
     return createTaskTransaction(input);
   }
 

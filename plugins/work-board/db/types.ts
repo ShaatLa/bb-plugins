@@ -1,7 +1,7 @@
 import type { TaskSort } from "../shared/pagination.js";
 import type { TaskDateFilters } from "../shared/task-dates.js";
 import type { TaskStatusDefinition } from "../shared/statuses.js";
-import type { Evidence, TaskSource } from "../shared/contract.js";
+import type { Evidence, TaskSource, TaskOriginInput } from "../shared/contract.js";
 import type { Project as ProjectContract } from "../shared/contract.js";
 import type {
   TASK_THREAD_LIVE_STATUSES,
@@ -175,6 +175,7 @@ export interface UpdateProjectInput {
   ownerLanguage?: ProjectContract["ownerLanguage"];
   archiveReviewerOnApproval?: ProjectContract["archiveReviewerOnApproval"];
   dodEnabled?: "on" | "off";
+  sourceRequired?: "on" | "off";
   planExemptionPolicy?: ProjectContract["planExemptionPolicy"];
   planning?: ProjectContract["planning"];
   name?: string;
@@ -196,6 +197,7 @@ export interface CreateTaskInput {
   creatorPluginId?: string;
   /** Needs `creatorPluginId`. */
   source?: TaskSource;
+  origin?: TaskOriginInput;
   dodItems?: string[];
   agentThreadId?: string | null;
   projectId: string;

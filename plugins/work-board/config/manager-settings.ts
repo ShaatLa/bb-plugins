@@ -34,6 +34,7 @@ const SETTINGS = {
   activeCardLimitAuto: { subject: "the automatic active-card limit is turned on or off", schema: archiveSettingSchema },
   activeCardLimitMin: { subject: "the lower bound of the automatic active-card limit is changed", schema: activeCardLimitSchema },
   activeCardLimitMax: { subject: "the upper bound of the automatic active-card limit is changed", schema: activeCardLimitSchema },
+  sourceRequired: { subject: "the source requirement is changed", schema: archiveSettingSchema },
   planning: { subject: "planning is changed", schema: planningSchema },
   maxPlanIterations: { subject: "the plan iteration limit is changed", schema: maxPlanIterationsSchema },
   planExemptionPolicy: { subject: "the plan exemption policy is changed", schema: planExemptionPolicySchema },
@@ -156,6 +157,7 @@ function priorOf(bb: BbPluginApi, store: TasksApiStore, projectId: string, key: 
     case "activeCardLimitAuto": return getAutoLimit(db, projectId).auto ? "on" : "off";
     case "activeCardLimitMin": return getAutoLimit(db, projectId).min;
     case "activeCardLimitMax": return getAutoLimit(db, projectId).max;
+    case "sourceRequired": return db.prepare<[string], { source_required: number }>("SELECT source_required FROM projects WHERE id=?").get(projectId)?.source_required ? "on" : "off";
     case "planning": return project.planning ?? "off";
     case "maxPlanIterations": return project.maxPlanIterations ?? null;
     case "planExemptionPolicy": return project.planExemptionPolicy ?? "off";

@@ -4,6 +4,7 @@ export {
   TasksPageCursorError,
   TaskEpicError,
   TaskSourceError,
+  SourceRequiredError,
   type TasksStore,
 } from "./store";
 export * from "./types";

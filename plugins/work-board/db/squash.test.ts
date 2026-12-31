@@ -236,7 +236,10 @@ describe("delivery history migration", () => {
     let store: ReturnType<typeof createStore>;
     try {
       store = createStore(bb);
+      // The current task writer reads this setting, but this fixture models a schema from before it existed.
+      db.exec("ALTER TABLE projects ADD COLUMN source_required INTEGER NOT NULL DEFAULT 0");
       seed(store, db as never);
+      db.exec("ALTER TABLE projects DROP COLUMN source_required");
     } finally { migrations.push(...later); }
     open(db as never);
     return { db, store, harness };

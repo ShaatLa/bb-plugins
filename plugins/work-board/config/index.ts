@@ -54,7 +54,7 @@ const ORACLE_KEYS: string[] = [...Object.values(ORACLE_CONFIG_KEYS.decision), ..
 const START_ARGS_KEY = "scheduledStartArgs";
 // The project's limit on active cards (null is Off) and the revision a write is checked against.
 const ACTIVE_LIMIT_KEY = "activeCardLimit";
-export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...ALWAYS_ON_KEYS, "reportTypes", "reportWhen", "reportAction", "reportIcon", "reportColor", "dodEnabled", TRIAGE_KEY, ...ATTENTION_KEYS, QUEUE_DISPATCH_MODE_KEY, AUTO_DISPATCH_KEY, START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...Object.keys(AUTO_LIMIT_KEYS), ...ORACLE_KEYS, ...GIT_KEYS.map((key) => `git.${key}`)];
+export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...ALWAYS_ON_KEYS, "reportTypes", "reportWhen", "reportAction", "reportIcon", "reportColor", "dodEnabled", "sourceRequired", TRIAGE_KEY, ...ATTENTION_KEYS, QUEUE_DISPATCH_MODE_KEY, AUTO_DISPATCH_KEY, START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...Object.keys(AUTO_LIMIT_KEYS), ...ORACLE_KEYS, ...GIT_KEYS.map((key) => `git.${key}`)];
 
 /** JSON with object keys sorted, so two values compare equal regardless of key order; array order is kept. */
 const structural = (value: unknown) => JSON.stringify(value, (_key, entry: unknown) =>
@@ -82,6 +82,7 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       reportWhen: Object.fromEntries(reportTypes(bb.storage.database(), projectId).map(kind => [kind, reportGuidance(bb.storage.database(), projectId, kind, "when")])),
       reportAction: Object.fromEntries(reportTypes(bb.storage.database(), projectId).map(kind => [kind, reportGuidance(bb.storage.database(), projectId, kind, "action")])),
       dodEnabled: dodEnabled(bb.storage.database(), projectId) ? "on" : "off",
+      sourceRequired: bb.storage.database().prepare<[string], { source_required: number }>("SELECT source_required FROM projects WHERE id=?").get(projectId)?.source_required ? "on" : "off",
       [TRIAGE_KEY]: triageEnabled(bb.storage.database(), projectId) ? "on" : "off",
       ...Object.fromEntries(GIT_KEYS.map((key) => [`git.${key}`, git[key] ?? null])),
       [QUEUE_DISPATCH_MODE_KEY]: queueDispatchMode(bb.storage.database(), projectId),

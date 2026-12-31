@@ -562,7 +562,7 @@ it("lets the owner pick each planning mode for the selected project, and the cho
     const projectCardPatterns = [
       /statuses/i,
       /planning/i,
-      /definition of done/i,
+      /new tasks/i,
       /git.*pull requests/i,
       /manager/i,
       /^notifications$/i,
@@ -919,7 +919,7 @@ it("refreshes only the attention getter on a settings signal, whichever tracker 
     expect(await burst("settings:changed", store.tasks.listProjects()[0]!.id, ["getAttentionSettings"])).toEqual(["getAttentionSettings"]);
     // A signal naming another tracker still refreshes attention.
     expect(await burst("settings:changed", "tracker_other", ["getAttentionSettings"])).toEqual(["getAttentionSettings"]);
-    expect(await burst("projects:changed", null, ["config.get", "config.get", "config.get", "config.get", "config.get", "getAttentionSettings", "getGitSyncConfig", "getOracleSettings", "getOracleSettings", "getSessionRoles", "listProjects", "listReportTypes"])).toEqual(["config.get", "config.get", "config.get", "config.get", "config.get", "getAttentionSettings", "getGitSyncConfig", "getOracleSettings", "getOracleSettings", "getSessionRoles", "listProjects", "listReportTypes"]);
+    expect(await burst("projects:changed", null, ["config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "getAttentionSettings", "getGitSyncConfig", "getOracleSettings", "getOracleSettings", "getSessionRoles", "listProjects", "listReportTypes"])).toEqual(["config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "getAttentionSettings", "getGitSyncConfig", "getOracleSettings", "getOracleSettings", "getSessionRoles", "listProjects", "listReportTypes"]);
   } finally { cleanup(); await harness.dispose(); }
 });
 

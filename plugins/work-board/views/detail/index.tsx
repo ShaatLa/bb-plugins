@@ -659,7 +659,7 @@ function TaskDetail({
                 onAddQuestion={() => setAddingQuestion(task.id)}
                 className={task.source ? "mb-2.5" : "mb-4"}
               />
-              {task.source ? <TaskSourceLink source={task.source} named className="mb-3" /> : null}
+              {task.source || task.origin ? <TaskSourceLink source={task.source} origin={task.origin} className="mb-3" /> : null}
               <DetailsSection project={project} archived={Boolean(task.archivedAt)} onError={(message) => push(message)}>
                 {railSections}
               </DetailsSection>
