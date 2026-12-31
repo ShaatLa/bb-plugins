@@ -106,19 +106,21 @@ export class Board {
       closedAt: z.string().nullable(), outcome: z.enum(["done", "canceled"]).nullable(), gaps: z.array(z.string()) })),
       nextCursor: z.string().nullable() });
     const tasks: { key: string; title: string; outcome: string | null }[] = [];
-    let count = 0, incomplete = false, cursor: string | null = null;
+    let count = 0, done = 0, canceled = 0, incomplete = false, cursor: string | null = null;
     do {
       const page: z.infer<typeof schema> = await this.rpc("deliveryHistory", { projectId, from, to, limit: 200, ...(cursor ? { cursor } : {}) }, schema);
       for (const card of page.cards) {
         if (card.gaps.includes("status_history_incomplete")) incomplete = true;
         if (card.closedAt && Date.parse(card.closedAt) >= Date.parse(from) && Date.parse(card.closedAt) < Date.parse(to)) {
           count++;
+          if (card.outcome === "done") done++;
+          if (card.outcome === "canceled") canceled++;
           if (tasks.length < 50) tasks.push({ key: card.key, title: card.title, outcome: card.outcome });
         }
       }
       cursor = page.nextCursor;
     } while (cursor);
-    return { from, to, count, tasks, truncated: count > tasks.length, incomplete,
+    return { from, to, count, done, canceled, tasks, truncated: count > tasks.length, incomplete,
       note: "Current closures in [from, to), including archived cards; canceled cards are marked. Incomplete means some closure times are unknown." };
   }
   async taskByKey(key: string) {

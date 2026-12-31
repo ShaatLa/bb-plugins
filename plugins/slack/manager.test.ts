@@ -461,15 +461,16 @@ it("counts the linked project's current closures over every page, including arch
   f.harness.sdk.stub("plugins.callRpc", async (req: any) => {
     if (req.method !== "deliveryHistory") return f.rpc(req);
     requests.push(req.input);
-    const card = (key: string, closedAt: string | null, archived = false, gaps: string[] = []) =>
-      ({ key, title: `Title ${key}`, closedAt, archived, outcome: closedAt ? "done" : null, gaps });
-    return req.input.cursor ? { cards: [card("EXA-2", "2026-01-02T03:00:00.000Z", true), card("EXA-3", "2026-01-02T04:00:00.000Z"), card("EXA-5", "2026-01-02T03:30:00.000Z"), card("EXA-4", null, false, ["status_history_incomplete"])], nextCursor: null }
+    const card = (key: string, closedAt: string | null, archived = false, gaps: string[] = [], outcome = closedAt ? "done" : null) =>
+      ({ key, title: `Title ${key}`, closedAt, archived, outcome, gaps });
+    return req.input.cursor ? { cards: [card("EXA-2", "2026-01-02T03:00:00.000Z", true), card("EXA-3", "2026-01-02T04:00:00.000Z", false, [], "canceled"), card("EXA-5", "2026-01-02T03:30:00.000Z", false, [], "canceled"), card("EXA-4", null, false, ["status_history_incomplete"])], nextCursor: null }
       : { cards: Array.from({ length: 49 }, (_, i) => card(`EXA-${i + 10}`, "2026-01-02T02:00:00.000Z")), nextCursor: "next" };
   });
   const ctx = { threadId: f.state.manager, projectId: "proj_example" };
   const input = { action: "board", id, from: "2026-01-02T03:00:00+01:00", to: "2026-01-02T04:00:00Z" };
   const result = JSON.parse(String(await f.harness.callAgentTool("slack_answer", input, ctx)));
-  expect(result).toMatchObject({ count: 51, truncated: true, incomplete: true, from: "2026-01-02T02:00:00.000Z", to: "2026-01-02T04:00:00.000Z" });
+  expect(result).toMatchObject({ count: 51, done: 50, canceled: 1, truncated: true, incomplete: true, from: "2026-01-02T02:00:00.000Z", to: "2026-01-02T04:00:00.000Z" });
+  expect(result.done + result.canceled).toBe(result.count);
   expect(result.tasks).toHaveLength(50);
   expect(result.tasks).toContainEqual({ key: "EXA-2", title: "Title EXA-2", outcome: "done" });
   expect(requests).toEqual([

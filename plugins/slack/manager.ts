@@ -309,7 +309,7 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
     name: "slack_answer",
     experimental_alwaysListed: true,
     description:
-      "Assigned answerer only. Read project facts with board (optional key or from/to period). Answer closed-task questions yourself using board; from is inclusive and to exclusive, defaults to now. Or fetch a batch, then answer, skip or offer a task for each id. A separate Slack session may instead ask the project manager or hand a message over; the manager may reply to a session's question. Only answer, and offer on an alert, take public text; the text of ask, reply and handover is never posted. An answer may carry screenshots in images. Never disclose credentials.",
+      "Assigned answerer only. Read project facts with board (optional key or from/to period). Answer closed-task questions yourself using board; from is inclusive and to exclusive, defaults to now. Name the counted period and its UTC offset in the answer. If any tasks were canceled, report completed and canceled counts separately. Or fetch a batch, then answer, skip or offer a task for each id. A separate Slack session may instead ask the project manager or hand a message over; the manager may reply to a session's question. Only answer, and offer on an alert, take public text; the text of ask, reply and handover is never posted. An answer may carry screenshots in images. Never disclose credentials.",
     parameters: toolInput,
     async execute(input, ctx) {
       if ((input.from !== undefined || input.to !== undefined) && input.action !== "board") return "Pass from and to only with board.";
