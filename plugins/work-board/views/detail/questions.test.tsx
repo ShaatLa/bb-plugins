@@ -81,11 +81,11 @@ it("reveals a live Oracle opinion inside the question only when opened", async (
   fireEvent.click(within(disclosure).getByText("UI Oracle opinion"));
   expect(disclosure.open).toBe(true);
   expect(within(disclosure).getByText("The action is unclear")).toBeTruthy();
-  save({ audience: "ui", selectedOptionIds: [], answerText: "The mockup did not open", cannotDecide: true });
+  save({ audience: "ui", selectedOptionIds: [], answerText: "The mockup did not open", cannotDecide: false });
   await slot.behavior.emitRealtime("tasks:changed", { taskId: task.id, projectId: project.id });
-  const unavailable = (await within(group).findByText("UI Oracle opinion unavailable")).closest("details")!;
-  fireEvent.click(within(unavailable).getByText("UI Oracle opinion unavailable"));
-  expect(within(unavailable).getByText("The mockup did not open")).toBeTruthy();
+  const unchosen = (await within(group).findByText("UI Oracle opinion · no option chosen")).closest("details")!;
+  fireEvent.click(within(unchosen).getByText("UI Oracle opinion · no option chosen"));
+  expect(within(unchosen).getByText("The mockup did not open")).toBeTruthy();
 });
 
 it("does not restore answer files after the question view unmounts", async () => {
@@ -1231,7 +1231,7 @@ it("shows the requested Oracle opinion states without blocking an owner answer",
   expect(within(group).getByRole("button", { name: "Ask Oracle" })).toBeTruthy();
   state = "opinion";
   await slot.behavior.emitRealtime("tasks:changed", { taskId: f.task.id, projectId: f.project.id });
-  fireEvent.click(await within(group).findByText("Oracle opinion unavailable"));
+  fireEvent.click(await within(group).findByText("Oracle opinion · no option chosen"));
   expect(within(group).getByText("The live product is required.")).toBeTruthy();
   expect(within(group).queryByRole("button", { name: "Ask Oracle" })).toBeNull();
 });

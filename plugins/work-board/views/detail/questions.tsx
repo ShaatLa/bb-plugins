@@ -277,7 +277,7 @@ function OracleOpinion({ question }: { question: TaskQuestion }) {
   const name = opinion.audience === "ui" ? "UI Oracle" : "Oracle";
   const labels = question.options.filter(option => opinion.selectedOptionIds.includes(option.id)).map(option => option.label);
   return <details className="border-t border-border pt-2 text-sm">
-    <DisclosureSummary className="text-xs text-muted-foreground">{name} opinion{opinion.cannotDecide ? " unavailable" : ""}</DisclosureSummary>
+    <DisclosureSummary className="text-xs text-muted-foreground">{name} opinion{opinion.selectedOptionIds.length ? "" : " · no option chosen"}</DisclosureSummary>
     <div className="mt-2 space-y-1 pl-4 whitespace-pre-wrap break-words">
       {labels.length ? <p className="font-semibold">{labels.join("; ")}</p> : null}
       {opinion.answerText ? <p><LinkedText text={opinion.answerText} /></p> : null}
