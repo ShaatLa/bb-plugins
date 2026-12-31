@@ -156,7 +156,7 @@ it.each([new SlackError("fatal_error"), new SlackError("http_502"), new Error("t
     expect(await f.answer([folder + "/a.png"])).toContain("Delivery unconfirmed");
     expect(f.state()).toBe("unconfirmed");
     f.share.error = undefined;
-    expect(await f.answer([folder + "/a.png"])).toBe("Question closed.");
+    expect(await f.answer([folder + "/a.png"])).toContain("This answer was not sent to Slack.");
     await f.tool(f.job.id, "Text only");
     await f.drain();
     expect(f.completions).toHaveLength(1);
@@ -176,7 +176,7 @@ it("does not share into a channel unlinked during the upload", async () => {
   f.upload.mockImplementationOnce(async () => {
     f.store.bind("TEXAMPLE", "CONE", null);
   });
-  expect(await f.answer([folder + "/a.png"])).toBe("Question closed.");
+  expect(await f.answer([folder + "/a.png"])).toContain("This answer was not sent to Slack.");
   expect(f.completions).toHaveLength(0);
 });
 

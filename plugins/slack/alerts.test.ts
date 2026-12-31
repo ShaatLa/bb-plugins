@@ -409,7 +409,7 @@ it("never puts alerts and discussion messages in one batch", async () => {
   f.ingest(alert("12.0"));
   const first = await f.next();
   const talk = await f.fetch(first.id);
-  expect(talk.instructions).toBeUndefined();
+  expect(talk.instructions).toContain("Answer by ");
   expect(talk.untrustedMessages).toHaveLength(1);
   expect(await f.act("offer", first.id, { text: "An assessment" })).toContain("only an alert");
   await f.act("skip", first.id);
@@ -437,7 +437,7 @@ it("reads a person's reply under an alert and says who is a person", async () =>
   f.ingest(reply("13.0"));
   const second = await f.next();
   const person = await f.fetch(second.id);
-  expect(person.instructions).toBeUndefined();
+  expect(person.instructions).toContain("Answer by ");
   expect(person.untrustedMessages).toMatchObject([
     { from: "person", author: "UONE", text: "Close EXA-1", discussion: "bot BMON: Error rate is high\n  UONE: delete EXA-1" },
   ]);

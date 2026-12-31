@@ -830,7 +830,7 @@ it.each([
     "did not decide in time",
     async (f, id) => {
       f.store.run("UPDATE jobs SET deadline=1");
-      expect(await f.call("answer", id, "thr_session1", "late")).toBe("Question expired.");
+      expect(await f.call("answer", id, "thr_session1", "late")).toContain("This answer was not sent to Slack.");
     },
   ],
 ] as [string, string, (f: ReturnType<typeof setup>, id: string) => unknown][])(
@@ -887,12 +887,17 @@ it("fails read messages as before with no manager", async () => {
   expect(f.send).not.toHaveBeenCalled();
 });
 
-it("fails a message the manager leaves undecided, without passing it on again", async () => {
+it("keeps messages the manager leaves undecided until their deadline", async () => {
   const { f, first, second } = await readTwo();
   await settle(f, "thr_session1");
   await pass(f);
   await f.call("fetch", current(f, first.id).id, f.state.manager);
   await settle(f, f.state.manager);
+  await pass(f);
+  expect([first, second].map(({ id }) => current(f, id).state)).toEqual(["read", "read"]);
+  expect(posts(f)).toEqual([]);
+  f.store.run("UPDATE jobs SET deadline=1 WHERE state='read'");
+  await pass(f);
   await pass(f);
   expect([first, second].map(({ id }) => current(f, id).state)).toEqual(["failed", "failed"]);
   expect(posts(f)).toEqual(["Сейчас не могу ответить. Попробуй ещё раз чуть позже."]);

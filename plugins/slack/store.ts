@@ -56,6 +56,7 @@ export type Job = {
   mixed: number;
   session: number | null;
   posted: number | null;
+  closed: number | null;
 };
 export type Card = {
   id: string;
@@ -150,6 +151,11 @@ export class Store {
        ALTER TABLE answerers ADD COLUMN cardEffort TEXT NOT NULL DEFAULT '';
        ALTER TABLE task_notices ADD COLUMN text TEXT;
        CREATE TABLE fills(task TEXT PRIMARY KEY,project TEXT NOT NULL,key TEXT NOT NULL,linked TEXT,thread TEXT,attempted INTEGER,attached INTEGER NOT NULL DEFAULT 0,idleSince INTEGER);`,
+      `ALTER TABLE jobs ADD COLUMN closed INTEGER;
+       CREATE TRIGGER jobs_closed AFTER UPDATE OF state ON jobs
+       WHEN NEW.state IN ('answered','offered','skipped','failed','cancelled','unconfirmed','rerouted')
+         AND OLD.state NOT IN ('answered','offered','skipped','failed','cancelled','unconfirmed','rerouted')
+       BEGIN UPDATE jobs SET closed=CAST(unixepoch('subsec') * 1000 AS INTEGER) WHERE id=NEW.id; END;`,
     ]);
     // A posting job without a delivery was being published by a tool call that a reload cut off.
     this.db

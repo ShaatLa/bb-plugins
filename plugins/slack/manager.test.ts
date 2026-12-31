@@ -77,7 +77,7 @@ it.each(["before fetch", "before delivery"])(
   },
 );
 
-it.each(["completed", "archived", "deleted", "failed", "cancelled", "timeout", "missing"] as const)(
+it.each(["archived", "deleted", "failed", "cancelled", "timeout", "missing"] as const)(
   "closes %s once and unblocks tasks",
   async (outcome) => {
     const f = fixture();
@@ -118,6 +118,39 @@ it.each(["completed", "archived", "deleted", "failed", "cancelled", "timeout", "
     expect(f.call.mock.calls.filter(([, a]) => a?.text === notice)).toHaveLength(1);
   },
 );
+
+it("keeps a manager question open after a turn and delivers the later answer", async () => {
+  const f = fixture();
+  const job = await f.question("<@UBOT> Help");
+  const payload = JSON.parse(String(await f.tool(job.id)));
+  expect(payload.instructions).toContain(new Date(f.store.job(job.id)!.deadline).toISOString());
+  expect(payload.instructions).toContain("end your turn while a helper researches");
+  await f.harness.emitThreadEvent("experimental_thread.settled", { outcome: "completed", thread: f.thread() } as never);
+  await f.dispatch();
+  await f.drain();
+  expect(f.store.job(job.id)?.state).toBe("read");
+  expect(posts(f)).toHaveLength(0);
+  expect(await f.tool(job.id, "Here is the answer")).toBe("Answer queued.");
+  await f.drain();
+  expect(posts(f)).toHaveLength(1);
+  expect(posts(f)[0][1]?.text).toBe("Here is the answer");
+});
+
+it("expires once after the deadline and tells a late answerer when it closed", async () => {
+  const f = fixture();
+  const job = await f.question("<@UBOT> Help");
+  await f.tool(job.id);
+  await f.harness.emitThreadEvent("experimental_thread.settled", { outcome: "completed", thread: f.thread() } as never);
+  f.store.run("UPDATE jobs SET deadline=0 WHERE id=?", job.id);
+  await f.dispatch();
+  await f.dispatch();
+  await f.drain();
+  const closed = f.store.job(job.id)!.closed!;
+  expect(closed).toBeGreaterThan(0);
+  expect(await f.tool(job.id, "late")).toBe(`Question closed at ${new Date(closed).toISOString()}. This answer was not sent to Slack.`);
+  expect(posts(f)).toHaveLength(1);
+  expect(posts(f)[0][1]?.text).toBe("Сейчас не могу ответить. Попробуй ещё раз чуть позже.");
+});
 
 it("serializes unanswered questions per manager, not all work in a thread", async () => {
   const f = fixture(),

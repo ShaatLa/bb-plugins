@@ -12,6 +12,8 @@ import type { Slack } from "./slack";
 
 const receiptGrace = 60_000;
 const active = "state IN ('queued','sent','read')";
+const closedAnswer = (job: Job | undefined) =>
+  `Question closed${job?.closed ? ` at ${new Date(job.closed).toISOString()}` : " (closing time unavailable)"}. This answer was not sent to Slack.`;
 // Why the manager gets a message the session left undecided.
 const overdue = "The Slack session did not decide in time.";
 
@@ -77,7 +79,7 @@ const rules = (session: boolean) =>
   (session
     ? "Use handover for what you cannot or should not settle yourself: the project manager gets it. " +
       "Use ask to get from the project manager what you need to answer yourself: the message comes back to you with the reply. "
-    : "") +
+    : "You may end your turn while a helper researches the answer. Answer before the deadline given by fetch. ") +
   "For offer provide title and criteria (1–5) in the author's language, and explicit; infer the subject from the whole discussion, not just a request to create a task. " +
   "For non-secret project facts, look them up yourself when your project role permits: use slack_answer action board with this id and optional key, read-only CI tools, and repository file reads. Answer directly; do not ask or hand over factual questions you can resolve. Project role restrictions still apply. " +
   "Answer whether something is ready from `card`, the task of that thread. " +
@@ -203,7 +205,8 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
       ? (await board.projects().catch(() => [])).find((p) => p.id === job.project)
       : undefined;
     const talk = dialogue(job, batch);
-    const instructions = [store.alert(job) ? alertRules : job.session ? screenRequest : "", talk.rules]
+    const instructions = [store.alert(job) ? alertRules : job.session ? screenRequest : "", talk.rules,
+      job.session !== 1 ? `Answer by ${new Date(store.job(job.id)!.deadline).toISOString()}. You may end your turn while a helper researches the answer.` : ""]
       .filter(Boolean)
       .join(" ");
     let imageBytes = 0, textBytes = 0;
@@ -278,9 +281,9 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
       return "Nothing was posted. Cannot verify the answerer now.";
     }
     const link = store.current(job.link);
-    if (!link || recipient?.id !== threadId) return "Question closed.";
+    if (!link || recipient?.id !== threadId) return closedAnswer(store.job(job.id));
     // Only one call can claim the job, so the reply is shared once.
-    if (!store.run("UPDATE jobs SET state='posting' WHERE id=? AND state='read'", job.id)) return "Question closed.";
+    if (!store.run("UPDATE jobs SET state='posting' WHERE id=? AND state='read'", job.id)) return closedAnswer(store.job(job.id));
     try {
       await shareImages(connection, link.channel, job.root, text, files);
     } catch (error) {
@@ -321,7 +324,8 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
       if (input.images && input.action !== "answer") return "Pass images only with answer.";
       if (input.text && credential(input.text)) return "Credential-like text blocked.";
       const before = store.job(input.id);
-      if (!before || before.manager !== ctx.threadId || !store.current(before.link)) return "No matching question.";
+      if (!before || before.manager !== ctx.threadId) return "No matching question.";
+      if (!store.current(before.link)) return input.action === "answer" ? closedAnswer(before) : "No matching question.";
       const session = before.session === 1;
       const recipient = session ? await sessions.live(before.project) : await board.manager(before.project);
       const job = store.job(input.id);
@@ -331,7 +335,7 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
         !store.current(job.link) ||
         !["queued", "sent", "read"].includes(job.state)
       )
-        return "Question closed.";
+        return input.action === "answer" ? closedAnswer(job) : "Question closed.";
       if (recipient?.id !== ctx.threadId) {
         if (session) return "No matching question.";
         revoke(job, !!recipient);
@@ -345,7 +349,7 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
           await sessions.end(job.project, "gone", true, overdue);
         } else store.fail(job.id);
         wake();
-        return "Question expired.";
+        return input.action === "answer" ? closedAnswer(store.job(job.id)) : "Question expired.";
       }
       if (session) sessions.touch(job.project);
       if (input.action === "board") {
@@ -479,6 +483,7 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
         await sessions.drop(item, "The Slack session ended its turn without a decision.");
         continue;
       }
+      if (event.outcome === "completed") continue;
       try {
         const manager = await board.manager(item.project);
         const job = store.job(item.id);
