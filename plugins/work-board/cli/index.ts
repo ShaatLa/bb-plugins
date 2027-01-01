@@ -3176,6 +3176,11 @@ export function registerTasksCli(
 
         show: cliCommand({
           summary: "Show full task details",
+          description: [
+            "JSON fields: task.status, task.description and task.progressNote (Current state); plan.version, plan.state and, with --with-plan, plan.body; comments, commentCount and latestCommentId; questions; dependencies; taskThreads; queue (when queued); evidenceSummary and, without --brief, evidence.",
+            "Example: bb work-board show EXA-1 --brief --comments 5 --with-plan --json | jq '{status: .task.status, currentState: .task.progressNote, plan: .plan, comments: .comments}'",
+            "--brief omits comments unless --comments is given. Use preflight --with-dependencies for the start check; read the description and decisions before work.",
+          ].join("\n"),
           aliases: ["get"],
           suggestFor: ["view", "read", "info", "detail", "details", "describe"],
           positionals: [KEY_POSITIONAL],
