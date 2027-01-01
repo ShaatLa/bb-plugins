@@ -34,6 +34,7 @@ type Payload = {
   legs: Leg[]; cancels: Cancel[]; versions: number | null; changed: boolean;
   /** Set to Oracle when the decision is Oracle's; the texts then name it instead of the owner. */
   by?: "Oracle";
+  explanation?: string;
   /** The lead and manager the destinations were chosen for; a write is withheld when either changed since. */
   lead: string | null; manager: string | null;
 };
@@ -103,6 +104,7 @@ function deliveryText(taskKey: string, payload: Payload, destination: string): s
     parts.push(`The previous decision is withdrawn: ${cancels.join("; ")} no longer applies.${possibly ? " That message may already have reached you; treat it as withdrawn." : ""}`);
   }
   parts.push(...[...new Set(payload.legs.map(leg => instruction(leg, payload.versions, payload.by)))]);
+  if (payload.legs.length && payload.explanation) parts.push(`Oracle explanation: ${payload.explanation}`);
   if (isCard(destination)) parts.push("No live session could take this, so it is recorded here.");
   return `${taskKey} · plan iteration decision${payload.changed ? " changed" : ""}\n\n${parts.join("\n\n")}\n\nPlan: ${taskPlanMarkdownLink(taskKey)}`;
 }
@@ -221,7 +223,9 @@ async function planNotice(bb: BbPluginApi, noticeId: string, waitMs = routing.re
       const alreadyTold = retained.some(row => row.destination === destination || (isCard(destination) && row.state === "on_card"));
       const cancels = alreadyTold ? [] : wanted.cancels;
       if (!mine.length && !cancels.length) continue;
-      const payload: Payload = { legs: mine, cancels, versions: notice.additional_versions, changed: notice.changed_answer === 1, lead: leadId, manager: managerId, ...(notice.decider === "oracle" ? { by: "Oracle" as const } : {}) };
+      const opinion = notice.decider === "oracle" ? db.prepare<[string, number], { payload: string }>("SELECT o.payload FROM oracle_opinions o JOIN plan_iteration_holds h ON h.question_id=o.question_id WHERE h.id=? AND o.revision=?").get(notice.hold_id, revision) : undefined;
+      const explanation = opinion ? (JSON.parse(opinion.payload) as { answerText?: string }).answerText : undefined;
+      const payload: Payload = { ...(explanation ? { explanation } : {}), legs: mine, cancels, versions: notice.additional_versions, changed: notice.changed_answer === 1, lead: leadId, manager: managerId, ...(notice.decider === "oracle" ? { by: "Oracle" as const } : {}) };
       const json = JSON.stringify(payload);
       if (isCard(destination)) {
         const slot = rows.filter(row => isCard(row.destination)).length;

@@ -77,10 +77,10 @@ describe("autonomous Oracle routing", () => {
     const [sent] = f.sends();
     expect(sent).toMatchObject({ threadId: ORACLE, mode: "queue-if-active" });
     const [compact, spacious] = question.options;
-    expect(sent!.input[0]!.text).toBe(`[bb message from plugin:work-board]\n\n[work-board:oracle-question:v1]\n${JSON.stringify({ cardId: f.task.id, cardKey: "EXA-1", cardTitle: "Choose a layout", questionId: question.id, revision: 1, askedByThread: "thr_asker", mode: "autonomous", prompt: "Which layout?", steps: [], selectionMode: "single", allowOther: true, options: [{ id: compact!.id, label: "Compact", recommended: false }, { id: spacious!.id, label: "Spacious", recommended: false }], answerInstructions: "Call work_board_answer_oracle_question with cardId, questionId and revision from this message. Supply selectedOptionIds using the option IDs shown, answerText, or both for a multiple-choice question. If you cannot decide, supply cannotDecide: true to return the question to the owner; you may include selectedOptionIds and/or answerText as an opinion. With answerText alone it records the reason. To revise your own answer, use the revision returned by the tool. If the tool rejects the request, stop and read its error. Do not retry an old revision." })}`);
+    expect(sent!.input[0]!.text).toBe(`[bb message from plugin:work-board]\n\n[work-board:oracle-question:v1]\n${JSON.stringify({ cardId: f.task.id, cardKey: "EXA-1", cardTitle: "Choose a layout", questionId: question.id, revision: 1, askedByThread: "thr_asker", mode: "autonomous", prompt: "Which layout?", steps: [], selectionMode: "single", allowOther: true, options: [{ id: compact!.id, label: "Compact", recommended: false }, { id: spacious!.id, label: "Spacious", recommended: false }], answerInstructions: "Call work_board_answer_oracle_question with cardId, questionId and revision from this message. For a single-choice decision, give one option ID in selectedOptionIds and optionally explain it in answerText. For a multiple-choice question, give selectedOptionIds, answerText, or both. If you cannot decide, supply cannotDecide: true and explain why in answerText; include your preferred option in selectedOptionIds if you have one. To revise your own answer, use the revision returned by the tool. If the tool rejects the request, stop and read its error. Do not retry an old revision." })}`);
     // Pin the current instruction bytes independently of the production constant.
     expect(sent!.input[0]!.text.startsWith(ORACLE_PREFIX)).toBe(true);
-    expect(ORACLE_ANSWER_INSTRUCTIONS).toBe("Call work_board_answer_oracle_question with cardId, questionId and revision from this message. Supply selectedOptionIds using the option IDs shown, answerText, or both for a multiple-choice question. If you cannot decide, supply cannotDecide: true to return the question to the owner; you may include selectedOptionIds and/or answerText as an opinion. With answerText alone it records the reason. To revise your own answer, use the revision returned by the tool. If the tool rejects the request, stop and read its error. Do not retry an old revision.");
+    expect(ORACLE_ANSWER_INSTRUCTIONS).toBe("Call work_board_answer_oracle_question with cardId, questionId and revision from this message. For a single-choice decision, give one option ID in selectedOptionIds and optionally explain it in answerText. For a multiple-choice question, give selectedOptionIds, answerText, or both. If you cannot decide, supply cannotDecide: true and explain why in answerText; include your preferred option in selectedOptionIds if you have one. To revise your own answer, use the revision returned by the tool. If the tool rejects the request, stop and read its error. Do not retry an old revision.");
     await f.delivered(question.id);
     expect(f.route(question.id)).toMatchObject({ state: "assigned", revision: 1 });
     // Held by Oracle: it is on the card, not on the owner's list, and the card keeps its pending wait.
@@ -144,6 +144,19 @@ describe("the Oracle answer tool", () => {
     expect(await f.counts()).toMatchObject({ unanswered: 0 });
   });
 
+  it("saves a single choice with an explanation and sends it to the asker", async () => {
+    const f = setup();
+    const { question } = await f.ask();
+    await f.delivered(question.id);
+    const choice = question.options[0]!.id;
+    const result = await f.answer({ questionId: question.id, revision: 1, selectedOptionIds: [choice], answerText: "Only for the first stage." });
+    expect(result.isError).toBeUndefined();
+    expect(f.questionOf(question.id)).toMatchObject({ selectedOptionIds: [choice], answerText: null, answeredBy: "Oracle" });
+    expect(f.route(question.id)).toMatchObject({ state: "answered" });
+    expect((await f.viewOf(question.id) as any).opinion).toMatchObject({ selectedOptionIds: [choice], answerText: "Only for the first stage." });
+    await vi.waitFor(() => expect(f.sends().some(send => send.threadId === "thr_asker" && send.input[0]!.text.includes("Only for the first stage."))).toBe(true));
+  });
+
   it.each([
     ["a wrong thread", { threadId: "thr_other", projectId: PROJECT }],
     ["a wrong project", { threadId: ORACLE, projectId: "proj_other" }],
@@ -193,8 +206,8 @@ describe("the Oracle answer tool", () => {
     const f = setup();
     const { question } = await f.ask();
     await f.delivered(question.id);
-    const result = await f.answer({ questionId: question.id, revision: 1, cannotDecide: true });
-    expect(JSON.parse(result.content[0]!.text)).toEqual({ questionId: question.id, revision: 1, routing: "owner" });
+    const result = await f.answer({ questionId: question.id, revision: 1, cannotDecide: true, answerText: "Missing context" });
+    expect(JSON.parse(result.content[0]!.text)).toEqual({ questionId: question.id, revision: 1, routing: "owner", opinion: "saved" });
     expect(f.route(question.id)).toMatchObject({ state: "released", reason: "cannot_decide" });
     expect(await f.counts()).toMatchObject({ unanswered: 1, waitingOnOwner: true });
     expect(JSON.parse((await f.answer({ questionId: question.id, revision: 1, selectedOptionIds: [question.options[0]!.id] })).content[0]!.text)).toMatchObject({ opinion: "saved" });
@@ -435,7 +448,7 @@ describe("decline", () => {
     expect(f.questionOf(question.id).answeredBy).toBeNull();
   });
 
-  it("refuses invalid opinions atomically and still allows a plain return", async () => {
+  it("refuses invalid opinions atomically and requires a reason to return", async () => {
     const f = setup();
     const { question } = await f.ask();
     await f.delivered(question.id);
@@ -445,7 +458,11 @@ describe("decline", () => {
     expect(f.route(question.id)).toMatchObject({ state: "assigned", reason: null });
     expect(JSON.stringify(f.questionOf(question.id))).toBe(before);
     expect(await f.counts()).toMatchObject({ unanswered: 0 });
-    expect(await f.answer({ questionId: question.id, revision: 1, cannotDecide: true })).not.toHaveProperty("isError");
+    const refusal = await f.answer({ questionId: question.id, revision: 1, cannotDecide: true });
+    expect(refusal).toMatchObject({ isError: true });
+    expect(refusal.content[0]!.text).toMatch(/same revision.*answerText.*selectedOptionIds/);
+    expect(f.route(question.id)).toMatchObject({ state: "assigned" });
+    expect(await f.answer({ questionId: question.id, revision: 1, cannotDecide: true, answerText: "Missing context" })).not.toHaveProperty("isError");
   });
 });
 

@@ -18,9 +18,10 @@ afterEach(async () => { await Promise.all(disposers.splice(0).map(dispose => dis
 type Hold = { id: string; question_id: string; cut_option_id: string; split_option_id: string; reduce_option_id: string | null; cancel_option_id: string | null; choice: string | null; terminal_outcome: string | null };
 
 async function limited() {
+  const sent: Array<{ threadId: string; text: string }> = [];
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board", sdk: { threads: {
     get: async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, projectId: PROJECT, status: "idle" }),
-    send: async () => ({ delivery: "queued", queuedMessage: { id: "queued_example" } }),
+    send: async ({ threadId, input }) => { sent.push({ threadId, text: input[0]?.type === "text" ? input[0].text : "" }); return { delivery: "queued", queuedMessage: { id: "queued_example" } }; },
   } } });
   disposers.push(() => harness.dispose());
   const store = createStore(bb);
@@ -48,7 +49,7 @@ async function limited() {
   const question = () => db.prepare<[string], { payload: string }>("SELECT payload FROM task_questions WHERE id=?").get(hold().question_id)!.payload;
   const comments = () => db.prepare<[string], { author_name: string; body: string }>("SELECT author_name, body FROM comments WHERE task_id=? AND kind='system' ORDER BY id").all(task.id);
   const notices = () => db.prepare<[], { decision: string | null; decider: string }>("SELECT decision, decider FROM plan_iteration_notices ORDER BY rowid").all();
-  return { bb, harness, store, db, project, task, tool, call, write, hold, route, answer, question, comments, notices };
+  return { bb, harness, store, db, project, task, tool, call, write, hold, route, answer, question, comments, notices, sent };
 }
 
 it("holds the plan for Oracle and applies an Allow exactly as the owner's Allow does", async () => {
@@ -155,7 +156,19 @@ it("returns the limit question to the owner on cannot decide", async () => {
   const f = await limited();
   const result = await f.answer([], 1);
   expect(result.isError).toBe(true);
-  const declined = await f.tool.execute({ cardId: f.task.id, questionId: f.hold().question_id, revision: 1, cannotDecide: true } as never, { threadId: ORACLE, projectId: PROJECT, signal: new AbortController().signal } as never) as { content: Array<{ text: string }> };
+  const declined = await f.tool.execute({ cardId: f.task.id, questionId: f.hold().question_id, revision: 1, cannotDecide: true, answerText: "Need more context" } as never, { threadId: ORACLE, projectId: PROJECT, signal: new AbortController().signal } as never) as { content: Array<{ text: string }> };
   expect(JSON.parse(declined.content[0]!.text)).toMatchObject({ routing: "owner", revision: 1 });
   expect(await f.call("questionCounts", { taskIds: [f.task.id] })).toMatchObject({ counts: [{ unanswered: 1, waitingOnOwner: true }] });
+});
+
+it("preserves and delivers the explanation of an Oracle limit decision", async () => {
+  const f = await limited();
+  const choice = f.hold().cut_option_id;
+  const result = await f.tool.execute({ cardId: f.task.id, questionId: f.hold().question_id, revision: 1, selectedOptionIds: [choice], answerText: "Keep the scope narrow." } as never, { threadId: ORACLE, projectId: PROJECT, signal: new AbortController().signal } as never) as { isError?: boolean };
+  expect(result.isError).toBeUndefined();
+  expect(JSON.parse(f.question())).toMatchObject({ selectedOptionIds: [choice], answeredBy: "Oracle" });
+  const listed = await f.call("listQuestions", { taskId: f.task.id });
+  expect(listed.questions[0].opinion).toMatchObject({ selectedOptionIds: [choice], answerText: "Keep the scope narrow." });
+  await drainIterationNotices(f.bb);
+  await vi.waitFor(() => expect(f.sent.some(item => item.threadId === "thr_example" && item.text.includes("Keep the scope narrow."))).toBe(true));
 });

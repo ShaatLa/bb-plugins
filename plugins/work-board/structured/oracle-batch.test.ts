@@ -30,7 +30,7 @@ const single = (block: Block = {}) => ORACLE_PREFIX + blockJson(block);
 describe("the Oracle message codec", () => {
   it("pins the instruction bytes independently of the production constant", () => {
     expect(parseOracleEnvelope(single({ mode: "autonomous" }))).toHaveLength(1);
-    expect(ORACLE_ANSWER_INSTRUCTIONS).toBe(`Call ${ORACLE_ANSWER_TOOL} with cardId, questionId and revision from this message. Supply selectedOptionIds using the option IDs shown, answerText, or both for a multiple-choice question. If you cannot decide, supply cannotDecide: true to return the question to the owner; you may include selectedOptionIds and/or answerText as an opinion. With answerText alone it records the reason. To revise your own answer, use the revision returned by the tool. If the tool rejects the request, stop and read its error. Do not retry an old revision.`);
+    expect(ORACLE_ANSWER_INSTRUCTIONS).toBe(`Call ${ORACLE_ANSWER_TOOL} with cardId, questionId and revision from this message. For a single-choice decision, give one option ID in selectedOptionIds and optionally explain it in answerText. For a multiple-choice question, give selectedOptionIds, answerText, or both. If you cannot decide, supply cannotDecide: true and explain why in answerText; include your preferred option in selectedOptionIds if you have one. To revise your own answer, use the revision returned by the tool. If the tool rejects the request, stop and read its error. Do not retry an old revision.`);
   });
 
   it("pins the single-question bytes and the multi-block layout", () => {

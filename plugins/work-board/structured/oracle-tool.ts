@@ -13,7 +13,7 @@ export const parameters = z.strictObject({
   revision: z.number().int().positive().describe("revision from the message, or the revision this tool returned for your own answer"),
   selectedOptionIds: z.array(id).max(20).refine(ids => new Set(ids).size === ids.length, "Option IDs must be distinct").optional().describe("Option IDs shown in the message"),
   answerText: z.string().max(10_000).refine(text => text.trim().length > 0, "answerText must not be blank").optional().describe("Free-text answer"),
-  cannotDecide: z.literal(true).optional().describe("Return the question to the owner; optionally include an opinion in selectedOptionIds and/or answerText"),
+  cannotDecide: z.literal(true).optional().describe("Return the question to the owner; explain why in answerText and optionally include a preferred option"),
 });
 
 const fail = (text: string) => ({ content: [{ type: "text" as const, text }], isError: true });
@@ -28,7 +28,7 @@ export function registerOracleAnswerTool(bb: BbPluginApi, store: TasksApiStore):
   const structured = createStructuredStore(bb, store);
   bb.agents.registerTool({
     name: ORACLE_ANSWER_TOOL,
-    description: "Answer a routed Work Board question or save an opinion on an owner-decided question. Use cardId, questionId and revision. Give selectedOptionIds and/or answerText. A check takes exactly one option, and a Reject needs remarks in answerText. To return a routed question to the owner, use cannotDecide: true, optionally with selectedOptionIds and/or answerText as an opinion. An opinion does not answer the question. In test mode, cannotDecide requires a reason in answerText. Read refusals and stop unless asked to retry.",
+    description: "Answer a routed Work Board question or save an opinion on an owner-decided question. Use cardId, questionId and revision. Give selectedOptionIds and/or answerText. For a single-choice decision, give one option and optionally its explanation in answerText. A check takes exactly one option, and a Reject needs remarks in answerText. To return a routed decision to the owner, use cannotDecide: true and explain why in answerText; include a preferred option if you have one. An opinion does not answer the question. Read refusals and stop unless asked to retry.",
     parameters,
     async execute(raw, ctx) {
       const threadId = typeof ctx?.threadId === "string" ? ctx.threadId : "";

@@ -421,19 +421,26 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
     if (iteration) {
       if (!oracle && (delegation || input.agentAnswer || peer)) throw new Error("Only the owner app answers a plan iteration decision");
       const [option] = input.selectedOptionIds;
-      if (!option || input.selectedOptionIds.length !== 1 || input.answerText?.trim() || input.attachmentIds?.length) throw new Error(oracle ? "Choose exactly one listed option and no text" : "Choose Allow more revisions or Split card");
+      if (!option || input.selectedOptionIds.length !== 1 || (!oracle && input.answerText?.trim()) || input.attachmentIds?.length) throw new Error(oracle ? "Choose exactly one listed option" : "Choose Allow more revisions or Split card");
       const closureBefore = store.tasks.closures.currentId(iteration.task_id);
       const result = store.transaction(() => {
         let granted: { generation: number } | undefined;
+        const current = getQuestion(iteration.question_id);
         if (oracle) {
-          const current = getQuestion(iteration.question_id);
           granted = authorizeOracle(current, input, oracle);
           // A same-choice replay is refused as it is for any Oracle answer; the owner's takeover with the same choice is handled below.
           if (current.selectedOptionIds[0] === option) throw new OracleRefusal("That answer is already saved.");
         }
         const answer = answerIterationQuestion(db, store.tasks, iteration, input.revision, option, oracle ? { name: ORACLE_AUTHOR, oracle: true } : { name: "Owner app", oracle: false },
           // Recorded inside the answer, before a Close answer's status move retires the route.
-          oracle && granted ? (saved) => markOracleAnswered(saved, input.revision, granted.generation) : undefined);
+          oracle && granted ? (saved) => {
+            if (input.answerText?.trim()) {
+              const opinion = { questionId: current.id, revision: contentRevision(current), selectedOptionIds: [option], answerText: input.answerText };
+              writeOpinion(current, opinion, "decision");
+              writeOpinion(current, { ...opinion, revision: saved.revision }, "decision");
+            }
+            markOracleAnswered(saved, input.revision, granted.generation);
+          } : undefined);
         if (answer.commentId) {
           if (!oracle) releaseQuestionRoutes(db, iteration.question_id, "owner_answer");
           syncDecisionLabel(iteration.task_id);
@@ -503,6 +510,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         if (clearing) throw new Error("The manager can save an answer for the owner; clearing remains an owner action");
         if (!isQuestionOpen(current)) throw new Error("Only an open question may be answered for the owner");
       }
+      const explanation = oracle && granted?.audience === "decision" && (current.kind ?? "decision") === "decision" && current.mode === "single" && input.selectedOptionIds.length === 1 ? input.answerText?.trim() : undefined;
       let next;
       try {
         next = questionSchema.parse({
@@ -510,7 +518,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
           // Free text is always allowed now; stamping it keeps answered records valid under the pre-0.33 rule.
           allowOther: true,
           selectedOptionIds: input.selectedOptionIds,
-          answerText: input.answerText?.trim() || null,
+          answerText: explanation ? null : input.answerText?.trim() || null,
           answeredBy:
             (input.selectedOptionIds.length || input.answerText?.trim())
               ? authorName
@@ -538,6 +546,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       if (clearing) db.prepare(`INSERT INTO oracle_opinions(question_id, revision, payload)
         SELECT question_id, ?, payload FROM oracle_opinions WHERE question_id=? AND revision=?`)
         .run(next.revision, current.id, contentRevision(current));
+      if (oracle && granted && explanation) writeOpinion(current, { questionId: current.id, revision: contentRevision(current), selectedOptionIds: input.selectedOptionIds, answerText: explanation }, granted.audience);
       if (oracle && granted) markOracleAnswered(next, current.revision, granted.generation);
       else releaseQuestionRoutes(db, next.id, "owner_answer");
       syncDecisionLabel(next.taskId);
@@ -566,6 +575,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         ...(attribution ? [attribution] : []),
         `**Question:** ${next.prompt}`,
         answer ? `**Answer:** ${answer}` : withdrawn ? `**Answer withdrawn** (was: ${previous})` : "**Answer:** (cleared)",
+        ...(explanation ? [`**Oracle explanation:** ${explanation}`] : []),
         `Question ID: ${next.id}; revision: ${next.revision}`,
       ].join("\n\n");
       for (const id of attachmentIds) db.prepare<[string, string]>(
@@ -1151,6 +1161,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       const current = getQuestion(input.questionId);
       const granted = authorizeOracle(current, { ...input, selectedOptionIds: [], authorName: ORACLE_AUTHOR }, caller);
       if (!isQuestionOpen(current)) throw new OracleRefusal("This question already has an answer.");
+      if (granted.audience === "decision" && !input.answerText?.trim()) throw new OracleRefusal("Nothing changed; the question remains with you. Repeat the call with the same revision and explain in answerText why you cannot decide. If you have a preferred option, include it in selectedOptionIds.");
       const moved = db.prepare("UPDATE oracle_routes SET state='released', reason='cannot_decide', updated_at=? WHERE question_id=? AND revision=? AND state IN ('pending','assigned')").run(new Date().toISOString(), current.id, current.revision).changes === 1;
       if (!moved) throw new OracleRefusal("This question is not assigned to this session.");
       const opinion = input.selectedOptionIds !== undefined || input.answerText !== undefined;
