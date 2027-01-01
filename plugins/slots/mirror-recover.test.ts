@@ -275,11 +275,41 @@ describe("a writer cannot be ruled out", () => {
     wrong(w, w.recover(["apply", KEY])); await untouched(w, before);
     expect(w.recover(["plan", KEY]).out).toMatchObject({ ready: false });
   });
-  it("refuses while a process has a file of the mirror or of a result folder open", async () => {
+  it("allows read-only holders and refuses write holders in the mirror and result folder using real lsof", async () => {
     for (const file of [(w: World) => join(w.mirror(), "a.txt"), (w: World) => join(w.returns, TERM, "ret.1")]) {
-      const w = await ready(); const before = await w.tree(skipLocks);
-      await holder('exec 3<"$1"; echo ready; exec sleep 60', [file(w)]);
+      const w = await ready();
+      const reader = await holder('exec 3<"$1"; echo ready; exec sleep 60', [file(w)]);
+      expect(w.recover(["plan", KEY]).out).toMatchObject({ ready: true });
+      reader.kill("SIGKILL");
+      await holder('exec 3<>"$1"; echo ready; exec sleep 60', [file(w)]);
+      const before = await w.tree(skipLocks);
       wrong(w, w.recover(["apply", KEY])); await untouched(w, before);
+    }
+  });
+  it("applies recovery while a real process holds a changed file read-only", async () => {
+    const w = await ready();
+    await holder('exec 3<"$1"; echo ready; exec sleep 60', [join(w.mirror(), "n.txt")]);
+    const result = w.recover(["apply", KEY]).out;
+    expect(result.result).toBe("applied");
+    expect(await readFile(join(result.backup, "mirror", "n.txt"), "utf8")).toBe("n");
+    expect(await w.markers()).toHaveLength(0);
+  });
+  it("handles each lsof descriptor independently and refuses cwd and unknown access", async () => {
+    const w = await ready(); const shim = join(w.root, "shim"); await mkdir(shim);
+    const path = `${shim}:${process.env.PATH}`;
+    for (const [fields, clear] of [
+      [`f3\nar\nn${w.mirror()}/a.txt\n`, true],
+      [`f3\naw\nn${w.mirror()}/a.txt\n`, false],
+      [`f3\nau\nn${w.mirror()}/a.txt\n`, false],
+      [`f3\na?\nn${w.mirror()}/a.txt\n`, false],
+      [`f3\nn${w.mirror()}/a.txt\n`, false],
+      [`fcwd\nar\nn${w.mirror()}\n`, false],
+      [`f3\nar\nn/tmp/other\nf4\nn${w.mirror()}/a.txt\n`, false],
+      [`f3\nar\nn${w.mirror()}/a.txt\nf4\naw\nn${w.mirror()}/sub/b.txt\n`, false],
+    ] as const) {
+      await writeFile(join(shim, "lsof"), `#!/bin/sh\nprintf '%s' 'p4242\n${fields}'\n`, { mode: 0o755 });
+      const result = w.recover(["plan", KEY], { PATH: path }).out;
+      expect(result.checks.find((c: { code: string }) => c.code === "writer-possible").ok, fields).toBe(clear);
     }
   });
   it("accepts an answer of lsof with exit status 1 and a listing that names nothing of ours, and refuses every answer it cannot read", async () => {

@@ -1171,24 +1171,25 @@ sub rc_newest_ctime {
   $see->($_) for @$markers;
   return ($n, $bad);
 }
-# One listing of this users processes: any open file or working directory under one of the prefixes is a writer that may still be there.
+# One listing of this users processes: a working directory or a file not known to be read-only under a prefix may still be a writer.
 # The listing is read as a stream, line by line, and never kept: on a busy desktop it is several MB, and only the helper bound limits it.
 # Returns "clear", "hit" or "unknown" and a detail. An empty answer or a status other than 0 or 1 is "unknown"; status 1 with a listing is a normal answer.
 sub rc_lsof {
   my (@prefix) = @_;
-  my $pid = open(my $p, "-|", "lsof", "-n", "-P", "-w", "-u", $<, "-Fpfn");
+  my $pid = open(my $p, "-|", "lsof", "-n", "-P", "-w", "-u", $<, "-Fpfan");
   return ("unknown", "lsof could not be started") unless $pid;
-  my ($cur, $hit, $lines, $bad, $procs, $files, $names, $open) = (0, undef, 0, 0, 0, 0, 0, 0);
+  my ($cur, $hit, $lines, $bad, $procs, $files, $names, $open, $fd, $access) = (0, undef, 0, 0, 0, 0, 0, 0, undef, undef);
   while (defined(my $l = <$p>)) {
     $lines++;
     chomp $l;
-    # Only the three requested field kinds are valid: a process record, then its file records, each with a name.
-    if ($l =~ /\Ap([0-9]+)\z/) { $cur = $1; $procs++; $open = 1; next }
-    if ($l =~ /\Af.+\z/s) { if ($open) { $files++ } else { $bad = 1 } next }
+    # The access mode belongs to the preceding file descriptor and must not carry over to the next one.
+    if ($l =~ /\Ap([0-9]+)\z/) { $cur = $1; $procs++; $open = 1; $fd = undef; $access = undef; next }
+    if ($l =~ /\Af(.+)\z/s) { if ($open) { $files++; $fd = $1; $access = undef } else { $bad = 1 } next }
+    if ($l =~ /\Aa(.*)\z/s) { if (defined $fd && !defined $access) { $access = $1 } else { $bad = 1 } next }
     unless ($l =~ /\An(.*)\z/s && $open) { $bad = 1; next }
     $names++;
-    next if $cur == $$;
     my $name = $1;
+    next if $cur == $$ || (defined $fd && $fd ne "cwd" && defined $access && $access eq "r");
     for my $x (@prefix) { if ($name eq $x || index($name, "$x/") == 0) { $hit = "process $cur holds " . rc_clip($name, 120) unless defined $hit } }
   }
   close $p;
@@ -1196,7 +1197,7 @@ sub rc_lsof {
   return ("unknown", "lsof ended abnormally") if $sig || $code > 1;
   return ("unknown", "lsof gave no answer") unless $lines;
   return ("unknown", "the lsof answer is not a listing of processes with files and names") if $bad || !$procs || !$files || !$names;
-  return defined $hit ? ("hit", $hit) : ("clear", "no process of this user has an open file or working directory there");
+  return defined $hit ? ("hit", $hit) : ("clear", "no process of this user has a possible writer or working directory there");
 }
 # Evidence, not proof, that no writer is left: stamps of the runs, a quiet period of the whole tree, and no process holding it. Returns 1 or 0, a detail, and the newest ctime seen.
 sub rc_writer {
@@ -1219,7 +1220,7 @@ sub rc_writer {
   sleep $RC_GAP if $RC_GAP;
   my ($n2, $b2) = rc_newest_ctime($c->{mirror}, \@rd, \@mk);
   return (0, "the mirror changed while it was checked", undef) if $b2 || $n2 != $n1;
-  return (1, "quiet for $age s and no process holds it", $n1);
+  return (1, "quiet for $age s and no process can be seen writing there", $n1);
 }
 sub rc_free_bytes {
   my ($path) = @_;
