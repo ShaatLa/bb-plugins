@@ -1,3 +1,5 @@
+import { getLimit } from "../active-limit/store";
+import { COMMIT_BUILD_SCOPE } from "../shared/commit-build-scope";
 import { listReportTypes } from "../config/report-notifications";
 import { dodService } from "../dod/service";
 import { writeDecision } from "../decision/service";
@@ -1027,10 +1029,23 @@ export function registerTasksCli(
               const linked = taskThreads.map(link => ({ threadId: link.threadId, title: link.title, caller: link.threadId === caller }));
               ends = [...linked.filter(link => link.caller), ...linked.filter(link => !link.caller)];
             } catch { /* shortcut: the hint is dropped, the pause stands */ }
-            if (input.options.json) return JSON.stringify(ends ? { ...result, endsOnTurnOf: ends } : result);
-            const named = (ends ?? []).map(link => `${link.threadId}${link.caller ? " (you)" : ""}${link.title ? ` "${link.title}"` : ""}`);
+            let slotWarning: string | undefined;
             const waits = untilMerged !== undefined || untilDone !== undefined;
-            return `Paused ${task.key} until ${result.until}${waits ? " at the latest; it holds no slot and returns by itself when the awaited event happens" : ""}${named.length ? `. It also ends when a linked thread starts a turn: ${named.join(", ")}.` : ends ? "" : " (could not list linked threads)"}`;
+            if (!waits) {
+              try {
+                if (getLimit(bb.storage.database(), task.projectId).limit !== null) {
+                  const occupancy = await domain.getActiveCardLimit({ projectId: task.projectId });
+                  if (occupancy.limit !== null && occupancy.holders.some(holder => holder.taskId === task.id && holder.reasons.includes("open_pr"))) {
+                    const { links } = await domain.listPrLinks({ taskId: task.id });
+                    const prs = links.filter(({ link, snapshot, error }) => link.confirmed && !link.excluded && link.role === "delivers" && (!snapshot || (snapshot.state !== "merged" && (error !== null || snapshot.state !== "closed")))).map(({ link }) => link.url);
+                    if (prs.length) slotWarning = `This card still holds a slot because of its delivery PR: ${prs.join(", ")}. Use a pause with an event (--until-merged <PR> or --until-done <card>) to release it while waiting.`;
+                  }
+                }
+              } catch { /* The pause succeeded even if its slot cannot be read. */ }
+            }
+            if (input.options.json) return JSON.stringify({ ...result, ...(ends ? { endsOnTurnOf: ends } : {}), ...(slotWarning ? { slotWarning } : {}) });
+            const named = (ends ?? []).map(link => `${link.threadId}${link.caller ? " (you)" : ""}${link.title ? ` "${link.title}"` : ""}`);
+            return `Paused ${task.key} until ${result.until}${waits ? " at the latest; it holds no slot and returns by itself when the awaited event happens" : ""}${named.length ? `. It also ends when a linked thread starts a turn: ${named.join(", ")}.` : ends ? "" : " (could not list linked threads)"}${slotWarning ? `\n${slotWarning}` : ""}`;
           }); },
         }),
         resume: cliCommand({
@@ -1223,7 +1238,7 @@ export function registerTasksCli(
           run(input) { return guard(async () => {
             const task = await resolveTask(domain, input.positionals.key);
             const { watch } = await domain.watchCommit({ taskId: task.id, sha: input.options.sha, ...(input.options.repo ? { repository: input.options.repo } : {}) });
-            return input.options.json ? JSON.stringify(watch) : `${commitWatchText(watch)}\n${watch.stopped ? `Not watched any more; \`bb work-board commit clear ${task.key}\` and register again to restart.` : "End your turn; the card's lead is messaged when the build finishes."}`;
+            return input.options.json ? JSON.stringify({ ...watch, buildScope: COMMIT_BUILD_SCOPE }) : `${commitWatchText(watch)}\n${watch.stopped ? `Not watched any more; \`bb work-board commit clear ${task.key}\` and register again to restart.` : "End your turn; the card's lead is messaged when the build finishes."}\n${COMMIT_BUILD_SCOPE}`;
           }); },
         }),
         "commit show": cliCommand({

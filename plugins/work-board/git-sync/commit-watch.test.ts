@@ -79,6 +79,17 @@ function setup(config: Record<string, unknown> = {}) {
 }
 
 describe("registration", () => {
+  it("explains the build scope in the watch response and JSON", async () => {
+    const f = setup();
+    const task = f.card();
+    const args = ["commit", "watch", task.key, "--sha", SHA];
+    const result = await f.harness.runCli(args);
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain("Only main branch builds are read. For a PR, use bb work-board pr wait --url <PR>.");
+    const json = await f.harness.runCli([...args, "--json"]);
+    expect(JSON.parse(json.stdout).buildScope).toContain("bb work-board pr wait --url <PR>");
+  });
+
   it("needs a full SHA, an enabled project and one known repository", () => {
     const f = setup();
     const task = f.card();
@@ -216,6 +227,7 @@ describe("deadlines", () => {
     await f.pass();
     await f.pass();
     expect(f.bodies()).toEqual([expect.stringContaining("no build has started 30 minutes after registration")]);
+    expect(f.bodies()[0]).toContain("Only main branch builds are read. For a PR, use bb work-board pr wait --url <PR>.");
     f.read(unprotected([run(1, "pending")]));
     await f.pass(2 * HOUR);
     await f.pass();

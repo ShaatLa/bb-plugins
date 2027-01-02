@@ -1,3 +1,4 @@
+import { COMMIT_BUILD_SCOPE } from "../shared/commit-build-scope";
 import { createHash, randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksStore } from "../db";
@@ -247,7 +248,7 @@ export function createCommitWatchService(bb: BbPluginApi, tasks: TasksStore) {
         .run(iso(now + (reported !== null && reported === candidate ?COMMIT_WATCH.rerunPollMs : COMMIT_WATCH.pollMs)), id);
       if (reported !== null) return;
       if (age >= COMMIT_WATCH.noStartMs && age < COMMIT_WATCH.deadlineMs && !("error" in read) && read.state === "no_runs")
-        emit(row, "no_start", `${head(row, task.key)}: no build has started ${COMMIT_WATCH.noStartMs / MINUTE} minutes after registration. Work Board keeps watching. ${commitUrl(row)}`);
+        emit(row, "no_start", `${head(row, task.key)}: no build has started ${COMMIT_WATCH.noStartMs / MINUTE} minutes after registration. Work Board keeps watching. ${commitUrl(row)} ${COMMIT_BUILD_SCOPE}`);
       // A complete build that only waits for its confirming read is neither unfinished nor unknown.
       if (age < COMMIT_WATCH.deadlineMs || (!("error" in read) && "key" in read)) return;
       deadline(row, task.key, "error" in read ? { state: "indeterminate", waiting: [], reason: read.error } : { state: read.state, waiting: read.detail.waiting, reason: read.detail.reason });
